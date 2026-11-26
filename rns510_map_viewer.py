@@ -380,6 +380,40 @@ VIEWER_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "v
 # disc available to this project ships a standalone LOGO.FLI file).
 BOOT_SCREEN_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "boot_screen.jpg")
 
+# The hardware bezel chrome: a REAL reference photo of the physical unit
+# (assets/bezel_photo.png, user-supplied), used directly as the app's
+# background instead of hand-drawn buttons/knobs -- user's explicit
+# request ("can we just use that photo and set the canvas to the
+# display"), superseding an earlier hand-drawn bezel restyle. The screen
+# area and every physical button/knob are made clickable via invisible
+# overlay widgets placed at their measured pixel rectangles within the
+# photo (see _build_widgets()) -- each rectangle was found by overlaying
+# candidate boxes on the real photo and checking the fit visually, not
+# guessed. All coordinates are in the photo's OWN pixel space
+# (BEZEL_PHOTO_SIZE); _build_widgets() converts each to a relx/rely/
+# relwidth/relheight fraction so every overlay scales/moves correctly
+# together with the photo on window resize (same aspect-locked letterbox
+# pattern _apply_screen_aspect_ratio() already used for the screen alone).
+BEZEL_PHOTO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "bezel_photo.png")
+BEZEL_PHOTO_SIZE = (1200, 900)
+BEZEL_SCREEN_BOX = (296, 328, 878, 638)
+BEZEL_BUTTON_BOXES = {
+    "RADIO": (183, 338, 270, 376),
+    "MEDIA": (183, 388, 270, 426),
+    "PHONE": (183, 438, 270, 476),
+    "TONE": (183, 488, 270, 526),
+    "MAP": (928, 338, 1015, 376),
+    "NAV": (928, 388, 1015, 426),
+    "TRAFFIC": (928, 438, 1015, 476),
+    "SETUP": (928, 488, 1015, 526),
+}
+BEZEL_LEFT_KNOB_BOX = (183, 565, 258, 640)   # power button (see on_power_button())
+BEZEL_RIGHT_KNOB_BOX = (918, 565, 993, 640)  # decorative
+BEZEL_DECORATIVE_BOXES = [
+    (195, 263, 246, 293), (247, 263, 298, 293),   # top-left "<"/">" transport buttons
+    (875, 263, 926, 293), (944, 263, 995, 293),   # top-right eject/brightness buttons
+]
+
 
 def _load_last_iso_path():
     """Returns the last-opened ISO path from VIEWER_CONFIG_PATH, or None if
@@ -778,9 +812,6 @@ BEZEL_BUTTON_BG = "#3a3d42"
 BEZEL_BUTTON_FG = "#e8e8e8"
 BEZEL_BUTTON_ACTIVE_BG = "#4c5058"
 SCREEN_BORDER_COLOR = "#050505"  # glossy black inset frame around the screen
-KNOB_FACE_COLOR = "#3a3d42"
-KNOB_RIM_COLOR = "#0e0f11"
-KNOB_HIGHLIGHT_COLOR = "#5a5e66"
 
 # --- On-screen software chrome (photos #2/#3/#4) ----------------------------
 STATUS_BAR_BG = "#12151b"        # dark segmented bottom bar
@@ -3594,6 +3625,9 @@ class App:
         self.root = root
         self.root.title(APP_TITLE)
         self.root.geometry("1150x760")
+        self._is_fullscreen = False
+        self.root.bind("<F11>", lambda e: self.on_toggle_fullscreen())
+        self.root.bind("<Escape>", lambda e: self._is_fullscreen and self.on_toggle_fullscreen())
 
         self.data = None          # MapData once an ISO is loaded
         # Real screen resolution, read directly out of a firmware ISO's own
@@ -3805,13 +3839,14 @@ class App:
         # ---- dark blue-gray "destination entry" style top panel (photo #2) ----
         search_panel = tk.Frame(self.root, bg=SEARCH_PANEL_BG)
         search_panel.pack(fill="x", side="top")
+        self.search_panel = search_panel
 
         # ISO path field (a later session, user's explicit request): "Open
         # Map ISO"/"Load last ISO" no longer load anything themselves --
         # they only WRITE the chosen path into this field (on_open_iso()/
         # on_load_last_iso()). The power button (the left hardware knob,
-        # see _make_knob()/on_power_button()) is the one and only thing
-        # that actually reads this field and starts loading, mirroring the
+        # see on_power_button()) is the one and only thing that actually
+        # reads this field and starts loading, mirroring the
         # real unit's own "press power, see the boot screen, then the map
         # comes up" sequence instead of a menu action loading instantly.
         # A plain tk.Entry, not read-only -- the user can also type/paste a
@@ -4040,60 +4075,59 @@ class App:
             font=("Segoe UI", 9), highlightthickness=0)
         self.show_sirius_cb.pack(side="left", padx=(10, 0))
 
-        # ---- hardware bezel + screen (a later session's restyle, matching
-        # 4 real reference photos of the physical unit more closely than
-        # the original "v1" bezel this replaces) ----
-        # 3 rows now, not 2: a thin top strip (transport "<"/">" buttons,
-        # a CD slot, eject/brightness buttons -- all real, visible hardware
-        # on the reference photos but not modeled at all before this),
-        # the tall main row (button columns + screen, unchanged), and a
-        # bottom row with the two knobs flanking the screen at its OUTER
-        # edges (under the button columns) -- NOT centered together under
-        # the screen the way the "v1" bezel had them, which doesn't match
-        # any of the 4 reference photos.
-        bezel = tk.Frame(self.root, bg=BEZEL_COLOR)
-        bezel.pack(fill="both", expand=True)
-        bezel.grid_columnconfigure(1, weight=1)
-        bezel.grid_rowconfigure(1, weight=1)
+        # ---- hardware bezel + screen: the ACTUAL reference photo (a still-
+        # later session, user's explicit request: "can we just use that
+        # photo and set the canvas to the display" -- supersedes the
+        # hand-drawn bezel restyle this replaces) ----
+        # `bezel_outer` fills the window; `bezel_frame` is letterboxed/
+        # pillarboxed inside it to the photo's own 1200x900 aspect ratio
+        # (same pattern _apply_screen_aspect_ratio() already used for just
+        # the screen), and holds the photo itself (self.bezel_photo_label,
+        # resized to match on every resize -- see _update_bezel_photo())
+        # plus every clickable control, each an invisible overlay placed
+        # at its measured photo-pixel rectangle (BEZEL_SCREEN_BOX/
+        # BEZEL_BUTTON_BOXES/etc, converted to relx/rely/relwidth/
+        # relheight fractions here so they scale/move with the photo).
+        bezel_outer = tk.Frame(self.root, bg="#1a1a1a")
+        bezel_outer.pack(fill="both", expand=True)
+        self.bezel_outer = bezel_outer
 
-        # ---- top strip (row 0): "<"/">" transport buttons, a CD slot,
-        # eject + brightness buttons -- all decorative (same "report what
-        # it is, do nothing silently" pattern _make_bezel_button() already
-        # uses), real visible hardware on the reference photos this
-        # restyle is matching that the original bezel never modeled.
-        top_left = tk.Frame(bezel, bg=BEZEL_COLOR)
-        top_left.grid(row=0, column=0, sticky="w", padx=(10, 6), pady=(8, 2))
-        self._make_small_bezel_button(top_left, "◄").pack(side="left", padx=(0, 2))
-        self._make_small_bezel_button(top_left, "►").pack(side="left")
+        bezel_frame = tk.Frame(bezel_outer, bg=BEZEL_COLOR)
+        self.bezel_frame = bezel_frame
+        bezel_outer.bind("<Configure>", lambda e: self._apply_bezel_aspect_ratio())
+        self._apply_bezel_aspect_ratio()
 
-        top_mid = tk.Frame(bezel, bg=BEZEL_COLOR)
-        top_mid.grid(row=0, column=1, pady=(8, 2))
-        tk.Frame(top_mid, bg=SCREEN_BORDER_COLOR, width=200, height=8,
-                 highlightbackground="#0a0a0a", highlightthickness=1).pack()
+        self.bezel_photo_label = tk.Label(bezel_frame, bd=0, highlightthickness=0, cursor="arrow")
+        self.bezel_photo_label.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self._bezel_photo_raw = Image.open(BEZEL_PHOTO_PATH).convert("RGB")
+        self._bezel_photo_tk = None  # keeps a live ref -- see _update_bezel_photo()
+        bezel_frame.bind("<Configure>", lambda e: self._update_bezel_photo())
+        # Every physical button/knob the photo shows -- a (box, label,
+        # command) hotspot list, box in the photo's own pixel space
+        # (BEZEL_PHOTO_SIZE), checked by _on_bezel_photo_click()/_motion()
+        # below against bezel_photo_label's OWN <Button-1>/<Motion>. This
+        # app used to cover each button with its own small opaque tk.Frame
+        # (solid-colored to the photo's average color there, to "blend
+        # in") -- but an opaque Frame necessarily hides whatever the photo
+        # actually draws underneath it, which for these buttons is their
+        # printed RADIO/MEDIA/PHONE/... labels, so every button rendered
+        # as a flat, illegible colored square instead of the real photo.
+        # Hit-testing directly on the one photo Label instead means
+        # nothing is ever drawn over the photo -- it stays exactly as
+        # photographed, labels included, and is still fully clickable.
+        self._bezel_hotspots = []  # [(box, label, command), ...]
 
-        top_right = tk.Frame(bezel, bg=BEZEL_COLOR)
-        top_right.grid(row=0, column=2, sticky="e", padx=(6, 10), pady=(8, 2))
-        self._make_small_bezel_button(top_right, "⏏").pack(side="left", padx=(0, 2))
-        self._make_small_bezel_button(top_right, "☀").pack(side="left")
+        def _add_hotspot(box, label, command):
+            self._bezel_hotspots.append((box, label, command))
 
-        # ---- main row (row 1): button columns + screen, same widgets as
-        # before, just re-gridded onto row 1 (no longer rowspan=2 -- the
-        # knobs below are now their own row, each under its own column,
-        # not spanned-under by these columns any more).
-        left_col = tk.Frame(bezel, bg=BEZEL_COLOR)
-        left_col.grid(row=1, column=0, sticky="ns", padx=(10, 6), pady=4)
-        for label in ("RADIO", "MEDIA", "PHONE", "TONE"):
-            self._make_bezel_button(left_col, label).pack(pady=4)
+        self.bezel_photo_label.bind("<Button-1>", self._on_bezel_photo_click)
+        self.bezel_photo_label.bind("<Motion>", self._on_bezel_photo_motion)
+        self.bezel_photo_label.bind("<Leave>", lambda e: self.bezel_photo_label.configure(cursor="arrow"))
 
-        right_col = tk.Frame(bezel, bg=BEZEL_COLOR)
-        right_col.grid(row=1, column=2, sticky="ns", padx=(6, 10), pady=4)
-        for label, action in (
-            ("MAP", self.on_bezel_map),
-            ("NAV", self.on_bezel_nav),
-            ("TRAFFIC", self.on_bezel_traffic),
-            ("SETUP", self.on_bezel_setup),
-        ):
-            self._make_bezel_button(right_col, label, command=action).pack(pady=4)
+        def _rel_box(box):
+            pw, ph = BEZEL_PHOTO_SIZE
+            x0, y0, x1, y1 = box
+            return x0 / pw, y0 / ph, (x1 - x0) / pw, (y1 - y0) / ph
 
         # Glossy black inset frame around the actual screen. Stashed as
         # self.screen_frame (README §10 "v12 -> v13") so AddressEntryDialog/
@@ -4101,9 +4135,41 @@ class App:
         # widget and shown/hidden by place()/lift()/destroy() -- a real
         # head unit has exactly one screen, and different UI states replace
         # each other WITHIN it, never as a second floating OS window.
-        screen_frame = tk.Frame(bezel, bg=SCREEN_BORDER_COLOR, bd=0)
-        screen_frame.grid(row=1, column=1, sticky="nsew", pady=4)
+        # Placed (not gridded) at the screen's own measured fraction of the
+        # real photo, so it sits exactly where the real screen is drawn.
+        screen_frame = tk.Frame(bezel_frame, bg=SCREEN_BORDER_COLOR, bd=0)
+        rx, ry, rw, rh = _rel_box(BEZEL_SCREEN_BOX)
+        screen_frame.place(relx=rx, rely=ry, relwidth=rw, relheight=rh)
         self.screen_frame = screen_frame
+
+        # Same decorative-unless-given-a-command pattern every other
+        # unmapped hardware control in this app already uses (reports what
+        # it is via the status bar instead of doing nothing silently).
+        for label, box in BEZEL_BUTTON_BOXES.items():
+            command = {
+                "MAP": self.on_bezel_map, "NAV": self.on_bezel_nav,
+                "TRAFFIC": self.on_bezel_traffic, "SETUP": self.on_bezel_setup,
+            }.get(label)
+            _add_hotspot(box, label, command)
+
+        _add_hotspot(BEZEL_LEFT_KNOB_BOX, "POWER", self.on_power_button)
+        _add_hotspot(BEZEL_RIGHT_KNOB_BOX, "(decorative rotary knob)", None)
+        for box in BEZEL_DECORATIVE_BOXES:
+            _add_hotspot(box, "(decorative hardware button)", None)
+
+        # Real (non-photo) window-chrome control, deliberately placed on
+        # bezel_outer itself rather than bezel_frame/the photo -- it's a
+        # viewer convenience, not a simulated piece of the physical unit,
+        # so it lives in the letterbox margin, not inside the "hardware".
+        # bezel_outer is this widget's PARENT, so stacking order (this is
+        # created after bezel_frame) already puts it on top, meaning it
+        # stays clickable even at aspect ratios where the photo leaves no
+        # visible margin on the corner it sits in.
+        self.fullscreen_btn = tk.Button(
+            bezel_outer, text="Fullscreen", command=self.on_toggle_fullscreen,
+            bg="#1a1a1a", fg="#9aa0a6", activebackground="#2a2a2a", activeforeground="white",
+            relief="flat", bd=0, padx=8, pady=3, font=("Segoe UI", 8), cursor="hand2")
+        self.fullscreen_btn.place(relx=1.0, rely=0.0, anchor="ne", x=-4, y=4)
 
         # canvas_frame is placed (not packed) so it can be LETTERBOXED to
         # the real firmware screen's own aspect ratio once one is known
@@ -4211,29 +4277,6 @@ class App:
         self.scale_bar_canvas = tk.Canvas(scale_box, width=80, height=7, bg=STATUS_BAR_BG, highlightthickness=0)
         self.scale_bar_canvas.pack()
 
-        # ---- bottom row (row 2): two round "rotary knob" hardware
-        # controls, flanking the screen at its OUTER edges (each under its
-        # own button column), matching the 4 reference photos -- NOT
-        # centered together under the screen the way the "v1" bezel had
-        # them. The LEFT knob is a later session's user's explicit
-        # request: it's the real unit's own power button position, so
-        # it's wired to on_power_button() instead of staying purely
-        # decorative -- see _make_knob()'s own docstring. The RIGHT one is
-        # unchanged/still decorative (no sensible real mapping for a
-        # rotary volume knob in a read-only map-data viewer).
-        left_knob_frame = tk.Frame(bezel, bg=BEZEL_COLOR)
-        left_knob_frame.grid(row=2, column=0, pady=(2, 10))
-        self._make_knob(left_knob_frame, command=self.on_power_button).pack()
-
-        mid_label_frame = tk.Frame(bezel, bg=BEZEL_COLOR)
-        mid_label_frame.grid(row=2, column=1, pady=(2, 10))
-        tk.Label(mid_label_frame, text="RNS 510", bg=BEZEL_COLOR, fg="#5a5d63",
-                 font=("Segoe UI", 8, "bold")).pack()
-
-        right_knob_frame = tk.Frame(bezel, bg=BEZEL_COLOR)
-        right_knob_frame.grid(row=2, column=2, pady=(2, 10))
-        self._make_knob(right_knob_frame).pack()
-
         self.progress = ttk.Progressbar(self.root, mode="indeterminate")
         self.progress.pack(fill="x", side="bottom")
 
@@ -4246,6 +4289,7 @@ class App:
         # it, not below it.
         points_panel = tk.Frame(self.root, bg=SEARCH_PANEL_BG)
         points_panel.pack(fill="x", side="bottom")
+        self.points_panel = points_panel
 
         points_header = tk.Frame(points_panel, bg=SEARCH_PANEL_BG)
         points_header.pack(fill="x", padx=10, pady=(4, 0))
@@ -4316,6 +4360,115 @@ class App:
         y = 4 + (avail_h - h) // 2
         self.canvas_frame.place(x=x, y=y, width=max(1, w), height=max(1, h))
 
+    def _apply_bezel_aspect_ratio(self):
+        """Re-`place()` `bezel_frame` inside `bezel_outer`, letterboxed/
+        pillarboxed to the real reference photo's own aspect ratio
+        (BEZEL_PHOTO_SIZE, 1200x900) -- same pattern _apply_screen_
+        aspect_ratio() already uses for the screen alone, just one level
+        further out: the WHOLE bezel is now that photo, so the photo
+        itself (and every overlay placed on top of it, since they're all
+        relx/rely/relwidth/relheight fractions of bezel_frame) needs the
+        same fixed-aspect treatment the screen used to get on its own."""
+        ow = self.bezel_outer.winfo_width()
+        oh = self.bezel_outer.winfo_height()
+        if ow <= 1 or oh <= 1:
+            return  # not yet laid out
+        pw, ph = BEZEL_PHOTO_SIZE
+        ratio = pw / ph
+        if ow / oh > ratio:
+            h = oh
+            w = int(round(h * ratio))
+        else:
+            w = ow
+            h = int(round(w / ratio))
+        x = (ow - w) // 2
+        y = (oh - h) // 2
+        self.bezel_frame.place(x=x, y=y, width=max(1, w), height=max(1, h))
+
+    def _update_bezel_photo(self):
+        """Resize `self._bezel_photo_raw` (the real reference photo,
+        loaded once at full resolution) to `bezel_frame`'s CURRENT pixel
+        size and show it -- called on every `bezel_frame` resize (itself
+        only ever resized by _apply_bezel_aspect_ratio() above, always at
+        the photo's own locked aspect ratio, so this never has to stretch
+        it off-ratio). `self._bezel_photo_tk` keeps a live Python
+        reference to the PhotoImage -- same classic Tkinter gotcha
+        MapGLFrame's own PhotoImage handling already documents: Tkinter
+        does not itself hold a strong reference, so without this the
+        image would be garbage-collected and vanish."""
+        w = self.bezel_frame.winfo_width()
+        h = self.bezel_frame.winfo_height()
+        if w <= 1 or h <= 1:
+            return
+        resized = self._bezel_photo_raw.resize((w, h), Image.LANCZOS)
+        self._bezel_photo_tk = ImageTk.PhotoImage(resized)
+        self.bezel_photo_label.configure(image=self._bezel_photo_tk)
+
+    def on_toggle_fullscreen(self):
+        """Toggle the real OS window between fullscreen and its normal
+        bordered size (F11, the on-screen "Fullscreen" button in the
+        bezel's letterbox margin, or Escape to leave it). Also hides the
+        real app chrome ABOVE/BELOW the bezel (search_panel, the points
+        panel, the progress bar -- these are debug/viewer controls, not
+        part of the simulated unit) while fullscreen, since otherwise
+        their fixed height eats most of a tall window and leaves the
+        bezel itself a thin, heavily pillarboxed strip (measured: at
+        1920x1080 with the chrome showing, bezel_outer only got 544px of
+        height, i.e. most of the window). bezel_outer is already the
+        ONLY expand=True slave of self.root, so once the chrome is
+        unpacked it simply absorbs the whole window on the next pack
+        pass -- _apply_bezel_aspect_ratio()'s existing <Configure>
+        binding then fits the photo to that, as large as its fixed
+        4:3 aspect ratio allows without distorting it."""
+        self._is_fullscreen = not self._is_fullscreen
+        self.root.attributes("-fullscreen", self._is_fullscreen)
+        self.fullscreen_btn.configure(text="Exit Fullscreen" if self._is_fullscreen else "Fullscreen")
+        if self._is_fullscreen:
+            self.search_panel.pack_forget()
+            self.progress.pack_forget()
+            self.points_panel.pack_forget()
+        else:
+            self.search_panel.pack(fill="x", side="top", before=self.bezel_outer)
+            self.progress.pack(fill="x", side="bottom")
+            self.points_panel.pack(fill="x", side="bottom")
+
+    def _bezel_hotspot_at(self, x, y):
+        """Which (box, label, command) in self._bezel_hotspots (if any)
+        photo-pixel-space point (x, y) falls inside -- x/y are converted
+        from bezel_photo_label's own current on-screen pixel coordinates
+        by _on_bezel_photo_click()/_motion() just below, since the label
+        is always resized to exactly fill bezel_frame (see
+        _update_bezel_photo()), which is itself locked to BEZEL_PHOTO_SIZE's
+        aspect ratio -- so a simple linear scale back to photo-pixel space
+        is exact, never approximate."""
+        for box, label, command in self._bezel_hotspots:
+            x0, y0, x1, y1 = box
+            if x0 <= x < x1 and y0 <= y < y1:
+                return box, label, command
+        return None
+
+    def _bezel_event_to_photo_xy(self, event):
+        w = self.bezel_photo_label.winfo_width()
+        h = self.bezel_photo_label.winfo_height()
+        if w <= 1 or h <= 1:
+            return 0, 0
+        pw, ph = BEZEL_PHOTO_SIZE
+        return event.x * pw / w, event.y * ph / h
+
+    def _on_bezel_photo_click(self, event):
+        hit = self._bezel_hotspot_at(*self._bezel_event_to_photo_xy(event))
+        if hit is None:
+            return
+        _, label, command = hit
+        if command is None:
+            self._set_status("%s -- not wired to a function in this read-only map-data viewer." % label)
+        else:
+            command()
+
+    def _on_bezel_photo_motion(self, event):
+        hit = self._bezel_hotspot_at(*self._bezel_event_to_photo_xy(event))
+        self.bezel_photo_label.configure(cursor="hand2" if hit else "arrow")
+
     def _status_divider(self, parent):
         tk.Frame(parent, bg=STATUS_DIVIDER_COLOR, width=1).pack(side="left", fill="y", pady=6)
 
@@ -4330,71 +4483,6 @@ class App:
                           activebackground=TEAL_ACCENT_ACTIVE, activeforeground=TEAL_ACCENT_FG,
                           relief="flat", bd=0, padx=14, pady=5, font=("Segoe UI", 9, "bold"),
                           highlightthickness=0, cursor="hand2")
-
-    def _make_bezel_button(self, parent, label, command=None):
-        """One physical-looking hardware button (RADIO/MEDIA/.../SETUP,
-        photo #1). Buttons with no obvious sensible mapping just report
-        what they are via the status bar rather than doing nothing
-        silently or popping up an intrusive dialog."""
-        if command is None:
-            def command():
-                self._set_status("%s: decorative hardware button (not wired to a function in this "
-                                  "read-only map-data viewer)." % label)
-        return tk.Button(parent, text=label, command=command, width=9,
-                          bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG, activebackground=BEZEL_BUTTON_ACTIVE_BG,
-                          activeforeground=BEZEL_BUTTON_FG, relief="raised", bd=1,
-                          font=("Segoe UI", 8, "bold"), highlightthickness=0, cursor="hand2")
-
-    def _make_small_bezel_button(self, parent, symbol, command=None):
-        """One small top-strip hardware button ("<"/">"/eject/brightness --
-        a later session's bezel restyle, matching 4 real reference photos
-        that all show these above the main button columns, never modeled
-        before). Same decorative-unless-given-a-command pattern as
-        _make_bezel_button(), just sized/labeled for a single glyph
-        instead of a word."""
-        if command is None:
-            def command():
-                self._set_status("(decorative hardware button -- not wired to a function in this "
-                                  "read-only map-data viewer).")
-        return tk.Button(parent, text=symbol, command=command, width=3,
-                          bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG, activebackground=BEZEL_BUTTON_ACTIVE_BG,
-                          activeforeground=BEZEL_BUTTON_FG, relief="raised", bd=1,
-                          font=("Segoe UI", 9, "bold"), highlightthickness=0, cursor="hand2")
-
-    def _make_knob(self, parent, size=46, command=None):
-        """Round volume/rotary-knob shape (photo #1's two below-screen
-        knobs) -- a styled Canvas. Decorative (no working rotary
-        behavior, per the task's original "don't over-engineer fake
-        functionality" guidance) UNLESS `command` is given, in which case
-        a click runs it instead -- used for the LEFT knob only (a later
-        session, user's explicit request: "make the left volume knob...
-        act as a power button"), matching the real unit's own power
-        button position. The RIGHT knob is still called with no
-        `command`, staying purely decorative."""
-        c = tk.Canvas(parent, width=size, height=size, bg=BEZEL_COLOR, highlightthickness=0)
-        pad = 3
-        c.create_oval(pad, pad, size - pad, size - pad, fill=KNOB_FACE_COLOR, outline=KNOB_RIM_COLOR, width=3)
-        c.create_oval(size * 0.30, size * 0.20, size * 0.52, size * 0.34, fill=KNOB_HIGHLIGHT_COLOR, outline="")
-        c.create_line(size / 2, size / 2, size / 2, pad + 5, fill=KNOB_HIGHLIGHT_COLOR, width=2)
-        if command is None:
-            c.bind("<Button-1>", lambda e: self._set_status(
-                "(decorative rotary knob -- not wired to a function in this read-only map-data viewer)"))
-        else:
-            # Power icon (circle-with-a-notch + vertical line, the
-            # universal power symbol) -- matches the real unit's own
-            # engraved marking on this specific knob in the reference
-            # photos, and visually distinguishes it from the plain
-            # decorative knob next to it. Placed in the lower half of the
-            # face so it doesn't collide with the glossy highlight/pointer
-            # line above, which every knob (power or not) still gets.
-            r = size * 0.15
-            cx, cy = size * 0.5, size * 0.62
-            c.create_arc(cx - r, cy - r, cx + r, cy + r, start=55, extent=250,
-                         style="arc", outline=KNOB_HIGHLIGHT_COLOR, width=2)
-            c.create_line(cx, cy - r - 2, cx, cy - r * 0.15, fill=KNOB_HIGHLIGHT_COLOR, width=2)
-            c.configure(cursor="hand2")
-            c.bind("<Button-1>", lambda e: command())
-        return c
 
     def _tick_clock(self):
         self.clock_var.set(time.strftime("%I:%M %p").lstrip("0"))
@@ -4565,8 +4653,8 @@ class App:
     # ------------------------------------------------------------- actions
 
     def on_power_button(self):
-        """The left hardware knob (see _make_knob()/_build_widgets()'s own
-        comment), a later session's user's explicit request: "make the
+        """The left hardware knob (see _bezel_hotspot_at()/_build_widgets()'s
+        own comment), a later session's user's explicit request: "make the
         left volume knob be clickable and act as a power button. clicking
         the power button must show on the canvas the boot screen image
         and then start loading the files and the map, as soon as
