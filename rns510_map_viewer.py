@@ -762,13 +762,18 @@ ROAD_COLOR_UNNAMED = "#d6cfba"   # unmatched/unlabeled connecting-roads LINES, b
 # fill color; connected-roads LINES (see "v9 -> v10") still use
 # ROAD_COLOR_MAJOR/ROAD_COLOR_UNNAMED by named/unnamed status, unaffected.
 DOT_COLOR = "#d32f2f"
-# Confirmed-highway color (this session): eeu.rd's own cracked `highway`
-# bit (wiki eeu-rd-Road-Routing-Graph.md) gives a REAL per-road signal,
-# not the n_vertices-based importance proxy every other dot/line below
-# still falls back to. A strong green reads as "confirmed real data",
-# distinct from every other color already in use (red dots, gold/gray
-# connected-roads lines, orange/blue predicted-divided overlay).
-HIGHWAY_COLOR = "#2e7d32"
+# Confirmed-highway color: eeu.rd's own cracked `highway` bit (wiki
+# eeu-rd-Road-Routing-Graph.md) gives a REAL per-road signal, not the
+# n_vertices-based importance proxy every other dot/line below still
+# falls back to. Originally a strong green ("reads as confirmed real
+# data" -- a debug-distinctness choice, not a visual-accuracy one); a
+# later session, user's explicit request to match the real unit's own
+# screen (reference photos) instead -- every one of them draws a
+# motorway/highway as a bordered amber/orange road, never green -- so
+# this is now that amber fill plus a darker brown-orange border drawn
+# underneath it (HIGHWAY_BORDER_COLOR, see _redraw_process_chunk()).
+HIGHWAY_COLOR = "#f5a623"
+HIGHWAY_BORDER_COLOR = "#8a4b00"
 # Real-junction markers (this session): map_compressed_reader.py's
 # decode_topology()/resolve_topology_adjacency() degree 5-8 continuation
 # fix (db_copy_node, db/db_upack.cpp:6110 in the dbal_gen tree) made
@@ -3404,9 +3409,44 @@ class MapGLFrame(OpenGLFrame):
         # texture shown INSTEAD OF the normal map rendering while it's set,
         # suspending it entirely (see redraw()'s own early-return below).
         self._splash_tex_id = None
+        # Fixed-screen-position "N" compass badge (reference photos --
+        # user's explicit request, every one of them shows this in the
+        # same top-right corner) -- built once, lazily, and reused every
+        # frame (see _compass_texture()/redraw()'s own identity-matrix
+        # draw of it, deliberately AFTER the pan-translated map/label
+        # drawing above, so it never moves with the map).
+        self._compass_tex_id = None
 
     def set_bg_color(self, rgb01):
         self._bg_color_gl = rgb01
+
+    def _compass_texture(self):
+        """Lazily build (once) and cache the small "N" compass badge GL
+        texture -- a current GL context is needed to upload it
+        (gl_texture_from_rgba_image()), which this has: only ever called
+        from redraw(), never at __init__ time (see this class's other
+        texture-creation methods' own comments on that same requirement).
+        """
+        if self._compass_tex_id is not None:
+            return self._compass_tex_id
+        size = 96
+        img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        pad = 4
+        draw.ellipse((pad, pad, size - pad, size - pad),
+                      fill=(248, 247, 243, 235), outline=(30, 38, 50, 255), width=5)
+        cx, cy = size // 2, size // 2 - 16
+        tri = 13
+        draw.polygon(
+            [(cx, cy - tri), (cx - tri * 0.75, cy + tri * 0.55), (cx + tri * 0.75, cy + tri * 0.55)],
+            fill=(201, 30, 30, 255))
+        try:
+            font = ImageFont.truetype("segoeuib.ttf", 32)
+        except Exception:
+            font = ImageFont.load_default()
+        draw.text((cx, cy + 24), "N", fill=(20, 26, 35, 255), font=font, anchor="mm")
+        self._compass_tex_id = gl_texture_from_rgba_image(img)
+        return self._compass_tex_id
 
     def set_render_data(self, data):
         self._render_data = data
@@ -3507,6 +3547,13 @@ class MapGLFrame(OpenGLFrame):
             GL.glScalef(zoom_ratio, zoom_ratio, 1.0)
 
         GL.glEnableClientState(GL.GL_VERTEX_ARRAY)
+        # Buckets draw in plain dict insertion order (Python 3.7+
+        # guarantees it) -- App._redraw_process_chunk()'s highway
+        # border/fill bucket pair relies on exactly this: the border
+        # bucket is always `setdefault()`-ed into `data["lines"]` first,
+        # so it always paints before (i.e. underneath) the narrower fill
+        # line on top of it, faking a bordered road with no extra
+        # rendering machinery here.
         for (r, g, b, width), verts in data.get("lines", {}).items():
             # `verts` is a pre-converted float32 numpy array (see
             # App._redraw_finish()) -- `len()`, not truthiness (`if not
@@ -3560,6 +3607,26 @@ class MapGLFrame(OpenGLFrame):
             GL.glTexCoord2f(0, 1); GL.glVertex2f(0, h)
             GL.glEnd()
             GL.glDisable(GL.GL_TEXTURE_2D)
+
+        # Compass badge -- fixed to the screen's own top-right corner
+        # (reference photos), so UNLIKE every draw call above, this one
+        # DOES reset the MODELVIEW matrix first: it must NOT move with
+        # the map's own pan/zoom, just sit on top of it like the rest of
+        # this app's on-screen chrome (status bar, etc).
+        GL.glLoadIdentity()
+        w = getattr(self, "width", 1) or 1
+        size, margin = 44, 10
+        x0, y0 = w - size - margin, margin
+        GL.glEnable(GL.GL_TEXTURE_2D)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self._compass_texture())
+        GL.glColor4f(1, 1, 1, 1)
+        GL.glBegin(GL.GL_QUADS)
+        GL.glTexCoord2f(0, 0); GL.glVertex2f(x0, y0)
+        GL.glTexCoord2f(1, 0); GL.glVertex2f(x0 + size, y0)
+        GL.glTexCoord2f(1, 1); GL.glVertex2f(x0 + size, y0 + size)
+        GL.glTexCoord2f(0, 1); GL.glVertex2f(x0, y0 + size)
+        GL.glEnd()
+        GL.glDisable(GL.GL_TEXTURE_2D)
 
     def repaint(self):
         """Explicit "redraw with whatever's currently stored" trigger --
@@ -5553,7 +5620,35 @@ class App:
             # DOESN'T get a connecting line, for the exact same reason the
             # old model never trusted its own point chain either.
             feature_topology_unresolved = feat.get("topology_unresolved", False)
-            if connected_roads_on and self.data is not None and not feature_topology_unresolved:
+            lines_drawn_for_feature = (
+                connected_roads_on and self.data is not None and not feature_topology_unresolved)
+            if lines_drawn_for_feature and feat.get("is_highway"):
+                # Real, cracked eeu.rd `highway` bit, read directly off
+                # this segment's own road_id (no name-based lookup needed)
+                # -- a per-FEATURE property (this new parcel model's own
+                # "a feature IS now one real road segment", see above), so
+                # it's the same for every edge of the whole chain, unlike
+                # the named/unnamed case below where color can change
+                # edge-to-edge. A real nav unit's own screen (reference
+                # photos, user's explicit request) draws a motorway as a
+                # bordered amber road, never a flat single-color line --
+                # faked here with NO new rendering machinery: the same
+                # edges are appended to TWO line buckets, a wider darker
+                # "border" one (HIGHWAY_BORDER_COLOR) and a narrower
+                # brighter "fill" one (HIGHWAY_COLOR) on top of it. Border
+                # bucket is always `setdefault()`-ed first, so it's always
+                # inserted (and therefore drawn, see MapGLFrame.redraw()'s
+                # own insertion-order comment) before the fill bucket --
+                # true regardless of which chunk/feature happens to hit
+                # this first, since this is the ONLY place either key is
+                # ever added to `lines`.
+                border_buf = lines.setdefault(_hex_to_rgb01(HIGHWAY_BORDER_COLOR) + (4.8,), [])
+                fill_buf = lines.setdefault(_hex_to_rgb01(HIGHWAY_COLOR) + (2.2,), [])
+                for k in range(n - 1):
+                    edge = (cx[k], cy[k], cx[k + 1], cy[k + 1])
+                    border_buf.extend(edge)
+                    fill_buf.extend(edge)
+            elif lines_drawn_for_feature:
                 # Consecutive points of THIS segment's own chain -- always
                 # a real, directly-connected run (see above), so a simple
                 # walk, not a graph (a real segment never branches
@@ -5572,16 +5667,8 @@ class App:
                 for a in range(n - 1):
                     edge_name = _name_at_point(feat.get("named_ranges"), a) or \
                         _name_at_point(feat.get("named_ranges"), a + 1)
-                    if feat.get("is_highway"):
-                        # Real, cracked eeu.rd `highway` bit, read directly
-                        # off this segment's own road_id (no name-based
-                        # lookup needed any more -- see HIGHWAY_COLOR's own
-                        # comment).
-                        line_color, line_width = HIGHWAY_COLOR, 2.2
-                    elif edge_name:
-                        line_color, line_width = ROAD_COLOR_MAJOR, 1.6
-                    else:
-                        line_color, line_width = ROAD_COLOR_UNNAMED, 1.0
+                    line_color, line_width = (ROAD_COLOR_MAJOR, 1.6) if edge_name else \
+                        (ROAD_COLOR_UNNAMED, 1.0)
 
                     if run_color is None:
                         run_color, run_width = line_color, line_width
@@ -5624,16 +5711,25 @@ class App:
                 # begins. Plotting points independently can never draw a
                 # line between two unrelated points; dense real road
                 # geometry still reads as a recognizable street shape from
-                # the point density alone. Drawn UNCONDITIONALLY, even for
-                # a feature whose connectivity line was also drawn above --
-                # lets the click-to-identify workflow inspect every raw
-                # decoded point, resolved or not.
+                # the point density alone.
+                #
+                # ONLY drawn when `lines_drawn_for_feature` is False (a
+                # fallback for topology_unresolved features, or whenever
+                # "Draw connected roads" itself is off) -- a later session,
+                # user's explicit request for a clean solid-road look (a
+                # real nav unit's own screen, reference photo) instead of
+                # every road ALSO being carpeted in a dot at every decoded
+                # vertex on top of its own connecting line. Click-to-
+                # identify (App._on_point_pick() -> find_nearest_point())
+                # is unaffected either way -- it searches this feature's
+                # raw point data directly, never what got rendered.
                 # GL point size is a diameter, not a radius -- 2x the old
                 # PIL ellipse radius for the same visual dot size.
-                key = _hex_to_rgb01(DOT_COLOR) + (radius * 2,)
-                buf = dots.setdefault(key, [])
-                for k in range(start, rng_end + 1):
-                    buf.extend((cx[k], cy[k]))
+                if not lines_drawn_for_feature:
+                    key = _hex_to_rgb01(DOT_COLOR) + (radius * 2,)
+                    buf = dots.setdefault(key, [])
+                    for k in range(start, rng_end + 1):
+                        buf.extend((cx[k], cy[k]))
 
                 if name:
                     x0, y0 = cx[start], cy[start]
