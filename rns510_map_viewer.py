@@ -835,6 +835,18 @@ HIGHWAY_BORDER_COLOR = "#8a4b00"
 JUNCTION_COLOR = "#0277bd"        # medium blue -- degree 3-4
 MAJOR_JUNCTION_COLOR = "#6a1b9a"  # deep purple -- degree 5+ (today's fix)
 ROAD_LABEL_COLOR = "#3a2f18"
+# Route-shield badge (real route codes like A1/E79/B32 -- MapData.
+# nearest_route_code()/App._build_label_texture()'s own "shields"
+# param): a plain white-ish badge with a dark border/text, deliberately
+# ONE uniform style for every route type (motorway/national/etc.) --
+# eeu.si's own `route_num_type` (0-6) could in principle drive a real-
+# world-style color-coded badge (motorway vs. national route colors
+# differ on real signage), but that field's own category->type mapping
+# isn't independently confirmed (see the wiki's eeu.si page), so this
+# doesn't lean on it for a visual distinction it can't back up.
+SHIELD_BG_COLOR = (248, 247, 243, 235)
+SHIELD_BORDER_COLOR = (40, 50, 65, 255)
+SHIELD_TEXT_COLOR = (20, 24, 32, 255)
 CITY_DOT_COLOR = "#20304a"       # dark navy square markers (photo #4 style, adapted to light bg)
 CITY_LABEL_COLOR = "#141c28"
 MARKER_FILL = "#e8821b"          # orange current-position marker (photos #3/#4)
@@ -919,6 +931,15 @@ MAX_ROAD_LABELS = 150
 LABEL_MAX_SPAN_M_LOCAL = 1_000.0
 LABEL_MAX_SPAN_M_ARTERIAL = 20_000.0
 LABEL_MAX_SPAN_M_MOTORWAY = 75_000.0
+# Route-shield labels (real route codes like A1/E79/B32 -- MapData.
+# nearest_route_code(), see its own docstring) -- a bigger dedup radius
+# than LABEL_DEDUP_PX since a route code should repeat far more
+# sparsely along a real highway than a street name would, and a small,
+# fixed cap (shields have no on-screen-length priority signal to sort
+# by the way road names do, so this is just "don't draw more than a
+# handful at once", not a longest-first ranking).
+ROUTE_SHIELD_DEDUP_PX = 220
+MAX_ROUTE_SHIELDS = 24
 MAX_CITY_LABELS = 40
 MAX_POI_LABELS = 40  # README §10 "v19 -> v20" -- caps POI text labels regardless of marker count
 POI_ICON_CELL_PX = 52  # README §10 "v20 -> v21" -- declutter grid cell size (icons are 34x39px; padded for breathing room)
@@ -1708,6 +1729,13 @@ class MapData:
         self._iof_anchor_lon = None         # anchor longitudes (rd_cache-aligned)
         self._iof_anchor_lat = None         # anchor latitudes
         self._il_data = None                # whole eeu.il file bytes, read once
+
+        # Route-code shield lookup (real route numbers like A1/E79/B32,
+        # see _ensure_route_code_index()/nearest_route_code()) -- lazily
+        # built on first use, same reasoning as the iof anchor index above.
+        self._route_code_lon = None   # numpy float array, one real eeu.rd coordinate per route-code record
+        self._route_code_lat = None
+        self._route_code_name = None  # parallel list[str], index-aligned with the 2 arrays above
 
         # Address-entry keyboard feature (README §10 "v11 -> v12") -- loaded
         # lazily (see load_address_entry_data()) on first use of the "NAV"
@@ -2827,6 +2855,71 @@ class MapData:
             "distance_m": distance_m,
             "names": names,
         }
+
+    def _ensure_route_code_index(self):
+        """Lazily build an in-memory index of real route-code names (A1,
+        E79, B32, ...) for drawing route-shield labels on motorway-tier
+        roads (App._redraw_process_chunk()'s own "Motorway tier" comment)
+        -- a later session's crack, NOT via eeuz.fea (whose own absolute-
+        position problem is a likely dead end, see the wiki's eeuz.fea
+        page): `eeu.rd` already carries a SEPARATE record, at or very
+        near a real highway's own coordinates, whose name is JUST the
+        bare route code -- e.g. a real "LYULIN" record (A6's own
+        descriptive name) sits ~2m from a sibling "A6" record. Validated:
+        89.75% of all real eeu.rd `highway=True` records already have a
+        route-code-shaped name themselves (research/iof_reader.py's
+        `is_route_like_name()`, already built for the eeu.iof anchor-
+        enrichment finding -- no new regex needed here); a nearest-such-
+        record lookup (nearest_route_code() below) resolves within 1km
+        for 98.0% of a random highway-point sample, Bulgaria-wide.
+
+        One-time cost: a Python loop over every `highway=True` record
+        (not vectorizable further -- `is_route_like_name()` is a regex
+        test, not a numpy op), name bytes read straight from rd_cache's
+        already-resident `body` (same reshape `road_naming.RdCache.
+        highway_names()` already uses). No-op if already built."""
+        if self._route_code_name is not None:
+            return
+        self._route_code_lon = np.array([], dtype=np.float64)
+        self._route_code_lat = np.array([], dtype=np.float64)
+        self._route_code_name = []
+        if self.rd_cache is None:
+            return
+        rc = self.rd_cache
+        n = rc.record_count
+        arr = np.frombuffer(rc.body, dtype=np.uint8, count=n * rdn.RD_RECORD_SIZE).reshape(n, rdn.RD_RECORD_SIZE)
+        idxs = np.nonzero(rc.highway)[0]
+        name_cols = arr[idxs, rdn.RD_NAME_OFFSET:rdn.RD_NAME_OFFSET + rdn.RD_NAME_SIZE]
+        lons, lats, names = [], [], []
+        for row_i in range(len(idxs)):
+            raw = name_cols[row_i].tobytes().split(b"\x00", 1)[0]
+            if raw and iofr.is_route_like_name(raw):
+                rd_i = int(idxs[row_i])
+                lons.append(rc.lon[rd_i])
+                lats.append(rc.lat[rd_i])
+                names.append(raw.decode("latin-1"))
+        self._route_code_lon = np.array(lons, dtype=np.float64)
+        self._route_code_lat = np.array(lats, dtype=np.float64)
+        self._route_code_name = names
+
+    def nearest_route_code(self, lon, lat, max_radius_deg=0.009):
+        """Nearest real route-code name (A1/E79/B32/...) to (lon, lat),
+        within `max_radius_deg` (~1km at this dataset's latitudes, this
+        session's own validated 98%-hit-rate radius -- see _ensure_
+        route_code_index()'s own docstring), or None. Same vectorized
+        nearest-neighbor pattern nearby_streets_for_point() already uses
+        for its own eeu.iof anchor lookup."""
+        self._ensure_route_code_index()
+        if len(self._route_code_name) == 0:
+            return None
+        cos_lat = math.cos(math.radians(lat)) or 1e-9
+        dx = (self._route_code_lon - lon) * cos_lat
+        dy = self._route_code_lat - lat
+        d2 = dx * dx + dy * dy
+        best_pos = int(np.argmin(d2))
+        if d2[best_pos] > max_radius_deg * max_radius_deg:
+            return None
+        return self._route_code_name[best_pos]
 
     # ----------------------------------------------------- area / viewport
 
@@ -5472,7 +5565,7 @@ class App:
             self._gl_font_cache[key] = font
         return font
 
-    def _build_label_texture(self, w, h, entries):
+    def _build_label_texture(self, w, h, entries, shields=()):
         """Render every text label this redraw needs (road/city/POI names,
         picked-point numbers) onto ONE transparent RGBA image, for upload
         as a single GL texture alpha-blended over the GPU-drawn geometry
@@ -5485,12 +5578,32 @@ class App:
         is a PIL `ImageDraw.text()` anchor code ("mm" center, "ms" middle-
         baseline, "lm" left-middle), not Tkinter's own anchor vocabulary
         ("center"/"s"/"w") the old canvas.create_text() calls used.
+
+        `shields`: [(x, y, text), ...] -- real route-code labels (App.
+        _redraw_finish()'s own "Route-shield labels" comment), drawn
+        BEFORE `entries` (so an ordinary road/city/POI label always
+        paints on top of a shield's own background box, never hidden
+        behind one) as a small rounded badge: a filled+outlined box
+        sized to the text, then the code itself centered on top --
+        visually distinct from a plain text label, the same way a real
+        nav unit's own route shields read as a distinct UI element, not
+        just another name.
+
         Returns None if there's nothing to draw (common case: zoomed out
         past where any label qualifies)."""
-        if not entries:
+        if not entries and not shields:
             return None
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
+        if shields:
+            shield_font = self._gl_font(8, bold=True)
+            for x, y, text in shields:
+                tw = draw.textlength(text, font=shield_font)
+                pad_x, pad_y = 4, 3
+                box = (x - tw / 2 - pad_x, y - pad_y - 6, x + tw / 2 + pad_x, y + pad_y + 6)
+                draw.rounded_rectangle(
+                    box, radius=3, fill=SHIELD_BG_COLOR, outline=SHIELD_BORDER_COLOR, width=1)
+                draw.text((x, y), text, fill=SHIELD_TEXT_COLOR, font=shield_font, anchor="mm")
         for x, y, text, fill_hex, font, anchor in entries:
             draw.text((x, y), text, fill=fill_hex, font=font, anchor=anchor)
         return img
@@ -5675,6 +5788,7 @@ class App:
             "far_enough": far_enough,
             "connected_roads_on": connected_roads_on,
             "road_label_candidates": [],
+            "motorway_midpoints": [],
             "features": self.features,
             "idx": 0,
             "view_span_m": span_m_for_scale(self.scale, w, h),
@@ -5702,6 +5816,7 @@ class App:
         dots = state["dots"]
         connected_roads_on = state["connected_roads_on"]
         road_label_candidates = state["road_label_candidates"]
+        motorway_midpoints = state["motorway_midpoints"]
         view_span_m = state["view_span_m"]
         idx = state["idx"]
         end = min(idx + self._REDRAW_CHUNK_SIZE, len(feats))
@@ -5780,6 +5895,23 @@ class App:
                 label_max_span_m = LABEL_MAX_SPAN_M_ARTERIAL
             else:
                 label_max_span_m = LABEL_MAX_SPAN_M_LOCAL
+
+            # Route-shield candidates (real route codes like A1/E79/B32,
+            # see MapData.nearest_route_code()) -- collected here (one
+            # entry per motorway-tier FEATURE, same per-feature-not-per-
+            # edge reasoning as is_motorway_tier itself), resolved against
+            # the real eeu.rd route-code index in _redraw_finish() once
+            # the whole chunked loop is done, not per-feature here (a
+            # single vectorized nearest-neighbor lookup per candidate is
+            # cheap enough to defer, and keeps this per-chunk loop free of
+            # a MapData call per motorway segment). Collected regardless
+            # of `lines_drawn_for_feature`/`connected_roads_on`, same as
+            # ordinary road-name labels below -- a route shield is about
+            # the road's own real identity, not this view's line style.
+            if is_motorway_tier and view_span_m <= LABEL_MAX_SPAN_M_MOTORWAY:
+                mid = n // 2
+                lon_mid, lat_mid = pts[mid]
+                motorway_midpoints.append((lon_mid, lat_mid, cx[mid], cy[mid]))
 
             if lines_drawn_for_feature and is_motorway_tier:
                 # A per-FEATURE property (this new parcel model's own
@@ -6032,6 +6164,7 @@ class App:
         far_enough = state["far_enough"]
         connected_roads_on = state["connected_roads_on"]
         road_label_candidates = state["road_label_candidates"]
+        motorway_midpoints = state["motorway_midpoints"]
 
         # Real POIs (README §10 "v19 -> v20"/"v20 -> v21", EDB/POI/POI.DB3)
         # -- rasterized into the SAME `img` bitmap as the road dots above,
@@ -6159,6 +6292,41 @@ class App:
             label_entries.append((mx, my, name, ROAD_LABEL_COLOR, self._gl_font(8), "mm"))
             placed.append((name, mx, my))
             road_labels_drawn += 1
+
+        # Route-shield labels (real route codes -- MapData.nearest_
+        # route_code(), a later session's crack via eeu.rd itself, NOT
+        # eeuz.fea -- see that method's own docstring) -- resolved here,
+        # once, rather than per-feature in the chunked loop above (a
+        # MapData nearest-neighbor call per motorway segment would be
+        # wasteful; this view's own motorway_midpoints list is already
+        # small). Own SEPARATE dedup pass, keyed by route-code NAME
+        # within ROUTE_SHIELD_DEDUP_PX (bigger than LABEL_DEDUP_PX -- a
+        # route code should repeat far more sparsely along a real
+        # highway than a street name would) -- motorway_midpoints has no
+        # real priority ordering the way road_label_candidates' own
+        # on-screen pixel length does, so candidates are just taken in
+        # encounter order, relying on the dedup radius + MAX_ROUTE_
+        # SHIELDS cap to keep the result sane.
+        shields = []
+        if self.data is not None and motorway_midpoints:
+            shield_placed = []
+
+            def shield_far_enough(name, x, y):
+                for n2, x2, y2 in shield_placed:
+                    if n2 == name and (x2 - x) ** 2 + (y2 - y) ** 2 < ROUTE_SHIELD_DEDUP_PX ** 2:
+                        return False
+                return True
+
+            for lon_mid, lat_mid, mx, my in motorway_midpoints:
+                if len(shields) >= MAX_ROUTE_SHIELDS:
+                    break
+                if not (-20 <= mx <= w + 20 and -20 <= my <= h + 20):
+                    continue
+                code = self.data.nearest_route_code(lon_mid, lat_mid)
+                if not code or not shield_far_enough(code, mx, my):
+                    continue
+                shield_placed.append((code, mx, my))
+                shields.append((mx, my, code))
 
         # POI name labels (README §10 "v19 -> v20"/"v20 -> v21") -- only up
         # to MAX_POI_LABELS of them regardless of how many markers were
@@ -6292,7 +6460,7 @@ class App:
         # aren't reference-counted/GC'd the way a Tkinter PhotoImage is,
         # so the old one must be explicitly freed or every redraw leaks
         # one GL texture object.
-        label_img = self._build_label_texture(w, h, label_entries)
+        label_img = self._build_label_texture(w, h, label_entries, shields)
         old_tex = self._label_tex_id
         new_tex = gl_texture_from_rgba_image(label_img) if label_img is not None else None
         if old_tex is not None:
