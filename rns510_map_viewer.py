@@ -357,6 +357,7 @@ import road_naming as rdn
 import city_reader as cty
 import road_index_reader as rir
 import ctr_reader as ctrr
+import si_reader as sir
 import flat_compressed_reader as fcr
 import iof_reader as iofr
 import poi_db_reader as poidb
@@ -450,6 +451,16 @@ LAYER_ISO_PATHS = {
     "mp0": "/DB/EEUZ.MP0",
 }
 CTY_ISO_PATH = "/DB/EEU.CTY"
+# Real road-segment classification table (rank/class/divided/paved/
+# route_num_type/urban/..., research/si_reader.py) -- small (195KB,
+# 24,353 fixed 8-byte records), loaded whole into memory once like
+# eeu.cty above, direct-from-ISO via IsoFileRef (no extraction). Joined
+# at render time via each tile segment's own real "seginfo_index" (see
+# map_compressed_reader.build_tile_features_from_parcel()'s own
+# docstring) -- a later session's crack: the field was already being
+# decoded off the raw segment record, just never looked up against this
+# table, see App._redraw_process_chunk()'s own motorway-tier comment.
+SI_ISO_PATH = "/DB/EEU.SI"
 
 # Address-entry keyboard feature (README §10 "v11 -> v12"): eeuz.rt (street
 # name character-trie, research/road_index_reader.py) and eeu.ctr (country
@@ -1401,6 +1412,8 @@ class MapData:
         self.geo_index_cache_dir = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "geo_index_cache")
         self.cty_path = None         # rns510_iso.IsoFileRef, set by load() -- no extraction (README §4)
+        self.si_path = None          # rns510_iso.IsoFileRef, set by load() -- no extraction
+        self.si_records = None      # list[si_reader.SegInfo], set by load() -- index == a feature's own "seginfo_index"
 
         self.layer_paths = {}       # {layer: rns510_iso.IsoFileRef into the ISO -- no extraction, see load()}
         self.directories = {}       # {layer: mcr.read_directory() result}
@@ -1806,6 +1819,10 @@ class MapData:
             if progress:
                 progress("Locating %s in the ISO..." % CTY_ISO_PATH)
             self.cty_path = riso.open_file_ref(iso, CTY_ISO_PATH, self.iso_path)
+
+            if progress:
+                progress("Locating %s in the ISO..." % SI_ISO_PATH)
+            self.si_path = riso.open_file_ref(iso, SI_ISO_PATH, self.iso_path)
         finally:
             iso.close()
 
@@ -1840,6 +1857,12 @@ class MapData:
         self.cty_cache = cty.CtyCache(self.cty_path)
         if progress:
             progress("City cache ready: %d records." % self.cty_cache.record_count)
+
+        if progress:
+            progress("Loading road-segment classification table (eeu.si)...")
+        self.si_records = sir.read_si(self.si_path)
+        if progress:
+            progress("Segment classification ready: %d records." % len(self.si_records))
 
     def load_heavy_layer(self, progress=None):
         """Geo-index HEAVY_LAYER ("mp0") -- the slow part (README §3.6/§10:
@@ -2350,7 +2373,12 @@ class MapData:
         "feature_index" (this segment's position within THIS tile's own
         returned list). Also tagged "left_node"/"right_node" (real node
         ids, for junction/cross-tile lookups), "road_id", "is_highway",
-        and "topology_unresolved" (see below).
+        "seginfo_index" (this segment's own real index into
+        `self.si_records`/eeu.si -- rank/class/divided/paved/
+        route_num_type/urban, see App._redraw_process_chunk()'s own
+        motorway-tier comment; populated independently of "road_id", so
+        it's present even on a layer whose tiles carry no address-list
+        entries), and "topology_unresolved" (see below).
 
         `want_adjacency`/`want_seg_predict` are KEPT as accepted (but
         for `want_adjacency`, now ignored) parameters purely so existing
@@ -5622,10 +5650,37 @@ class App:
             feature_topology_unresolved = feat.get("topology_unresolved", False)
             lines_drawn_for_feature = (
                 connected_roads_on and self.data is not None and not feature_topology_unresolved)
-            if lines_drawn_for_feature and feat.get("is_highway"):
-                # Real, cracked eeu.rd `highway` bit, read directly off
-                # this segment's own road_id (no name-based lookup needed)
-                # -- a per-FEATURE property (this new parcel model's own
+
+            # Motorway tier: prefer the real eeu.si `rank` (0-4, a later
+            # session's own cracked join via each segment's own
+            # "seginfo_index" -- see decode_tile()'s own docstring and
+            # this module's SI_ISO_PATH comment) over the older, coarser
+            # `is_highway` bit. `rank` is independently ground-truth
+            # validated (5/5 of this project's own human-confirmed real
+            # segments: all 3 confirmed motorways + the still-under-
+            # construction A6 read rank=4, the confirmed local one-way
+            # street reads rank=0) AND, unlike `is_highway` (which comes
+            # from an address-list -> eeu.rd lookup), it's populated even
+            # on layers whose tiles carry no address-list entries at all
+            # (confirmed: eeu.mg4 itself -- this fixes a real, previously
+            # silent gap where mg4's own highways never rendered with
+            # this tier). The exact rank>=3 cutoff is a reasoned estimate
+            # (0-4 is a real, data-confirmed functional-class-like scale,
+            # but only its 2 extremes -- 0 and 4 -- have direct ground-
+            # truth; the 1-3 boundary is not independently confirmed) --
+            # falls back to `is_highway` when no eeu.si record resolves
+            # (si_records missing, or this segment's own seginfo_index is
+            # absent/out of range) rather than silently drawing nothing
+            # special.
+            si_idx = feat.get("seginfo_index")
+            seginfo = None
+            if self.data is not None and self.data.si_records is not None and si_idx is not None:
+                if 0 <= si_idx < len(self.data.si_records):
+                    seginfo = self.data.si_records[si_idx]
+            is_motorway_tier = seginfo.rank >= 3 if seginfo is not None else feat.get("is_highway", False)
+
+            if lines_drawn_for_feature and is_motorway_tier:
+                # A per-FEATURE property (this new parcel model's own
                 # "a feature IS now one real road segment", see above), so
                 # it's the same for every edge of the whole chain, unlike
                 # the named/unnamed case below where color can change

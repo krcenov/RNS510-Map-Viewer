@@ -248,6 +248,50 @@ from collections import namedtuple
 
 from research.aff_reader import decode_not_compressed_header, HEADER_SIZE
 
+
+def _open(path):
+    """Return a context-manager binary handle for `path` -- a plain
+    filesystem path (str/os.PathLike, opened normally), or an
+    rns510_iso.IsoFileRef (duck-typed here, no import, to keep this
+    module dependency-free -- same pattern as research/ctr_reader.py's
+    own `_open()`/research/map_compressed_reader.py's own `_open()`):
+    presents a windowed view over just its own byte range inside a
+    bigger ISO image, so read_si() can address eeu.si directly inside
+    the ISO with NO extraction to a temp file first."""
+    if hasattr(path, "image_path") and hasattr(path, "offset"):
+        ref = path
+
+        class _Handle:
+            def __enter__(self):
+                self._f = open(ref.image_path, "rb")
+                self._f.seek(ref.offset)
+                self._pos = 0
+                return self
+
+            def __exit__(self, *exc):
+                self._f.close()
+                return False
+
+            def seek(self, pos, whence=0):
+                if whence == 1:
+                    pos = self._pos + pos
+                elif whence == 2:
+                    pos = ref.length + pos
+                self._pos = pos
+                self._f.seek(ref.offset + pos)
+                return self._pos
+
+            def read(self, size=-1):
+                remaining = max(0, ref.length - self._pos)
+                n = remaining if size is None or size < 0 else min(size, remaining)
+                data = self._f.read(n)
+                self._pos += len(data)
+                return data
+
+        return _Handle()
+    return open(path, "rb")
+
+
 RECORD_SIZE = 8
 
 SegInfo = namedtuple("SegInfo", [
@@ -266,7 +310,7 @@ def read_si(path):
     namedtuples, one per record, in file order and in eeu.mod's own
     schema field order. See this module's docstring for what's cracked
     and each field's confidence level."""
-    with open(path, "rb") as f:
+    with _open(path) as f:
         data = f.read()
     body = data[HEADER_SIZE:]
     n = len(body) // RECORD_SIZE

@@ -6104,6 +6104,11 @@ def build_tile_features_from_parcel(blob, name_lookup=None):
         features: [{"points": [(lon,lat), ...], "named_ranges":
             [(0, n-1, name)], "left_node": int, "right_node": int,
             "road_id": int or None, "is_highway": bool,
+            "seginfo_index": int (this segment's own real index into
+            eeu.si -- research/si_reader.py -- decoded directly off the
+            segment record itself, independent of the address-list/
+            road_id lookup above, so it's populated even on a layer like
+            mg4 whose tiles carry no address-list entries at all),
             "feature_index": int}, ...]. Caller still tags
             "layer"/"tile_id"/"tile_offset"/"tile_declen" itself, same as
             decode_tile() already did for the old decode_features() shape.
@@ -6149,7 +6154,7 @@ def build_tile_features_from_parcel(blob, name_lookup=None):
             "right_node": rn,
             "road_id": road_id,
             "is_highway": is_highway,
+            "seginfo_index": poly["seginfo_index"],
             "feature_index": len(features),
         })
     return features, node_degree, node_coord
-    return results
