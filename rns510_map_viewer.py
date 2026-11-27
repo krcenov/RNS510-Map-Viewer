@@ -732,8 +732,9 @@ LINE_PICK_RADIUS_PX = POINT_PICK_RADIUS_PX
 # columns, not a real table widget, so it's trivially copy/pasteable as
 # plain text into a chat message.
 POINTS_PANEL_HEADER = (
-    "#  | layer | tile_id | tile_offset | feature_idx | feature_byte_off | point_idx | lon        | lat       | name\n"
-    + "-" * 110 + "\n"
+    "#  | layer | tile_id | tile_offset | feature_idx | feature_byte_off | point_idx | lon        | lat       | "
+    "rank | class | divided | paved | name\n"
+    + "-" * 148 + "\n"
 )
 
 # ---------------------------------------------------------------------------
@@ -768,7 +769,33 @@ ROAD_COLOR_UNNAMED = "#d6cfba"   # unmatched/unlabeled connecting-roads LINES, b
 # roads): a richer, more saturated orange than ROAD_COLOR_MAJOR, no
 # border (reference photos draw this tier as a single-tone road, the
 # border reserved for motorways only). See App._redraw_process_chunk().
-ARTERIAL_COLOR = "#e0a518"
+# Split further by `rank` itself (2 vs 1), not the separate `class`
+# field (0-12) -- `rank`'s own direction/meaning is independently
+# ground-truth confirmed at its 2 extremes (see SI_ISO_PATH's own
+# comment); `class`'s is not, so leaning on it for a visual split would
+# be a guess dressed up as data.
+ARTERIAL_COLOR = "#e0a518"        # rank == 2 ("primary")
+SECONDARY_COLOR = "#d9b45a"       # rank == 1 ("secondary") -- a notch
+                                   # lighter/less saturated than ARTERIAL_COLOR
+# Real eeu.si `divided` -- drawn as two offset parallel lines (a real
+# dual-carriageway look) instead of one, but ONLY for the already-
+# higher-confidence rank>=3 motorway tier (see is_motorway_tier) -- a
+# real, open wrinkle in this project's own ground-truth check (`divided`
+# itself read False on both precisely-confirmed divided A1 points, even
+# though the BULK 19.23%-vs-2.68% highway/non-highway rate is clean --
+# see the wiki's eeu.si page) means this is cosmetic/best-effort, not a
+# confirmed-accurate feature. Same hex as HIGHWAY_BORDER_COLOR/
+# HIGHWAY_COLOR (the two offset copies reuse that exact bordered-
+# motorway look, just twice, side by side) -- no new colors needed.
+DIVIDED_CARRIAGEWAY_OFFSET_PX = 3.2
+# Real eeu.si `paved` -- an unpaved LOCAL road (rank 0/unresolved tier
+# only; motorways/arterials are paved 97%+ of the time in this disc's
+# own bulk data, see the wiki's eeu.si page, so it's not worth the
+# extra complexity for those 2 tiers) draws dashed instead of solid,
+# via a separate "dashed_lines" GL bucket (same shape as "lines",
+# rendered with GL_LINE_STIPPLE -- see MapGLFrame.redraw()).
+UNPAVED_DASH_FACTOR = 2
+UNPAVED_DASH_PATTERN = 0x00FF  # 8 on, 8 off (at the given factor)
 # Road-point DOT color (README §10 "v16 -> v17"): every decoded vertex is
 # drawn as a small canvas.create_oval -- previously filled with one of the
 # ROAD_COLOR_* shades above (grayish/gold, per the light "Google Maps"
@@ -1024,10 +1051,9 @@ def find_nearest_point(features, click_lon, click_lat, center_lat, scale, max_px
 
     Returns a dict (WITHOUT a "number" key -- the caller, App._on_point_pick,
     assigns that on a successful pick) with every field a future session
-    would need to locate this exact point's raw bytes again:
-        {"layer", "tile_id", "tile_offset", "tile_declen", "feature_index",
-         "feature_byte_offset", "point_index", "lon", "lat", "name"}
-    or None if nothing is within `max_px` pixels."""
+    would need to locate this exact point's raw bytes again -- see
+    _point_info()'s own docstring for the exact key set -- or None if
+    nothing is within `max_px` pixels."""
     cos_lat = math.cos(math.radians(center_lat))
     if abs(cos_lat) < 1e-9:
         cos_lat = 1e-9 if cos_lat >= 0 else -1e-9
@@ -1045,21 +1071,7 @@ def find_nearest_point(features, click_lon, click_lat, center_lat, scale, max_px
     if best is None:
         return None
     feat_idx, pt_idx = best
-    feat = features[feat_idx]
-    lon, lat = feat["points"][pt_idx]
-    name = _name_at_point(feat.get("named_ranges"), pt_idx)
-    return {
-        "layer": feat.get("layer"),
-        "tile_id": feat.get("tile_id"),
-        "tile_offset": feat.get("tile_offset"),
-        "tile_declen": feat.get("tile_declen"),
-        "feature_index": feat.get("feature_index"),
-        "feature_byte_offset": feat.get("offset"),
-        "point_index": pt_idx,
-        "lon": lon,
-        "lat": lat,
-        "name": name,
-    }
+    return _point_info(features[feat_idx], pt_idx)
 
 
 def find_nearest_poi(pois, click_lon, click_lat, center_lat, scale, max_px=POI_PICK_RADIUS_PX):
@@ -1134,10 +1146,13 @@ def _point_segment_dist2(px, py, ax, ay, bx, by):
 def _point_info(feat, pt_idx):
     """Build the SAME identifying-info dict shape find_nearest_point()
     returns (layer/tile_id/tile_offset/tile_declen/feature_index/
-    feature_byte_offset/point_index/lon/lat/name), for one specific known
-    point of `feat` -- shared by find_nearest_line_segment() below so an
-    edge pick's two endpoints carry exactly the same identifying
-    information a direct point pick would."""
+    feature_byte_offset/point_index/lon/lat/name/seginfo_index), for one
+    specific known point of `feat` -- shared by find_nearest_line_
+    segment() below so an edge pick's two endpoints carry exactly the
+    same identifying information a direct point pick would.
+    "seginfo_index" is the raw, unresolved index (App._seginfo_for_pick()
+    is what actually looks it up against eeu.si -- this module-level
+    function has no MapData/self.data to resolve it against)."""
     lon, lat = feat["points"][pt_idx]
     return {
         "layer": feat.get("layer"),
@@ -1150,6 +1165,7 @@ def _point_info(feat, pt_idx):
         "lon": lon,
         "lat": lat,
         "name": _name_at_point(feat.get("named_ranges"), pt_idx),
+        "seginfo_index": feat.get("seginfo_index"),
     }
 
 
@@ -3471,7 +3487,10 @@ class MapGLFrame(OpenGLFrame):
 
     `_render_data` (set via `set_render_data()`) is the one thing this
     class reads every `redraw()` call: {"lines": {(r,g,b,width): [x,y,...]},
-    "dots": {(r,g,b,size): [x,y,...]}, "icons": [(tex_id, x, y, w, h), ...],
+    "dashed_lines": SAME shape as "lines", drawn with GL_LINE_STIPPLE
+    (unpaved roads -- real eeu.si `paved`, see App._redraw_process_
+    chunk()'s own UNPAVED_DASH_* comment), "dots": {(r,g,b,size):
+    [x,y,...]}, "icons": [(tex_id, x, y, w, h), ...],
     "label_tex": a GL texture id (or None) for the text/label overlay
     (built via PIL -- OpenGL has no built-in text rendering, see
     App._build_label_texture()), "pan_x"/"pan_y": the current view's pan
@@ -3642,6 +3661,29 @@ class MapGLFrame(OpenGLFrame):
             GL.glLineWidth(max(1, width))
             GL.glVertexPointer(2, GL.GL_FLOAT, 0, verts)
             GL.glDrawArrays(GL.GL_LINES, 0, len(verts) // 2)
+
+        # Unpaved-road dashing (App._redraw_process_chunk()'s own
+        # UNPAVED_DASH_* comment) -- real eeu.si `paved` is a per-
+        # FEATURE flag, not a line-color choice, so it needs its own
+        # bucket (same {(r,g,b,width): [x,y,...]} shape as "lines"
+        # above) drawn with GL_LINE_STIPPLE enabled, rather than trying
+        # to smuggle a dash pattern into a plain solid-line draw call.
+        # First GL_LINE_STIPPLE use in this app (the picked-points
+        # connecting line's own "solid, not dashed" simplification,
+        # noted in App._redraw_finish()'s docstring, predates this).
+        dashed = data.get("dashed_lines", {})
+        if any(len(v) for v in dashed.values()):
+            GL.glEnable(GL.GL_LINE_STIPPLE)
+            GL.glLineStipple(UNPAVED_DASH_FACTOR, UNPAVED_DASH_PATTERN)
+            for (r, g, b, width), verts in dashed.items():
+                if len(verts) == 0:
+                    continue
+                GL.glColor3f(r, g, b)
+                GL.glLineWidth(max(1, width))
+                GL.glVertexPointer(2, GL.GL_FLOAT, 0, verts)
+                GL.glDrawArrays(GL.GL_LINES, 0, len(verts) // 2)
+            GL.glDisable(GL.GL_LINE_STIPPLE)
+
         for (r, g, b, size), verts in data.get("dots", {}).items():
             if len(verts) == 0:
                 continue
@@ -5625,6 +5667,7 @@ class App:
         # NO-PAN projected space (see MapGLFrame's own docstring).
         self._redraw_state = {
             "lines": {},
+            "dashed_lines": {},
             "dots": {},
             "w": w,
             "h": h,
@@ -5655,6 +5698,7 @@ class App:
         state = self._redraw_state
         feats = state["features"]
         lines = state["lines"]
+        dashed_lines = state["dashed_lines"]
         dots = state["dots"]
         connected_roads_on = state["connected_roads_on"]
         road_label_candidates = state["road_label_candidates"]
@@ -5755,12 +5799,33 @@ class App:
                 # true regardless of which chunk/feature happens to hit
                 # this first, since this is the ONLY place either key is
                 # ever added to `lines`.
-                border_buf = lines.setdefault(_hex_to_rgb01(HIGHWAY_BORDER_COLOR) + (4.8,), [])
-                fill_buf = lines.setdefault(_hex_to_rgb01(HIGHWAY_COLOR) + (2.2,), [])
-                for k in range(n - 1):
-                    edge = (cx[k], cy[k], cx[k + 1], cy[k + 1])
-                    border_buf.extend(edge)
-                    fill_buf.extend(edge)
+                #
+                # Divided (real eeu.si `divided` -- see DIVIDED_CARRIAGE
+                # WAY_OFFSET_PX's own comment on why this is cosmetic/
+                # best-effort, not confirmed-accurate): draws the SAME
+                # border+fill pair TWICE, each copy offset perpendicular
+                # to the edge direction by a few pixels either side, for a
+                # real dual-carriageway look -- still zero new rendering
+                # machinery, just more edges in the same 2 buckets.
+                border_key = _hex_to_rgb01(HIGHWAY_BORDER_COLOR) + (4.8,)
+                fill_key = _hex_to_rgb01(HIGHWAY_COLOR) + (2.2,)
+                border_buf = lines.setdefault(border_key, [])
+                fill_buf = lines.setdefault(fill_key, [])
+                if seginfo is not None and seginfo.divided:
+                    off = DIVIDED_CARRIAGEWAY_OFFSET_PX
+                    for k in range(n - 1):
+                        ex, ey = cx[k + 1] - cx[k], cy[k + 1] - cy[k]
+                        elen = math.hypot(ex, ey) or 1.0
+                        nx, ny = -ey / elen * off, ex / elen * off
+                        for sx, sy in ((nx, ny), (-nx, -ny)):
+                            edge = (cx[k] + sx, cy[k] + sy, cx[k + 1] + sx, cy[k + 1] + sy)
+                            border_buf.extend(edge)
+                            fill_buf.extend(edge)
+                else:
+                    for k in range(n - 1):
+                        edge = (cx[k], cy[k], cx[k + 1], cy[k + 1])
+                        border_buf.extend(edge)
+                        fill_buf.extend(edge)
             elif lines_drawn_for_feature and is_arterial_tier:
                 # "Arterial" tier (real eeu.si rank 1-2, i.e. primary/
                 # secondary -- below the motorway tier above, above the
@@ -5770,8 +5835,12 @@ class App:
                 # only just cracked (see App.SI_ISO_PATH's own comment)
                 # is actually visible, not just a binary highway/not
                 # split. Same per-FEATURE reasoning as the motorway
-                # tier -- `rank` doesn't vary edge-to-edge.
-                key = _hex_to_rgb01(ARTERIAL_COLOR) + (1.8,)
+                # tier -- `rank` doesn't vary edge-to-edge. Split further
+                # by rank itself (2 vs 1, see ARTERIAL_COLOR/
+                # SECONDARY_COLOR's own comment on why NOT `class`).
+                primary = seginfo.rank >= 2
+                color, width = (ARTERIAL_COLOR, 2.0) if primary else (SECONDARY_COLOR, 1.6)
+                key = _hex_to_rgb01(color) + (width,)
                 buf = lines.setdefault(key, [])
                 for k in range(n - 1):
                     buf.extend((cx[k], cy[k], cx[k + 1], cy[k + 1]))
@@ -5789,6 +5858,15 @@ class App:
                 # consecutive edges sharing the same (color, width) into
                 # one run, appended to that bucket's vertex list as a
                 # single extend() instead of one call per edge.
+                #
+                # Unpaved (real eeu.si `paved`, only checked for this
+                # plain/local tier -- see UNPAVED_DASH_* comment on why
+                # the other 2 tiers skip it): routes to `dashed_lines`
+                # instead of `lines` -- a per-FEATURE choice of BUCKET,
+                # not color, so it's made once here, outside the per-edge
+                # run-batching loop below (which still only varies color/
+                # width by name, unchanged).
+                target_lines = dashed_lines if (seginfo is not None and not seginfo.paved) else lines
                 run_start = 0
                 run_color = run_width = None
                 for a in range(n - 1):
@@ -5801,13 +5879,13 @@ class App:
                         run_color, run_width = line_color, line_width
                     elif (line_color, line_width) != (run_color, run_width):
                         key = _hex_to_rgb01(run_color) + (run_width,)
-                        buf = lines.setdefault(key, [])
+                        buf = target_lines.setdefault(key, [])
                         for k in range(run_start, a):
                             buf.extend((cx[k], cy[k], cx[k + 1], cy[k + 1]))
                         run_start, run_color, run_width = a, line_color, line_width
                 if run_color is not None:
                     key = _hex_to_rgb01(run_color) + (run_width,)
-                    buf = lines.setdefault(key, [])
+                    buf = target_lines.setdefault(key, [])
                     for k in range(run_start, n - 1):
                         buf.extend((cx[k], cy[k], cx[k + 1], cy[k + 1]))
 
@@ -5946,6 +6024,7 @@ class App:
             return  # superseded -- a newer _redraw() has since started
         state = self._redraw_state
         lines = state["lines"]
+        dashed_lines = state["dashed_lines"]
         dots = state["dots"]
         w = state["w"]
         h = state["h"]
@@ -6205,6 +6284,7 @@ class App:
         # but is not something to rely on.
         self.canvas.tkMakeCurrent()
         lines_arr = {key: np.asarray(verts, dtype=np.float32) for key, verts in lines.items()}
+        dashed_lines_arr = {key: np.asarray(verts, dtype=np.float32) for key, verts in dashed_lines.items()}
         dots_arr = {key: np.asarray(verts, dtype=np.float32) for key, verts in dots.items()}
 
         # One GL texture for every label collected above, replacing
@@ -6220,7 +6300,7 @@ class App:
         self._label_tex_id = new_tex
 
         self.canvas.set_render_data({
-            "lines": lines_arr, "dots": dots_arr, "icons": (),
+            "lines": lines_arr, "dashed_lines": dashed_lines_arr, "dots": dots_arr, "icons": (),
             "label_tex": new_tex, "pan_x": self.pan_x, "pan_y": self.pan_y,
             # The scale these buffers were projected at -- see
             # MapGLFrame.set_zoom_preview()'s own docstring. zoom_ratio
@@ -6403,6 +6483,7 @@ class App:
             self._point_pick_counter += 1
             info = dict(info)
             info["number"] = self._point_pick_counter
+            info.update(self._seginfo_for_pick(info.get("seginfo_index")))
             self.picked_points.append(info)
             self._append_picked_point_row(info)
             nearby_summary = self._append_nearby_streets_row(info["lon"], info["lat"])
@@ -6448,9 +6529,11 @@ class App:
         self._point_pick_counter += 1
         a = dict(info_a)
         a["number"] = self._point_pick_counter
+        a.update(self._seginfo_for_pick(a.get("seginfo_index")))
         self._point_pick_counter += 1
         b = dict(info_b)
         b["number"] = self._point_pick_counter
+        b.update(self._seginfo_for_pick(b.get("seginfo_index")))
         a["edge_partner"] = b["number"]
         b["edge_partner"] = a["number"]
         self.picked_points.append(a)
@@ -6488,7 +6571,11 @@ class App:
         partner = info.get("edge_partner")
         if partner is not None:
             name_field = "%s [edge<->#%d]" % (name_field, partner)
-        return "%-2d | %-5s | %-7s | %-11s | %-11s | %-16s | %-9s | %-10.6f | %-9.6f | %s\n" % (
+        rank = info.get("si_rank")
+        klass = info.get("si_class")
+        divided = info.get("si_divided")
+        paved = info.get("si_paved")
+        return "%-2d | %-5s | %-7s | %-11s | %-11s | %-16s | %-9s | %-10.6f | %-9.6f | %-4s | %-5s | %-7s | %-5s | %s\n" % (
             info["number"],
             info["layer"] or "-",
             info["tile_id"] if info["tile_id"] is not None else "-",
@@ -6497,8 +6584,41 @@ class App:
             info["feature_byte_offset"] if info["feature_byte_offset"] is not None else "-",
             info["point_index"],
             info["lon"], info["lat"],
+            rank if rank is not None else "-",
+            klass if klass is not None else "-",
+            ("yes" if divided else "no") if divided is not None else "-",
+            ("yes" if paved else "no") if paved is not None else "-",
             name_field,
         )
+
+    def _seginfo_for_pick(self, seginfo_index):
+        """Real eeu.si rank/class/divided/paved for a picked-points panel
+        row -- a later session's user's explicit request to surface the
+        same real classification App._redraw_process_chunk() uses for
+        road styling (see that method's own "Motorway tier" comment) in
+        the click-to-identify workflow too, both so a pick's full real
+        attributes are visible, and so this is now the natural way to
+        gather more ground truth on `divided` specifically (its own
+        bulk-vs-ground-truth tension is still an open question, see the
+        wiki's eeu.si page).  Resolved ONCE, here, at pick time (same
+        bounds-checked lookup against `self.data.si_records` the render
+        path uses) -- not re-resolved later, so a picked point's panel
+        row stays stable even if the map is reloaded/panned away
+        afterward. Returns plain display values, not a SegInfo
+        namedtuple, so _format_picked_point_row() stays a pure string
+        formatter with no `self.data` dependency of its own."""
+        seginfo = None
+        if self.data is not None and self.data.si_records is not None and seginfo_index is not None:
+            if 0 <= seginfo_index < len(self.data.si_records):
+                seginfo = self.data.si_records[seginfo_index]
+        if seginfo is None:
+            return {"si_rank": None, "si_class": None, "si_divided": None, "si_paved": None}
+        return {
+            "si_rank": seginfo.rank,
+            "si_class": seginfo.klass,
+            "si_divided": seginfo.divided,
+            "si_paved": seginfo.paved,
+        }
 
     def _append_picked_point_row(self, info):
         """Append one row (see _format_picked_point_row()) to the
