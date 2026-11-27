@@ -763,6 +763,12 @@ BG_COLOR = "#f1e9d2"             # warm cream/tan -- real unit's daytime 2D map 
 ROAD_COLOR_MAJOR = "#cf9a1a"     # warm yellow/gold -- used for connected-roads LINES of longer/named runs
 ROAD_COLOR_MINOR = "#b7b0a0"     # thin gray-white -- kept for any remaining line-color use (see below)
 ROAD_COLOR_UNNAMED = "#d6cfba"   # unmatched/unlabeled connecting-roads LINES, barely visible
+# Real eeu.si `rank` 1-2 ("arterial" tier -- primary/secondary, below
+# HIGHWAY_COLOR's bordered rank>=3 motorway tier, above plain named
+# roads): a richer, more saturated orange than ROAD_COLOR_MAJOR, no
+# border (reference photos draw this tier as a single-tone road, the
+# border reserved for motorways only). See App._redraw_process_chunk().
+ARTERIAL_COLOR = "#e0a518"
 # Road-point DOT color (README §10 "v16 -> v17"): every decoded vertex is
 # drawn as a small canvas.create_oval -- previously filled with one of the
 # ROAD_COLOR_* shades above (grayish/gold, per the light "Google Maps"
@@ -841,8 +847,51 @@ TEAL_ACCENT = "#2f7f8f"          # teal/blue "Options"/"Curr. pos." style button
 TEAL_ACCENT_ACTIVE = "#3d9cae"
 TEAL_ACCENT_FG = "#f2fbfd"
 
-MIN_LABEL_PIXEL_LEN = 26     # don't label a named run shorter than this on screen
+# Don't label a named run shorter than this on screen -- a cheap filter
+# for a genuinely degenerate (near-zero-length, e.g. duplicate-point)
+# run, NOT the real decluttering pass any more (that's MAX_ROAD_LABELS/
+# LABEL_DEDUP_PX/LABEL_MAX_SPAN_M_* below): see this constant's own
+# call site's comment for why the old value (26 -- sensible under the
+# OLD long-chained-polyline feature model) silently emptied the label
+# list almost entirely once "a feature" became one real, typically much
+# SHORTER segment instead (measured on a real dense Sofia viewport:
+# median segment length 2.3px, only 0.07% ever reached 26px). Kept
+# near-zero rather than any "reasonable-sounding" small constant like 8
+# -- a real SEGMENT's own on-screen length shrinks every time the view
+# zooms OUT (meters/pixel grows), so ANY fixed-pixel floor above a
+# couple pixels ends up silently re-starving the label list again at
+# the wider zoom levels LABEL_MAX_SPAN_M_ARTERIAL/_MOTORWAY are
+# specifically meant to keep labels visible at (caught directly:
+# measured zero road labels at a 10,000m arterial-tier test view with
+# the first value tried here, 8.0).
+MIN_LABEL_PIXEL_LEN = 0.5
 LABEL_DEDUP_PX = 65          # don't draw a second same-name label within this many px
+# A real dense city viewport can have thousands of distinctly-named
+# streets simultaneously in view (a direct consequence of the fix
+# above) -- LABEL_DEDUP_PX alone only prevents the SAME street from
+# getting more than one label, it does nothing to stop that many
+# DIFFERENT streets' labels from visually overlapping each other.
+# Capped the same way MAX_CITY_LABELS/MAX_POI_LABELS already cap their
+# own label count regardless of marker/road count -- road_label_
+# candidates is already sorted longest-on-screen-run first, so the cap
+# keeps the most visually prominent roads' labels, same priority rule
+# this project already uses elsewhere.
+MAX_ROAD_LABELS = 150
+# Real-world max zoom-out span (meters, same ZOOM_LEVELS_M/
+# span_m_for_scale() vocabulary used elsewhere) at which a NAMED road's
+# label still shows, tiered by its real eeu.si `rank` (user's explicit
+# request: on the real unit, small/local street names only appear once
+# zoomed in close, while a major road's own name stays visible across a
+# much wider zoom range -- "larger streets shown when zoomed in AND
+# zoomed out to a specific zoom level"). Keyed by the SAME 3 render
+# tiers _redraw_process_chunk() already uses for line color/width
+# (motorway/arterial/plain) -- see `is_motorway_tier`/`seginfo.rank`
+# there. Not independently ground-truth-confirmed (no exact real-unit
+# zoom-threshold measurement to match against) -- a reasoned estimate,
+# tunable without touching the rest of the labeling pipeline.
+LABEL_MAX_SPAN_M_LOCAL = 1_000.0
+LABEL_MAX_SPAN_M_ARTERIAL = 20_000.0
+LABEL_MAX_SPAN_M_MOTORWAY = 75_000.0
 MAX_CITY_LABELS = 40
 MAX_POI_LABELS = 40  # README §10 "v19 -> v20" -- caps POI text labels regardless of marker count
 POI_ICON_CELL_PX = 52  # README §10 "v20 -> v21" -- declutter grid cell size (icons are 34x39px; padded for breathing room)
@@ -5585,6 +5634,7 @@ class App:
             "road_label_candidates": [],
             "features": self.features,
             "idx": 0,
+            "view_span_m": span_m_for_scale(self.scale, w, h),
         }
         self._redraw_process_chunk(gen)
 
@@ -5608,6 +5658,7 @@ class App:
         dots = state["dots"]
         connected_roads_on = state["connected_roads_on"]
         road_label_candidates = state["road_label_candidates"]
+        view_span_m = state["view_span_m"]
         idx = state["idx"]
         end = min(idx + self._REDRAW_CHUNK_SIZE, len(feats))
 
@@ -5678,6 +5729,13 @@ class App:
                 if 0 <= si_idx < len(self.data.si_records):
                     seginfo = self.data.si_records[si_idx]
             is_motorway_tier = seginfo.rank >= 3 if seginfo is not None else feat.get("is_highway", False)
+            is_arterial_tier = seginfo is not None and seginfo.rank >= 1
+            if is_motorway_tier:
+                label_max_span_m = LABEL_MAX_SPAN_M_MOTORWAY
+            elif is_arterial_tier:
+                label_max_span_m = LABEL_MAX_SPAN_M_ARTERIAL
+            else:
+                label_max_span_m = LABEL_MAX_SPAN_M_LOCAL
 
             if lines_drawn_for_feature and is_motorway_tier:
                 # A per-FEATURE property (this new parcel model's own
@@ -5703,6 +5761,20 @@ class App:
                     edge = (cx[k], cy[k], cx[k + 1], cy[k + 1])
                     border_buf.extend(edge)
                     fill_buf.extend(edge)
+            elif lines_drawn_for_feature and is_arterial_tier:
+                # "Arterial" tier (real eeu.si rank 1-2, i.e. primary/
+                # secondary -- below the motorway tier above, above the
+                # plain named/unnamed split below): single-tone, no
+                # border, just wider/more saturated than an ordinary
+                # named road, so the real road hierarchy this project
+                # only just cracked (see App.SI_ISO_PATH's own comment)
+                # is actually visible, not just a binary highway/not
+                # split. Same per-FEATURE reasoning as the motorway
+                # tier -- `rank` doesn't vary edge-to-edge.
+                key = _hex_to_rgb01(ARTERIAL_COLOR) + (1.8,)
+                buf = lines.setdefault(key, [])
+                for k in range(n - 1):
+                    buf.extend((cx[k], cy[k], cx[k + 1], cy[k + 1]))
             elif lines_drawn_for_feature:
                 # Consecutive points of THIS segment's own chain -- always
                 # a real, directly-connected run (see above), so a simple
@@ -5787,10 +5859,35 @@ class App:
                         buf.extend((cx[k], cy[k]))
 
                 if name:
+                    # `pix_len` doubles as road_label_candidates' own sort
+                    # key below (longest-run-first, so it wins dedup over
+                    # a short, easily-repeated one) -- MIN_LABEL_PIXEL_LEN
+                    # itself only screens out a genuinely degenerate
+                    # (near-zero-length, e.g. duplicate-point) run, not a
+                    # real decluttering pass: that's LABEL_DEDUP_PX's own
+                    # job below, in _redraw_finish(). A real NAMED STREET
+                    # is now typically many short individual segments
+                    # (this parcel model's own "a feature IS one real
+                    # segment", see above) -- requiring any SINGLE one of
+                    # them to itself span a long on-screen distance (the
+                    # old, much bigger threshold) would starve the label
+                    # list almost completely at ordinary street-level
+                    # zoom (measured on a real dense Sofia viewport:
+                    # median segment length 2.3px, only 0.07% ever reached
+                    # the old 26px cutoff) -- it's the NAMED STREET that
+                    # should be long enough to deserve a label, not any
+                    # one of its many short constituent segments.
                     x0, y0 = cx[start], cy[start]
                     x1, y1 = cx[rng_end], cy[rng_end]
                     pix_len = math.hypot(x1 - x0, y1 - y0)
-                    if pix_len >= MIN_LABEL_PIXEL_LEN:
+                    # Real eeu.si-rank-tiered zoom gating (user's explicit
+                    # request): a local street's own name only qualifies
+                    # once zoomed in close; a motorway's stays eligible
+                    # across a much wider zoom-out range -- same 3 tiers
+                    # `is_motorway_tier`/`is_arterial_tier` above already
+                    # use for line styling, see `label_max_span_m`'s own
+                    # comment (LABEL_MAX_SPAN_M_* constants).
+                    if pix_len >= MIN_LABEL_PIXEL_LEN and view_span_m <= label_max_span_m:
                         mid = (start + rng_end) // 2
                         road_label_candidates.append((pix_len, name, cx[mid], cy[mid]))
 
@@ -5972,13 +6069,17 @@ class App:
         # Draw the most visually-prominent (longest on-screen) runs' labels
         # first so they win the dedup slots over short, easily-repeated ones.
         road_label_candidates.sort(key=lambda t: -t[0])
+        road_labels_drawn = 0
         for _, name, mx, my in road_label_candidates:
+            if road_labels_drawn >= MAX_ROAD_LABELS:
+                break
             if not (-20 <= mx <= w + 20 and -20 <= my <= h + 20):
                 continue
             if not far_enough(name, mx, my):
                 continue
             label_entries.append((mx, my, name, ROAD_LABEL_COLOR, self._gl_font(8), "mm"))
             placed.append((name, mx, my))
+            road_labels_drawn += 1
 
         # POI name labels (README §10 "v19 -> v20"/"v20 -> v21") -- only up
         # to MAX_POI_LABELS of them regardless of how many markers were
