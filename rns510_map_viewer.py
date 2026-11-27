@@ -395,23 +395,23 @@ BOOT_SCREEN_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ass
 # together with the photo on window resize (same aspect-locked letterbox
 # pattern _apply_screen_aspect_ratio() already used for the screen alone).
 BEZEL_PHOTO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "bezel_photo.png")
-BEZEL_PHOTO_SIZE = (1200, 900)
-BEZEL_SCREEN_BOX = (296, 328, 878, 638)
+BEZEL_PHOTO_SIZE = (1535, 819)
+BEZEL_SCREEN_BOX = (285, 170, 1270, 715)
 BEZEL_BUTTON_BOXES = {
-    "RADIO": (183, 338, 270, 376),
-    "MEDIA": (183, 388, 270, 426),
-    "PHONE": (183, 438, 270, 476),
-    "TONE": (183, 488, 270, 526),
-    "MAP": (928, 338, 1015, 376),
-    "NAV": (928, 388, 1015, 426),
-    "TRAFFIC": (928, 438, 1015, 476),
-    "SETUP": (928, 488, 1015, 526),
+    "RADIO": (65, 158, 210, 250),
+    "MEDIA": (65, 250, 210, 345),
+    "PHONE": (65, 345, 210, 440),
+    "TONE": (65, 440, 210, 535),
+    "MAP": (1335, 158, 1458, 250),
+    "NAV": (1335, 250, 1458, 345),
+    "TRAFFIC": (1335, 345, 1458, 440),
+    "SETUP": (1335, 440, 1458, 535),
 }
-BEZEL_LEFT_KNOB_BOX = (183, 565, 258, 640)   # power button (see on_power_button())
-BEZEL_RIGHT_KNOB_BOX = (918, 565, 993, 640)  # decorative
+BEZEL_LEFT_KNOB_BOX = (38, 580, 210, 755)     # power button (see on_power_button())
+BEZEL_RIGHT_KNOB_BOX = (1322, 590, 1495, 760)  # decorative
 BEZEL_DECORATIVE_BOXES = [
-    (195, 263, 246, 293), (247, 263, 298, 293),   # top-left "<"/">" transport buttons
-    (875, 263, 926, 293), (944, 263, 995, 293),   # top-right eject/brightness buttons
+    (90, 58, 193, 110), (200, 58, 302, 110),      # top-left "<"/">" transport buttons
+    (1237, 57, 1340, 110), (1350, 57, 1452, 110),  # top-right eject/favorite-star buttons
 ]
 
 
