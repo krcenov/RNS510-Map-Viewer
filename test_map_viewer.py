@@ -955,34 +955,58 @@ def main():
     #         genuinely real per the interleaved-parallel-chains case) that
     #         must NOT be caught by any distance-based false-edge logic.
     #
-    #         **KNOWN OPEN ISSUE, NOT a test-staleness artifact**: unlike
-    #         every other false-edge case above, this ONE specific pair
-    #         (mg4 tile 2387, node 98 <-> node 126) is RE-CONNECTED by the
-    #         CURRENT real parcel/segment model too -- confirmed directly:
-    #         decode_tile("mg4", 2387) returns a real 2-point segment
-    #         (left_node=98, right_node=126, road_id=None, no shape data)
-    #         spanning the exact same ~772.8m straight-line distance the
-    #         user originally confirmed as NOT a real adjacency. Every
-    #         sampled `mg4` segment in this tile (and in a 40-tile random
-    #         sample elsewhere, 9,401 segments) is a 2-point/no-shape/no-
-    #         road_id record -- consistent with mg4 being a real,
-    #         deliberately generalized layer with no shape detail at this
-    #         zoom tier, so a 2-point segment alone isn't itself anomalous
-    #         -- but THIS specific node pair being connected at all directly
-    #         reproduces the exact real-world-confirmed-false adjacency
-    #         from the old model. This was reported to the project
-    #         maintainer rather than fixed here (out of scope for a test
-    #         suite repair) -- logged for visibility, not asserted, so this
-    #         known issue doesn't block the rest of the suite.
+    #         **INVESTIGATED, a still later session -- CLOSED as genuine
+    #         on-disc data, NOT a decoder bug**: unlike every other false-
+    #         edge case above, this ONE specific pair (mg4 tile 2387, node
+    #         98 <-> node 126) is RE-CONNECTED by the CURRENT real parcel/
+    #         segment model too -- decode_tile("mg4", 2387) returns a real
+    #         2-point segment (left_node=98, right_node=126, road_id=None,
+    #         no shape data) spanning the exact same ~772.8m straight-line
+    #         distance the user originally confirmed as NOT a real
+    #         adjacency UNDER THE OLD MODEL. A dedicated byte-level
+    #         investigation this session found: (1) node 98's own on-disc
+    #         node record independently lists (seg=100, side=left) and
+    #         node 126's own on-disc node record independently lists
+    #         (seg=100, side=right) -- two SEPARATE real records, from
+    #         opposite ends, bidirectionally agreeing with each other (a
+    #         parsing/framing bug would much more likely produce a ONE-
+    #         SIDED inconsistency than this); (2) node 98 is a real
+    #         degree-3 junction (segments 99/100/206 all meet there,
+    #         consistent with "OKOLOVRASTEN PAT"/Ring Road being a
+    #         genuine, multiply-connected real road, not an orphan
+    #         artifact); (3) segment 100 carries real, plausible turn-
+    #         restriction data (restr_left=4, restr_right=2), another sign
+    #         of a deliberately-modeled record, not garbage; (4) sampling
+    #         60 random real mg4 tiles (15,243 segments, 0 parse
+    #         failures) found 4,356 segments (28.6%) with no shape data
+    #         AND a >500m straight-line endpoint distance, several over
+    #         3-4km -- this exact pattern (a long, generalized, shape-
+    #         less "as the crow flies" edge between 2 real junctions) is
+    #         the PERVASIVE NORM for this deliberately-generalized
+    #         highways-only layer, not an anomaly; this case is
+    #         unremarkable within that real distribution, the same
+    #         category of thing as the already-accepted real mg4 tile
+    #         2385 edge just below (72<->74, ~1518m). The original false-
+    #         edge report/fix was specific to the OLD heuristic adjacency
+    #         resolver's own failure mode (inferring connectivity from
+    #         coincidentally-shared ambiguous values, a real guessing
+    #         step that could genuinely fabricate a connection) -- the
+    #         CURRENT decoder has no such guessing step left; it reads
+    #         left_node/right_node directly and authoritatively off real
+    #         on-disc records, and on all the evidence above, correctly.
+    #         The resemblance to the old bug (a long line between 2 named
+    #         points) is coincidental, not the same mechanism. Logged
+    #         (not asserted) for visibility/future reference, not because
+    #         it's believed to be wrong.
     mg4_coords = _old_model_coords("mg4", 2387, [98, 126])
     mg4_kept = data.decode_tile("mg4", 2387)
     mg4_node_coord = data._node_coord_caches["mg4"][2387]
     mg4_n98 = _nearest_node(mg4_node_coord, *mg4_coords[98])
     mg4_n126 = _nearest_node(mg4_node_coord, *mg4_coords[126])
     mg4_present = _real_edge_connected(mg4_kept, mg4_n98, mg4_n126)
-    log("KNOWN OPEN ISSUE (not asserted): mg4 tile 2387 OKOLOVRASTEN PAT false-edge case (98<->126, "
-        "confirmed ~773m apart, NOT really adjacent) is STILL present=%s under the current real "
-        "parcel/segment model (expected False) -- reported separately, see this block's own comment" % (
+    log("mg4 tile 2387 OKOLOVRASTEN PAT edge (98<->126, ~773m, flagged as a possible false edge under "
+        "the OLD model): present=%s under the current real parcel/segment model -- investigated and "
+        "CLOSED as genuine generalized-layer data, not a bug (see this block's own comment)" % (
             mg4_present,))
 
     mg4_2385_coords = _old_model_coords("mg4", 2385, [72, 74])
