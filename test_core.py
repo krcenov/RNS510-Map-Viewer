@@ -18,7 +18,13 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rns510_core as core
 
-ISO_PATH = r"C:\Users\krcenov\Downloads\Eu_East_ver17\CD_8555.ISO"
+# See test_map_viewer.py's own comment on this same constant -- was a
+# hardcoded absolute path specific to the original author's own machine,
+# stale on any other checkout. Defaults to this repo's own real disc
+# location (`BASE/Archives/CD_8555.ISO`, relative to this file's own
+# directory); `RNS510_ISO_PATH` overrides it without editing this file.
+ISO_PATH = os.environ.get("RNS510_ISO_PATH") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "BASE", "Archives", "CD_8555.ISO")
 WORKDIR = os.path.join(tempfile.gettempdir(), "rns510_test_work")
 OUT_ISO = os.path.join(WORKDIR, "test_output.iso")
 
