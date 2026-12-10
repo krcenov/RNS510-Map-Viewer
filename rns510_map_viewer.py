@@ -940,6 +940,17 @@ LABEL_MAX_SPAN_M_MOTORWAY = 75_000.0
 # handful at once", not a longest-first ranking).
 ROUTE_SHIELD_DEDUP_PX = 220
 MAX_ROUTE_SHIELDS = 24
+# Safety cap on how many motorway_midpoints candidates get examined per
+# redraw (not just how many shields end up accepted) -- the REAL fix
+# for the "goes Not Responding while panning" bug this feature
+# originally shipped with is MapData.route_codes_in_bbox() (a one-time
+# viewport-local pre-filter, see App._redraw_finish()'s own "Route-
+# shield labels" comment for the full story), which makes each
+# candidate's own lookup cheap again -- this cap is just an extra
+# safety margin against a pathological case (e.g. an extremely wide
+# zoomed-out view with both a huge motorway_midpoints list AND a large
+# in-bbox route-code subset).
+MAX_ROUTE_SHIELD_CANDIDATES = 400
 MAX_CITY_LABELS = 40
 MAX_POI_LABELS = 40  # README §10 "v19 -> v20" -- caps POI text labels regardless of marker count
 POI_ICON_CELL_PX = 52  # README §10 "v20 -> v21" -- declutter grid cell size (icons are 34x39px; padded for breathing room)
@@ -2920,6 +2931,44 @@ class MapData:
         if d2[best_pos] > max_radius_deg * max_radius_deg:
             return None
         return self._route_code_name[best_pos]
+
+    def route_codes_in_bbox(self, lon_min, lon_max, lat_min, lat_max):
+        """Route-code records (see _ensure_route_code_index()) whose own
+        coordinate falls within the given bbox -- a cheap, ONE-TIME
+        vectorized boolean-mask filter over the full ~520K-record index,
+        letting a caller do repeated nearest-neighbor lookups against
+        this much smaller filtered subset instead.
+
+        **Why this exists (a real, user-reported perf bug)**: `nearest_
+        route_code()` above re-scans the FULL index on every call --
+        fine for a one-off query, but App._redraw_finish() needs one
+        lookup per visible motorway-tier segment, and a dense/wide
+        viewport can have thousands of those. Measured directly: 100
+        calls to `nearest_route_code()` took 5.4s (~54ms each) on the
+        real ~520K-record index -- an earlier fix that merely capped the
+        CALL COUNT to 100 was still nowhere near fast enough and froze
+        the UI ("Not Responding") for several real seconds, since
+        `_redraw_finish()` runs synchronously on the main thread.
+        Pre-filtering to the current viewport first (this method),
+        THEN doing nearest-neighbor against just that subset per
+        midpoint, is the actual fix: the expensive full-array scan
+        happens ONCE per redraw, not once per segment.
+
+        Returns `(lons, lats, names)` -- `lons`/`lats` are numpy float
+        arrays, `names` a parallel list[str], all index-aligned. Empty
+        (not None) if nothing falls in the bbox or no data is loaded."""
+        self._ensure_route_code_index()
+        if len(self._route_code_name) == 0:
+            return np.array([], dtype=np.float64), np.array([], dtype=np.float64), []
+        mask = (
+            (self._route_code_lon >= lon_min) & (self._route_code_lon <= lon_max) &
+            (self._route_code_lat >= lat_min) & (self._route_code_lat <= lat_max)
+        )
+        idxs = np.nonzero(mask)[0]
+        lons = self._route_code_lon[idxs]
+        lats = self._route_code_lat[idxs]
+        names = [self._route_code_name[i] for i in idxs]
+        return lons, lats, names
 
     # ----------------------------------------------------- area / viewport
 
@@ -6308,25 +6357,71 @@ class App:
         # encounter order, relying on the dedup radius + MAX_ROUTE_
         # SHIELDS cap to keep the result sane.
         shields = []
+        # PERF, a real user-reported bug (fixed properly here): the
+        # first version of this feature called MapData.nearest_
+        # route_code() once per motorway_midpoints entry -- each call a
+        # genuine fresh scan over the FULL ~520K-record route-code index
+        # (measured: 100 calls, 5.4s -- ~54ms each) -- and a dense/wide
+        # viewport can put THOUSANDS of entries in motorway_midpoints,
+        # so this froze the whole UI ("Not Responding") for several real
+        # seconds, since _redraw_finish() runs synchronously on the main
+        # thread. A follow-up that merely CAPPED the call count to 100
+        # was STILL not fast enough (same 5.4s). The actual fix:
+        # MapData.route_codes_in_bbox() does the expensive full-index
+        # scan ONCE per redraw (a cheap vectorized boolean mask), not
+        # once per segment -- every per-midpoint nearest-neighbor below
+        # then runs against that much smaller, viewport-local subset.
         if self.data is not None and motorway_midpoints:
-            shield_placed = []
+            vb = self._visible_bbox()
+            rc_lons, rc_lats, rc_names = (np.array([]), np.array([]), [])
+            if vb is not None:
+                lon_min, lon_max, lat_min, lat_max = vb
+                # Pad beyond the strictly-visible bbox by a bit more than
+                # the match radius below (~1km) -- a motorway segment
+                # right at the viewport edge can have its own nearest
+                # real route-code record just outside the strict bbox.
+                pad = 0.02  # ~2km at this dataset's latitudes
+                rc_lons, rc_lats, rc_names = self.data.route_codes_in_bbox(
+                    lon_min - pad, lon_max + pad, lat_min - pad, lat_max + pad)
 
-            def shield_far_enough(name, x, y):
-                for n2, x2, y2 in shield_placed:
-                    if n2 == name and (x2 - x) ** 2 + (y2 - y) ** 2 < ROUTE_SHIELD_DEDUP_PX ** 2:
-                        return False
-                return True
+            if len(rc_names):
+                shield_placed = []
 
-            for lon_mid, lat_mid, mx, my in motorway_midpoints:
-                if len(shields) >= MAX_ROUTE_SHIELDS:
-                    break
-                if not (-20 <= mx <= w + 20 and -20 <= my <= h + 20):
-                    continue
-                code = self.data.nearest_route_code(lon_mid, lat_mid)
-                if not code or not shield_far_enough(code, mx, my):
-                    continue
-                shield_placed.append((code, mx, my))
-                shields.append((mx, my, code))
+                def shield_far_enough(name, x, y):
+                    for n2, x2, y2 in shield_placed:
+                        if n2 == name and (x2 - x) ** 2 + (y2 - y) ** 2 < ROUTE_SHIELD_DEDUP_PX ** 2:
+                            return False
+                    return True
+
+                # Still a safety cap on candidates EXAMINED, not just
+                # accepted (same reasoning as before, just a much higher
+                # bound now that each lookup is cheap) -- a stride-based
+                # subsample spreads the examined set across the whole
+                # visible motorway network instead of clustering on
+                # whichever tile happened to be processed first.
+                candidates = motorway_midpoints
+                if len(candidates) > MAX_ROUTE_SHIELD_CANDIDATES:
+                    step = len(candidates) / MAX_ROUTE_SHIELD_CANDIDATES
+                    candidates = [candidates[int(i * step)] for i in range(MAX_ROUTE_SHIELD_CANDIDATES)]
+
+                max_radius_deg = 0.009  # keep in sync with MapData.nearest_route_code()'s own default
+                for lon_mid, lat_mid, mx, my in candidates:
+                    if len(shields) >= MAX_ROUTE_SHIELDS:
+                        break
+                    if not (-20 <= mx <= w + 20 and -20 <= my <= h + 20):
+                        continue
+                    cos_lat = math.cos(math.radians(lat_mid)) or 1e-9
+                    dx = (rc_lons - lon_mid) * cos_lat
+                    dy = rc_lats - lat_mid
+                    d2 = dx * dx + dy * dy
+                    best = int(np.argmin(d2))
+                    if d2[best] > max_radius_deg * max_radius_deg:
+                        continue
+                    code = rc_names[best]
+                    if not shield_far_enough(code, mx, my):
+                        continue
+                    shield_placed.append((code, mx, my))
+                    shields.append((mx, my, code))
 
         # POI name labels (README §10 "v19 -> v20"/"v20 -> v21") -- only up
         # to MAX_POI_LABELS of them regardless of how many markers were
