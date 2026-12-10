@@ -3996,6 +3996,17 @@ class App:
         self._poi_icon_images = {}
         # Same cache, for MapData.sirius_icons (see App._get_sirius_poi_icon()).
         self._sirius_poi_icon_images = {}
+        # Real GL textures for the PIL images above (a later session's
+        # fast-follow, finally wiring in what this whole section's own
+        # docstring already called out as pending): {partition_id: GL
+        # texture id}, built ONCE per partition and kept for the app's
+        # lifetime (same "costs nothing, only ~61 of them" reasoning as
+        # the PIL cache above) -- see App._icon_gl_texture(). Separate
+        # dict from the Sirius one below since the two icon sets are
+        # independently toggleable and partition_id is not guaranteed
+        # unique ACROSS the 2 data sources, only within each.
+        self._poi_icon_tex_cache = {}
+        self._sirius_poi_icon_tex_cache = {}
         # POIs the LAST _redraw() actually drew, after decluttering (README
         # §10 "v21 -> v22") -- what click-to-identify searches, so a click
         # can only ever hit something the user could actually see. Kept
@@ -5748,6 +5759,25 @@ class App:
         self._sirius_poi_icon_images[partition_id] = img
         return img
 
+    def _icon_gl_texture(self, partition_id, pil_image, tex_cache):
+        """Lazily upload `pil_image` (a decoded POI icon -- _get_poi_
+        icon()/_get_sirius_poi_icon()) as a GL texture, cached in
+        `tex_cache` ({partition_id: tex_id}, one of App.
+        _poi_icon_tex_cache/_sirius_poi_icon_tex_cache) thereafter --
+        same one-time-upload-then-reuse pattern as MapGLFrame.
+        _compass_texture(), just keyed per-partition instead of one
+        singular badge. **MUST be called with a GL context already
+        current** (see _redraw_finish()'s own `tkMakeCurrent()` call,
+        right before this is ever used -- the exact same real bug class
+        already caught once for the label texture: glGenTextures()/
+        glTexImage2D() silently need a current context with no error if
+        one isn't there)."""
+        tex_id = tex_cache.get(partition_id)
+        if tex_id is None:
+            tex_id = gl_texture_from_rgba_image(pil_image)
+            tex_cache[partition_id] = tex_id
+        return tex_id
+
     def _redraw(self):
         """Full redraw of the map view.
 
@@ -6192,15 +6222,20 @@ class App:
 
         **Known simplifications from this migration's first pass** (none
         of these are silent -- flagged here and in the session's own
-        report): POI/Sirius icons render as plain colored dots instead of
-        their real category icon textures (texture-per-partition upload
-        is a fast-follow, not yet wired in); the picked-points connecting
-        line is solid, not dashed (GL_LINE_STIPPLE wasn't wired in); the
+        report): the picked-points connecting line is solid, not dashed
+        (a later session wired GL_LINE_STIPPLE in for unpaved roads --
+        see UNPAVED_DASH_* -- but hasn't applied it here too); the
         center marker's triangle is an outline, not filled (would need a
         GL_TRIANGLES draw, not yet added); city markers are round dots,
         not the old square. All of these are COSMETIC -- the underlying
         data/positions are exact, nothing here affects click-to-identify,
-        search, or any other non-rendering behavior."""
+        search, or any other non-rendering behavior.
+
+        **UPDATE, a still later session**: POI/Sirius icons now render
+        as their real per-category textures (see the POI loops' own
+        docstrings below and _icon_gl_texture()) -- no longer a plain
+        colored dot except as the genuine per-partition fallback when a
+        partition has no resolvable icon."""
         if gen != self._redraw_gen:
             return  # superseded -- a newer _redraw() has since started
         state = self._redraw_state
@@ -6240,6 +6275,11 @@ class App:
         # this redraw. Reset at the top of every redraw; only ever grows
         # again from the loop right below.
         rendered_pois = []
+        # Pending icon draws, resolved to real GL textures further down
+        # in this method (after tkMakeCurrent(), see _icon_gl_texture()'s
+        # own docstring for why not here) -- [(partition_id, px, py), ...].
+        icon_draws = []
+        sirius_icon_draws = []
         if self.show_pois_var.get() and self.data is not None and self.data.poi_ready:
             vb = self._visible_bbox()
             if vb is not None:
@@ -6266,11 +6306,17 @@ class App:
                     if cell in occupied_cells:
                         continue
                     occupied_cells.add(cell)
-                    # Real per-category icon textures are a fast-follow
-                    # (see this method's own docstring) -- every POI draws
-                    # as a plain colored dot for now, same fallback the
-                    # old code used for a partition with no icon at all.
-                    dots.setdefault(poi_dot_key, []).extend((px, py))
+                    # Real per-category icon (this method's own
+                    # docstring already described this design; wiring it
+                    # in was the actual fast-follow) -- falls back to a
+                    # plain dot only if this partition has no resolvable
+                    # icon (_get_poi_icon() also decodes+caches the PIL
+                    # image here, so the texture-build step below never
+                    # re-decodes the PNG).
+                    if self._get_poi_icon(poi["partition_id"]) is not None:
+                        icon_draws.append((poi["partition_id"], px, py))
+                    else:
+                        dots.setdefault(poi_dot_key, []).extend((px, py))
                     if poi["name"]:
                         poi_label_candidates.append((poi["name"], px, py, POI_LABEL_COLOR))
                     rendered_pois.append(poi)
@@ -6308,9 +6354,10 @@ class App:
                     if cell in occupied_cells:
                         continue
                     occupied_cells.add(cell)
-                    # Real icon textures are a fast-follow -- see this
-                    # method's own docstring.
-                    dots.setdefault(sirius_dot_key, []).extend((px, py))
+                    if self._get_sirius_poi_icon(poi["partition_id"]) is not None:
+                        sirius_icon_draws.append((poi["partition_id"], px, py))
+                    else:
+                        dots.setdefault(sirius_dot_key, []).extend((px, py))
                     if poi["name"]:
                         poi_label_candidates.append((poi["name"], px, py, SIRIUS_POI_LABEL_COLOR))
                     rendered_pois.append(poi)
@@ -6550,6 +6597,30 @@ class App:
         dashed_lines_arr = {key: np.asarray(verts, dtype=np.float32) for key, verts in dashed_lines.items()}
         dots_arr = {key: np.asarray(verts, dtype=np.float32) for key, verts in dots.items()}
 
+        # Real per-category POI/Sirius icon textures (a later session's
+        # fast-follow -- see the POI-loop's own docstring above): resolved
+        # HERE, not in the POI loops themselves, for the exact same "GL
+        # context must be current" reason _label_tex_id is built after
+        # tkMakeCurrent() too (see this method's own real-bug comment
+        # just above). `_get_poi_icon()`/`_get_sirius_poi_icon()` already
+        # decoded+cached the PIL image during the POI loop; `entry`'s own
+        # real `w`/`h`/`hotspot_x`/`hotspot_y` (poi_db_reader.py's cracked
+        # ImageBlob_BaseAttributes fields) position the quad so the
+        # icon's own real hotspot pixel, not its top-left corner, lands
+        # exactly on the POI's (px, py) -- same anchoring this method's
+        # docstring already described.
+        icons = []
+        for partition_id, px, py in icon_draws:
+            img = self._get_poi_icon(partition_id)
+            entry = self.data.poi_icons.get(partition_id)
+            tex_id = self._icon_gl_texture(partition_id, img, self._poi_icon_tex_cache)
+            icons.append((tex_id, px - entry["hotspot_x"], py - entry["hotspot_y"], entry["w"], entry["h"]))
+        for partition_id, px, py in sirius_icon_draws:
+            img = self._get_sirius_poi_icon(partition_id)
+            entry = self.data.sirius_icons.get(partition_id)
+            tex_id = self._icon_gl_texture(partition_id, img, self._sirius_poi_icon_tex_cache)
+            icons.append((tex_id, px - entry["hotspot_x"], py - entry["hotspot_y"], entry["w"], entry["h"]))
+
         # One GL texture for every label collected above, replacing
         # whichever texture the LAST redraw uploaded -- OpenGL textures
         # aren't reference-counted/GC'd the way a Tkinter PhotoImage is,
@@ -6563,7 +6634,7 @@ class App:
         self._label_tex_id = new_tex
 
         self.canvas.set_render_data({
-            "lines": lines_arr, "dashed_lines": dashed_lines_arr, "dots": dots_arr, "icons": (),
+            "lines": lines_arr, "dashed_lines": dashed_lines_arr, "dots": dots_arr, "icons": icons,
             "label_tex": new_tex, "pan_x": self.pan_x, "pan_y": self.pan_y,
             # The scale these buffers were projected at -- see
             # MapGLFrame.set_zoom_preview()'s own docstring. zoom_ratio
