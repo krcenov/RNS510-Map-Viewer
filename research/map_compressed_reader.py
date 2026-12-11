@@ -175,6 +175,7 @@ import zlib
 import numpy as np
 
 import parcel_reader as _pr
+import parcel_fast as _pf
 
 
 HEADER_MAGIC = b"(*$SIEMENS&^)\x00\x00\x00"
@@ -6162,29 +6163,37 @@ def build_tile_features_from_parcel(blob, name_lookup=None):
             distinction the same way build_polylines() itself does, so
             this is correct even for a node whose own true coordinate
             lives in exc_positions, not positions)."""
-    parsed = _pr.parse_parcel(blob)
-    polylines = _pr.build_polylines(parsed)
-
-    seg_to_road_id = {}
-    for key in ("abs", "short", "long"):
-        for rec in parsed["addresses"][key]:
-            seg_to_road_id[rec["seg"]] = rec["road_id"]
+    fast = _pf.decode_polylines(blob)
+    if fast is not None:
+        # Numba fast path (research/parcel_fast.py): same per-segment
+        # values, without the reference decoder's intermediate objects.
+        points, seginfo, lefts, rights, seg_to_road_id = fast
+        segments = zip(range(len(points)), points, lefts, rights, seginfo)
+    else:
+        # Reference path: Numba missing, or a parcel the fast kernel
+        # declined (the reference then raises the same errors as before).
+        parsed = _pr.parse_parcel(blob)
+        polylines = _pr.build_polylines(parsed)
+        seg_to_road_id = {}
+        for key in ("abs", "short", "long"):
+            for rec in parsed["addresses"][key]:
+                seg_to_road_id[rec["seg"]] = rec["road_id"]
+        segments = ((p["seg"], p["points_deg"], p["left_node"], p["right_node"],
+                     p["seginfo_index"]) for p in polylines)
 
     features = []
     node_degree = {}
     node_coord = {}
-    for poly in polylines:
-        pts = poly["points_deg"]
+    for seg, pts, ln, rn, si_index in segments:
         if len(pts) < 2:
             continue
-        ln, rn = poly["left_node"], poly["right_node"]
         node_degree[ln] = node_degree.get(ln, 0) + 1
         node_degree[rn] = node_degree.get(rn, 0) + 1
         node_coord.setdefault(ln, pts[0])
         node_coord.setdefault(rn, pts[-1])
 
         name, is_highway = None, False
-        road_id = seg_to_road_id.get(poly["seg"])
+        road_id = seg_to_road_id.get(seg)
         if road_id is not None and name_lookup is not None:
             name, is_highway = name_lookup(road_id)
 
@@ -6195,7 +6204,7 @@ def build_tile_features_from_parcel(blob, name_lookup=None):
             "right_node": rn,
             "road_id": road_id,
             "is_highway": is_highway,
-            "seginfo_index": poly["seginfo_index"],
+            "seginfo_index": si_index,
             "feature_index": len(features),
         })
     return features, node_degree, node_coord

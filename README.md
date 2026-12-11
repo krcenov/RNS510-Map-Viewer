@@ -75,12 +75,18 @@ page for the real-world procedure.
   (connectivity), shapes and address lists. See
   `research/mp0-parcel-internals.md`; this corrects the "coordinate region is a
   polyline / search for a topology table" model in the tile reader.
+- `research/parcel_fast.py` — optional Numba-compiled version of the same decode,
+  used by the viewer when `numba` is installed (~4x faster tile loading). It
+  falls back to `parcel_reader.py`, which stays the reference, for any parcel it
+  is unsure about.
 - `test_map_viewer.py` / `test_core.py` — non-GUI functional tests, run against the real
   discs. `test_parcel_reader.py` is self-contained (embedded real tile) and also
   accepts `--map` for a real disc.
 
-**Dependencies**: `pycdlib` (ISO9660/UDF), `Pillow` (rendering), `numpy` (POI decoding).
-Everything else is Python stdlib (`tkinter`, `sqlite3`, `zlib`).
+**Dependencies**: `pycdlib` (ISO9660/UDF), `Pillow` (label/icon images), `numpy`,
+`PyOpenGL` + `pyopengltk` (map rendering). Optional: `numba` (faster tile
+decoding; the viewer works without it). Everything else is Python stdlib
+(`tkinter`, `sqlite3`, `zlib`).
 
 ---
 
