@@ -241,7 +241,7 @@ def _color_near(img, x, y, hexcolor, tol=6, radius=1):
 
 def _count_color_pixels(img, hexcolor, tol=6, where=None):
     """Count of pixels in the whole image within `tol` of `hexcolor` on
-    every channel -- vectorized with numpy since a full 1100x700 Python-level
+    every channel -- vectorized with numpy since a full-capture Python-level
     getdata() loop would be needlessly slow to run repeatedly in a test.
     `where` (optional bool array, same HxW) restricts the count to those
     pixels -- see _overlay_free_mask()."""
@@ -1657,9 +1657,9 @@ def main():
         # App() (its own constructor sets the window geometry) -- needed for
         # _capture_canvas_pixels()'s real screenshots. The map canvas is
         # letterboxed inside the head-unit bezel, so its real size follows
-        # the window (~600x330 here), NOT the `canvas.config(width=1100,
-        # height=700)` calls further down, which the bezel layout overrides;
-        # every pixel check below uses the canvas's real winfo size.
+        # the window (~600x330 here) -- `canvas.config(width=, height=)` has
+        # no effect, the bezel layout decides the size -- so every check
+        # below uses the canvas's real winfo size.
         root.geometry("1880x1000+10+10")
         for _ in range(5):
             root.update()
@@ -1709,7 +1709,6 @@ def main():
         # mainloop(); the real app (run via `py rns510_map_viewer.py`)
         # always has a live, mapped window by the time a user can click
         # Search, so it never sees this stub size.
-        app.canvas.config(width=1100, height=700)
         root.update()
         app.scale = app._initial_scale(app.features, 0.15)
         app._redraw()
@@ -2168,6 +2167,7 @@ def main():
         for f in app.features:
             for lon, lat in f["points"]:
                 coord_counts[(round(lon, 6), round(lat, 6))] += 1
+        cw, ch = app.canvas.winfo_width(), app.canvas.winfo_height()
         target_feat = target_pt_idx = None
         for f in app.features:
             if f.get("layer") is None:
@@ -2180,7 +2180,7 @@ def main():
                 # here rather than asserted separately so an off-screen
                 # unique point doesn't abort the whole check.
                 tpx, tpy = app._to_canvas(lon, lat)
-                if 0 <= tpx <= 1100 and 0 <= tpy <= 700:
+                if 0 <= tpx <= cw and 0 <= tpy <= ch:
                     target_feat, target_pt_idx = f, idx
                     break
             if target_feat is not None:
@@ -2208,7 +2208,7 @@ def main():
         assert target_feat.get("feature_index") is not None, "real decoded feature missing a 'feature_index' tag"
 
         px, py = app._to_canvas(target_lon, target_lat)
-        assert 0 <= px <= 1100 and 0 <= py <= 700, \
+        assert 0 <= px <= cw and 0 <= py <= ch, \
             "test setup check: the target point must actually be on-screen at the current view"
 
         class FakeEvent:
@@ -2259,7 +2259,7 @@ def main():
                 if (f is target_feat and idx == target_pt_idx) or coord_counts[(round(lon, 6), round(lat, 6))] != 1:
                     continue
                 tpx, tpy = app._to_canvas(lon, lat)
-                if 0 <= tpx <= 1100 and 0 <= tpy <= 700:
+                if 0 <= tpx <= cw and 0 <= tpy <= ch:
                     target_feat2, target_pt_idx2 = f, idx
                     break
             if target_feat2 is not None:
@@ -2357,7 +2357,6 @@ def main():
         #     step through ZOOM_LEVELS_M exactly one level per tick, from
         #     wherever `self.scale` currently sits, and clamp (not wrap or
         #     crash) at either end of the table.
-        app.canvas.config(width=1100, height=700)
         root.update()
         zoom_w, zoom_h = app.canvas.winfo_width(), app.canvas.winfo_height()
         app.pan_x = app.pan_y = 0.0
@@ -2410,27 +2409,12 @@ def main():
         app.scale = saved_scale
         log("cursor-centered zoom-to-point math confirmed unchanged under the new discrete stepping -- PASSED")
 
-        # Shrink the canvas for the next two GUI checks (restored to 1100x700
-        # right after) -- a real, honest consequence of README §10
-        # "v16 -> v17" found while writing THIS test: at the full 1100x700
-        # canvas size, scale=500 (this file's "max zoomed out" reference
-        # scale) computes a visible bbox roughly 2 degrees wide -- and with
-        # every layer now unconditionally pooled (no more scale gate), that
-        # means potentially thousands of NEW mp0 tiles to decode (with
-        # adjacency) for a single reload, which does not reliably finish
-        # inside a reasonable test timeout. This is a real, concrete
-        # illustration of the disclosed performance tradeoff this session's
-        # change accepts (see README §10 "v16 -> v17"'s own limitations
-        # section) -- a genuinely huge zoomed-out viewport with every layer
-        # checked is now expensive, by design, and a user hitting this in
-        # practice should uncheck heavier layers. For THIS test's own
-        # purpose (proving mp0 pools at a low scale, and that a scale-only
-        # change no longer triggers a reload), a small canvas keeps the
-        # exercised area close to the already-cached Sofia bbox from
-        # sections 7c/8b/8c above, so the real background reload below
-        # completes quickly without changing what's being proven.
-        app.canvas.config(width=50, height=50)
-        root.update()
+        # This used to shrink the canvas to 50x50 here to keep the next two
+        # checks' zoomed-out reload area small (a huge viewport with every
+        # layer pooled can mean thousands of mp0 tiles to decode). It no
+        # longer needs to: the map canvas is now letterboxed inside the
+        # head-unit bezel at ~600x330, a fraction of the old 1100x700, and
+        # `canvas.config(width=, height=)` has no effect on it anyway.
 
         # Also turn OFF "Draw connected roads" for these next few checks
         # (scale-independence, layer-visibility checkbox, hide-garbage) --
@@ -2648,9 +2632,6 @@ def main():
             "MapData.ensure_area_loaded(allowed_layers=...) reload actually fires on a checkbox toggle, " \
             "scale-independent, README §10 'v16 -> v17')")
 
-        # Restore the normal canvas size for every GUI check below.
-        app.canvas.config(width=1100, height=700)
-        root.update()
 
         # --- MapData.set_trim_oscillation() direct test (README §10
         #     "v10 -> v11"; its own UI checkbox was REMOVED in a later
@@ -2771,8 +2752,9 @@ def main():
         assert marker_ring_key in rd_fast.get("lines", {}) and marker_halo_key in rd_fast.get("lines", {}), \
             "expected the center/search marker's own real GL line buckets to still exist at the Sofia bbox"
         n_ovals_fast = _count_color_pixels(_capture_canvas_pixels(root, app), viewer.DOT_COLOR)
-        log("_redraw() Sofia-area, 4 FAST layers only (%d points, %d DOT_COLOR pixel(s) on real screen capture): "
-            "%.3fs" % (n_points_fast, n_ovals_fast, dt_redraw_fast))
+        log("_redraw() Sofia-area, 4 FAST layers only (%d points; connected roads ON, so roads draw as lines "
+            "and %d per-point dot pixel(s) is expected to be ~0): %.3fs" % (
+                n_points_fast, n_ovals_fast, dt_redraw_fast))
 
         app.features = sofia_all["features"]
         app.scale = app._initial_scale(app.features, half)
@@ -2785,8 +2767,9 @@ def main():
         assert marker_ring_key in rd_all.get("lines", {}) and marker_halo_key in rd_all.get("lines", {}), \
             "expected the center/search marker's own real GL line buckets to still exist at the Sofia bbox"
         n_ovals_all = _count_color_pixels(_capture_canvas_pixels(root, app), viewer.DOT_COLOR)
-        log("_redraw() Sofia-area, ALL 5 layers incl. mp0 (%d points, %d DOT_COLOR pixel(s) on real screen " \
-            "capture): %.3fs" % (n_points_all, n_ovals_all, dt_redraw_all))
+        log("_redraw() Sofia-area, ALL 5 layers incl. mp0 (%d points; connected roads ON, so roads draw as "
+            "lines and %d per-point dot pixel(s) is expected to be ~0): %.3fs" % (
+                n_points_all, n_ovals_all, dt_redraw_all))
         assert dt_redraw_all < 5.0, \
             "full 5-layer _redraw() took unexpectedly long (%.2fs) -- a per-viewport point cap/downsample " \
             "may be needed (see README §10 'v4 -> v5'/'v17 -> v18')" % dt_redraw_all

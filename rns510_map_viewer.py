@@ -1572,11 +1572,10 @@ class MapData:
         # oscillation()` below and the removed-checkbox note near
         # `_build_widgets()`'s own call site in `App.__init__`. This
         # attribute and its setter are KEPT (not fully deleted) as a
-        # legitimate `MapData`-level testing/programmatic API -- e.g.
-        # `test_map_viewer.py` deliberately pins it to `True` on one
-        # shared instance so dozens of unrelated, already-recorded exact
-        # point-count assertions elsewhere in that file stay reproducible
-        # against the OLD decode behavior, with no UI involved at all.
+        # legitimate `MapData`-level testing/programmatic API. It only
+        # affects the OLD decode_features() polyline model (see
+        # set_trim_oscillation()); decode_tile()'s real parcel/segment
+        # model, which the running app renders from, never reads it.
         # Defaults to False (filter OFF / raw, unfiltered geometry, the
         # measurably more complete real rendering) since nothing in the
         # running app can ever change it now.
@@ -1630,9 +1629,8 @@ class MapData:
         # ...]}}, index-aligned with decode_tile()'s own "feature_index"
         # tag, same lifetime/invalidation policy as topo_caches (never
         # evicted; reset alongside tile_caches on set_trim_oscillation()
-        # since a trim_oscillation toggle changes the underlying feature
-        # geometry a cached tile_id's named_ranges would otherwise still
-        # refer to -- no UI reaches this toggle anymore, see that
+        # so a cached tile_id's named_ranges can never outlive the decode
+        # they were built from -- no UI reaches this toggle anymore, see that
         # attribute's own comment in __init__, but it's still exercised
         # programmatically). See ensure_area_loaded()'s own docstring for why this
         # exists: avoids re-running match_feature() (a real per-vertex
@@ -2738,14 +2736,15 @@ class MapData:
         `trim_oscillation`'s own comment in `__init__`) -- still used
         programmatically (e.g. by `test_map_viewer.py` to exercise both
         decode behaviors against the real ISO). A no-op if `value`
-        already matches the current setting. Otherwise: every already-
-        decoded tile in `tile_caches`/`topo_caches` was decoded under the
-        OLD setting and is now stale (decode_features()'s output for a
-        given tile genuinely differs between trim_oscillation True/False
-        -- that's the whole point of this toggle), so all of them are
-        reset to empty per-layer dicts. This is a one-time re-decode
-        cost on toggle, same tradeoff already accepted elsewhere in this
-        class for other cache-invalidating state changes."""
+        already matches the current setting.
+
+        Does NOT change what decode_tile() returns: decode_tile() now uses
+        the real parcel/segment model, which never reads this flag. The
+        flag only affects the OLD decode_features() polyline model, still
+        run by decode_tile()'s mg4 `want_seg_predict` path and a few
+        standalone research readers. All tile caches are still cleared on
+        a change, so that one path never serves results decoded under the
+        old setting."""
         value = bool(value)
         if value == self.trim_oscillation:
             return
