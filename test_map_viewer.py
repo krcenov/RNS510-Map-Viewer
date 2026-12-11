@@ -824,8 +824,10 @@ def main():
     assert ok and data.mp0_ready and not data.mp0_building
     log("load_heavy_layer() (mp0 extraction + geo-index) finished in %.1fs (vs %.1fs for all 4 fast layers + rd/cty caches)" % (
         dt_mp0, dt_open))
-    assert dt_mp0 > dt_open, \
-        "mp0's build should be the genuinely slow part this design keeps out of the fast 'Open Map ISO' path"
+    # No "mp0 is slower than the fast path" timing assert: with warm disk
+    # caches (geo_index_cache/) mp0 now loads in about a second. That mp0
+    # stays OUT of the fast path is checked structurally instead, by the
+    # available_layers() asserts on either side of this call.
 
     assert data.available_layers() == viewer.FAST_LAYERS + ["mp0"], \
         "once mp0 is ready, available_layers() must include it alongside every fast layer"

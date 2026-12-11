@@ -1077,9 +1077,8 @@ def find_nearest_point(features, click_lon, click_lat, center_lat, scale, max_px
     degrees -- this is what makes a flat pixel-radius cutoff meaningful
     regardless of latitude or zoom level, and it's a one-line reuse of the
     existing projection math rather than a new distance model. This is a
-    plain, dependency-free scan over the in-memory point lists (no spatial
-    index) -- deliberately not over-engineered per the task's own guidance,
-    since a pick happens once per click, not once per redraw.
+    brute-force numpy scan over every in-memory point (no spatial index) --
+    a pick happens once per click, not once per redraw.
 
     Returns a dict (WITHOUT a "number" key -- the caller, App._on_point_pick,
     assigns that on a successful pick) with every field a future session
@@ -1089,21 +1088,62 @@ def find_nearest_point(features, click_lon, click_lat, center_lat, scale, max_px
     cos_lat = math.cos(math.radians(center_lat))
     if abs(cos_lat) < 1e-9:
         cos_lat = 1e-9 if cos_lat >= 0 else -1e-9
-    best = None
-    best_d2 = max_px * max_px
-    for feat_idx, feat in enumerate(features):
-        pts = feat.get("points") or ()
-        for pt_idx, (lon, lat) in enumerate(pts):
-            dx = (lon - click_lon) * cos_lat * scale
-            dy = (lat - click_lat) * scale
-            d2 = dx * dx + dy * dy
-            if d2 <= best_d2:
-                best_d2 = d2
-                best = (feat_idx, pt_idx)
-    if best is None:
+    # Vectorized over every point at once. Same arithmetic, same order as
+    # the old per-point loop (so the same float results), and the same tie
+    # rule: the old loop's `<=` kept the LAST point at the minimum
+    # distance, hence `[-1]` below.
+    packed = _packed_points(features)
+    if packed is None:
         return None
-    feat_idx, pt_idx = best
-    return _point_info(features[feat_idx], pt_idx)
+    xy_all, starts, owners = packed
+    dx = (xy_all[:, 0] - click_lon) * cos_lat * scale
+    dy = (xy_all[:, 1] - click_lat) * scale
+    d2 = dx * dx + dy * dy
+    d2_min = d2.min()
+    if not d2_min <= max_px * max_px:
+        return None
+    flat = int(np.flatnonzero(d2 == d2_min)[-1])
+    # Map the flat index back to (feature, point-within-feature).
+    part = int(np.searchsorted(starts, flat, side="right")) - 1
+    return _point_info(features[owners[part]], flat - int(starts[part]))
+
+
+# One-entry cache for _packed_points(): the App replaces self.features with
+# a NEW list whenever the loaded area changes, so "same list object, same
+# length" means "same points". Holding the list itself (not its id())
+# rules out a recycled id matching a different list.
+_PACKED_POINTS_CACHE = {"features": None, "n": -1, "packed": None}
+
+
+def _packed_points(features):
+    """All points of `features` as one (N, 2) float64 array, plus `starts`
+    (offset of each contributing feature's first point, with a final
+    total) and `owners` (index into `features` of each contributing
+    feature; features with no points are skipped). None if there are no
+    points. Reuses the per-feature "_xy" arrays App._redraw_process_chunk()
+    caches, and caches the packed result for repeated clicks on the same
+    feature list."""
+    c = _PACKED_POINTS_CACHE
+    if c["features"] is features and c["n"] == len(features):
+        return c["packed"]
+    parts = []
+    owners = []
+    for feat_idx, feat in enumerate(features):
+        pts = feat.get("points")
+        if not pts:
+            continue
+        xy = feat.get("_xy")
+        if xy is None:
+            xy = feat["_xy"] = np.asarray(pts, dtype=np.float64)
+        parts.append(xy)
+        owners.append(feat_idx)
+    if parts:
+        starts = np.cumsum([0] + [len(p) for p in parts])
+        packed = (np.concatenate(parts), starts, owners)
+    else:
+        packed = None
+    c["features"], c["n"], c["packed"] = features, len(features), packed
+    return packed
 
 
 def find_nearest_poi(pois, click_lon, click_lat, center_lat, scale, max_px=POI_PICK_RADIUS_PX):
@@ -1422,6 +1462,57 @@ def _predict_seg_divided(raw, declen, feature, features):
     zero_rate = zero_either / n8 * 100.0
     prediction = "divided" if zero_rate < 3.0 else "non-divided"
     return {"n8": n8, "zero_rate": zero_rate, "prediction": prediction}
+
+
+def _route_like_mask(name_cols):
+    """Vectorized `iof_reader.is_route_like_name()` over a (rows x
+    RD_NAME_SIZE) uint8 array of raw eeu.rd name fields, each cut at its
+    first NUL byte. Same pattern as that function's regex,
+    `^[A-Za-z]{0,4}-?\\d{1,5}[A-Za-z]?$` (including `$` also matching
+    just before one trailing newline), checked as: a leading letter run
+    of at most 4, an optional hyphen, a digit run of 1-5, an optional
+    single letter, then the end of the name. Returns a bool array."""
+    rows = np.ascontiguousarray(name_cols)
+    n, width = rows.shape
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+    cols = np.arange(width)[None, :]
+    r = np.arange(n)
+    is_letter = ((rows >= 65) & (rows <= 90)) | ((rows >= 97) & (rows <= 122))
+    is_digit = (rows >= 48) & (rows <= 57)
+
+    def first_true(mask):
+        return np.where(mask.any(axis=1), mask.argmax(axis=1), width)
+
+    def byte_at(pos):
+        return np.where(pos < width, rows[r, np.minimum(pos, width - 1)], 0)
+
+    name_len = first_true(rows == 0)
+    p = first_true(~is_letter)
+    q = p + (byte_at(p) == 45)
+    e = first_true(~is_digit & (cols >= q[:, None]))
+    after = e + np.isin(byte_at(e), np.r_[65:91, 97:123])
+    ends = (after == name_len) | ((byte_at(after) == 10) & (after + 1 == name_len))
+    return (p <= 4) & (e - q >= 1) & (e - q <= 5) & ends
+
+
+class _LazyRdNames:
+    """Sequence of eeu.rd record names for the given record indices,
+    decoded on access instead of up front -- the route-shield index holds
+    ~520K of them but only ever reads a handful per redraw."""
+
+    __slots__ = ("_body", "_rd_idx")
+
+    def __init__(self, body, rd_idx):
+        self._body = body
+        self._rd_idx = rd_idx
+
+    def __len__(self):
+        return len(self._rd_idx)
+
+    def __getitem__(self, i):
+        off = int(self._rd_idx[i]) * rdn.RD_RECORD_SIZE + rdn.RD_NAME_OFFSET
+        return self._body[off:off + rdn.RD_NAME_SIZE].split(b"\x00", 1)[0].decode("latin-1")
 
 
 class MapData:
@@ -1833,7 +1924,7 @@ class MapData:
         8-24m at full-layer scale) when the k-d tree can't be parsed for
         this layer (e.g. `eeuz.fea`, which doesn't use this table format
         at all) or comes back empty."""
-        bi = mcr.build_kdtree_bbox_index(self.layer_paths[layer])
+        bi = mcr.build_kdtree_bbox_index_cached(self.layer_paths[layer], self.geo_index_cache_dir)
         if not bi:
             bi = mcr.build_bbox_index_cached(self.layer_paths[layer], self.geo_index_cache_dir)
         self.bbox_indexes[layer] = bi
@@ -1876,7 +1967,7 @@ class MapData:
         different use (e.g. combined with a second, independent signal)
         without needing to re-scan -- not dead weight, but also not
         wired into any live filtering path today."""
-        hints = mcr.scan_native_geo_hints(self.layer_paths[layer])
+        hints = mcr.scan_native_geo_hints_cached(self.layer_paths[layer], self.geo_index_cache_dir)
         self.native_hints[layer] = hints
         lon_ids = [t for t, (x, axis) in hints.items() if axis == "lon"]
         lat_ids = [t for t, (x, axis) in hints.items() if axis == "lat"]
@@ -1931,7 +2022,7 @@ class MapData:
         for layer in FAST_LAYERS:
             if progress:
                 progress("Locating tiles in %s..." % layer)
-            self.directories[layer] = mcr.read_directory(self.layer_paths[layer])
+            self.directories[layer] = mcr.read_directory_cached(self.layer_paths[layer], self.geo_index_cache_dir)
             if progress:
                 progress("Building geo-index for %d %s tiles..." % (
                     self.directories[layer]["num_tiles"], layer))
@@ -1965,6 +2056,13 @@ class MapData:
         self.si_records = sir.read_si(self.si_path)
         if progress:
             progress("Segment classification ready: %d records." % len(self.si_records))
+
+        # Built here, during the background load, rather than lazily on the
+        # first redraw that needs a route shield -- that redraw runs on the
+        # UI thread and would otherwise freeze for the whole build.
+        if progress:
+            progress("Indexing route numbers (eeu.rd)...")
+        self._ensure_route_code_index()
 
     def load_heavy_layer(self, progress=None):
         """Geo-index HEAVY_LAYER ("mp0") -- the slow part (README §3.6/§10:
@@ -2005,7 +2103,7 @@ class MapData:
 
             if progress:
                 progress("Locating tiles in %s..." % layer)
-            self.directories[layer] = mcr.read_directory(self.layer_paths[layer])
+            self.directories[layer] = mcr.read_directory_cached(self.layer_paths[layer], self.geo_index_cache_dir)
             if progress:
                 progress(
                     "Building geo-index for %d street-level tiles "
@@ -2883,11 +2981,12 @@ class MapData:
         record lookup (nearest_route_code() below) resolves within 1km
         for 98.0% of a random highway-point sample, Bulgaria-wide.
 
-        One-time cost: a Python loop over every `highway=True` record
-        (not vectorizable further -- `is_route_like_name()` is a regex
-        test, not a numpy op), name bytes read straight from rd_cache's
-        already-resident `body` (same reshape `road_naming.RdCache.
-        highway_names()` already uses). No-op if already built."""
+        One-time cost, kept small: `_route_like_mask()` (a numpy version
+        of `is_route_like_name()`'s regex) checks every `highway=True`
+        record at once, and names are decoded only when a shield actually
+        needs one (see `_LazyRdNames`). Name bytes are read straight from
+        rd_cache's already-resident `body` (same reshape `road_naming.
+        RdCache.highway_names()` already uses). No-op if already built."""
         if self._route_code_name is not None:
             return
         self._route_code_lon = np.array([], dtype=np.float64)
@@ -2900,17 +2999,11 @@ class MapData:
         arr = np.frombuffer(rc.body, dtype=np.uint8, count=n * rdn.RD_RECORD_SIZE).reshape(n, rdn.RD_RECORD_SIZE)
         idxs = np.nonzero(rc.highway)[0]
         name_cols = arr[idxs, rdn.RD_NAME_OFFSET:rdn.RD_NAME_OFFSET + rdn.RD_NAME_SIZE]
-        lons, lats, names = [], [], []
-        for row_i in range(len(idxs)):
-            raw = name_cols[row_i].tobytes().split(b"\x00", 1)[0]
-            if raw and iofr.is_route_like_name(raw):
-                rd_i = int(idxs[row_i])
-                lons.append(rc.lon[rd_i])
-                lats.append(rc.lat[rd_i])
-                names.append(raw.decode("latin-1"))
-        self._route_code_lon = np.array(lons, dtype=np.float64)
-        self._route_code_lat = np.array(lats, dtype=np.float64)
-        self._route_code_name = names
+        keep = _route_like_mask(name_cols)
+        rd_idx = idxs[keep]
+        self._route_code_lon = np.asarray(rc.lon[rd_idx], dtype=np.float64)
+        self._route_code_lat = np.asarray(rc.lat[rd_idx], dtype=np.float64)
+        self._route_code_name = _LazyRdNames(rc.body, rd_idx)
 
     def nearest_route_code(self, lon, lat, max_radius_deg=0.009):
         """Nearest real route-code name (A1/E79/B32/...) to (lon, lat),
@@ -5867,6 +5960,9 @@ class App:
             "connected_roads_on": connected_roads_on,
             "road_label_candidates": [],
             "motorway_midpoints": [],
+            # Read once per redraw, not once per feature: a Tk variable
+            # read is a real Tcl round-trip, and the loop runs per road.
+            "show_junctions": self.show_junctions_var.get(),
             "features": self.features,
             "idx": 0,
             "view_span_m": span_m_for_scale(self.scale, w, h),
@@ -5905,14 +6001,27 @@ class App:
         # (see MapGLFrame's own docstring): pan_x/pan_y are applied once,
         # at draw time, as a GL translate -- not baked into these buffers.
         chunk_feats = [feats[i] for i in range(idx, end) if len(feats[i]["points"]) >= 2]
-        all_lons = np.fromiter(
-            (lon for feat in chunk_feats for lon, lat in feat["points"]), dtype=np.float64)
-        all_lats = np.fromiter(
-            (lat for feat in chunk_feats for lon, lat in feat["points"]), dtype=np.float64)
-        if len(all_lons):
-            all_cx, all_cy = self._to_canvas_nopan_vec(all_lons, all_lats)
+        # Each feature's (lon, lat) array is built once and kept on the
+        # feature itself (features live in MapData.tile_caches for the
+        # session), instead of re-flattening every point through a Python
+        # generator on every redraw.
+        xy_parts = []
+        for feat in chunk_feats:
+            xy = feat.get("_xy")
+            if xy is None:
+                xy = feat["_xy"] = np.asarray(feat["points"], dtype=np.float64)
+            xy_parts.append(xy)
+        if xy_parts:
+            xy_all = np.concatenate(xy_parts)
+            all_cx, all_cy = self._to_canvas_nopan_vec(xy_all[:, 0], xy_all[:, 1])
+            # Plain Python floats from here on: the loop below reads
+            # coordinates one at a time, and indexing a numpy array per
+            # element is several times slower than indexing a list.
+            all_cx = all_cx.tolist()
+            all_cy = all_cy.tolist()
         else:
-            all_cx = all_cy = np.array([], dtype=np.float64)
+            all_cx = all_cy = []
+        show_junctions = state["show_junctions"]
 
         pos = 0
         for feat in chunk_feats:
@@ -6193,7 +6302,7 @@ class App:
             # touches that node) -- only the segment's own TWO endpoints
             # can be junctions; intermediate shape points are real
             # geometry, not real nodes.
-            if connected_roads_on and self.show_junctions_var.get() and self.data is not None:
+            if connected_roads_on and show_junctions and self.data is not None:
                 layer, tile_id = feat.get("layer"), feat.get("tile_id")
                 node_degree = self.data.topo_caches.get(layer, {}).get(tile_id, {}).get("node_degree", {})
                 for node_id, pt_idx in ((feat.get("left_node"), 0), (feat.get("right_node"), n - 1)):

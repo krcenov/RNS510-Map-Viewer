@@ -172,6 +172,8 @@ import re
 import struct
 import zlib
 
+import numpy as np
+
 import parcel_reader as _pr
 
 
@@ -301,19 +303,27 @@ def find_first_tile(path, scan_bytes=16_000_000, start=80, window=300_000):
     with _open(path) as f:
         f.seek(start)
         data = f.read(scan_bytes)
-    for i in range(len(data) - 1):
-        if not _is_zlib_header(data[i], data[i + 1]):
-            continue
-        do = zlib.decompressobj()
-        try:
-            out = do.decompress(data[i:i + window])
-        except zlib.error:
-            continue
-        if not do.eof or not out:
-            continue
-        consumed = window - len(do.unused_data)
-        if consumed <= len(out) * 1.3 + 32:  # reject implausible expansion
-            return start + i, len(out), consumed
+    # Same candidate test as _is_zlib_header(), vectorized, in 1MB chunks
+    # so a tile near the start is found without scanning the whole window
+    # (a Python loop over every byte cost seconds per layer).
+    arr = np.frombuffer(data, dtype=np.uint8)
+    chunk = 1_000_000
+    for lo in range(0, max(len(arr) - 1, 0), chunk):
+        hi = min(lo + chunk + 1, len(arr))
+        b0 = arr[lo:hi - 1].astype(np.int32)
+        b1 = arr[lo + 1:hi].astype(np.int32)
+        for j in np.nonzero(((b0 & 0x0F) == 8) & ((b0 * 256 + b1) % 31 == 0))[0].tolist():
+            i = lo + j
+            do = zlib.decompressobj()
+            try:
+                out = do.decompress(data[i:i + window])
+            except zlib.error:
+                continue
+            if not do.eof or not out:
+                continue
+            consumed = window - len(do.unused_data)
+            if consumed <= len(out) * 1.3 + 32:  # reject implausible expansion
+                return start + i, len(out), consumed
     return None
 
 
@@ -556,17 +566,27 @@ def scan_native_geo_hints(path):
         region = f.read(directory["table_start"] - 80)
 
     hints = {}
-    for pos in range(len(region) - 13):
-        a = struct.unpack_from("<i", region, pos)[0]
-        b = struct.unpack_from("<i", region, pos + 4)[0]
-        c = struct.unpack_from("<i", region, pos + 8)[0]
-        if 0 <= b < n_tiles and c == b + 1:
-            x = a / 100000.0
-            if -180 <= x <= 180 and abs(x) > 0.01:
-                tag = region[pos + 12]
-                axis = "lon" if tag == 0x88 else "lat" if tag == 0x89 else None
-                if axis is not None:
-                    hints[b] = (x, axis)
+    n = len(region) - 13
+    if n <= 0:
+        return hints
+    # Vectorized form of the original per-byte struct.unpack_from() loop
+    # (same test, same results): an int32 read at EVERY byte offset, built
+    # from the 4 possible alignments. The plain loop cost several seconds
+    # per layer on the reference disc.
+    raw = np.frombuffer(region, dtype=np.uint8)
+    at = np.empty(len(region) - 3, dtype=np.int64)
+    for k in range(4):
+        view = raw[k:k + ((len(raw) - k) // 4) * 4].view("<i4")
+        at[k::4] = view[:len(at[k::4])]
+    a = at[:n]
+    b = at[4:4 + n]
+    c = at[8:8 + n]
+    x = a / 100000.0
+    tags = raw[12:12 + n]
+    ok = ((b >= 0) & (b < n_tiles) & (c == b + 1) & (x >= -180) & (x <= 180) & (np.abs(x) > 0.01)
+          & ((tags == 0x88) | (tags == 0x89)))
+    for pos in np.nonzero(ok)[0].tolist():
+        hints[int(b[pos])] = (float(x[pos]), "lon" if tags[pos] == 0x88 else "lat")
     return hints
 
 
@@ -1299,6 +1319,27 @@ def build_bbox_index_cached(path, cache_dir):
     "geo_index_"/"bbox_index_" filename prefix keeps their digests
     apart even on the same path)."""
     return _cached(cache_dir, "bbox_index", path, build_bbox_index)
+
+
+def read_directory_cached(path, cache_dir):
+    """read_directory(path), cached on disk the same way as
+    build_geo_index_cached() -- the result never changes for a given
+    disc, so reopening the same ISO skips the first-tile search and table
+    parse entirely."""
+    return _cached(cache_dir, "directory", path, read_directory)
+
+
+def scan_native_geo_hints_cached(path, cache_dir):
+    """scan_native_geo_hints(path), cached on disk (see read_directory_
+    cached())."""
+    return _cached(cache_dir, "native_hints", path, scan_native_geo_hints)
+
+
+def build_kdtree_bbox_index_cached(path, cache_dir):
+    """build_kdtree_bbox_index(path), cached on disk (see read_directory_
+    cached()). An empty result is cached too, so a layer without a
+    parseable k-d tree doesn't retry the traversal on every open."""
+    return _cached(cache_dir, "kdtree_bbox", path, build_kdtree_bbox_index)
 
 
 def find_tile_for_coord_bbox(bbox_index, geo_index, lon, lat, pad_deg=0.002):
