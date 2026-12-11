@@ -50,8 +50,9 @@ is constant.  The pairs are relative to the blob start:
 
 Index 1 is `alt`, 3 is `exc_alt`; the other indices are other DBAL sections
 (turn restrictions, drivable times, signs, addresses, ADAS, lanes, ...).
-Only the five sections above are decoded here.  Entries beyond index 16 are
-NOT all simple `(offset,count)` pairs -- do not parse them as such.
+Only the five sections above are decoded here.  The whole 326-byte header
+is read by `read_pcl_offs()` (field names from `eeu.mod`'s `pcl_offs`);
+past entry 16 it is not a uniform run of `(offset,count)` pairs.
 
 Positions section
 -----------------
@@ -181,11 +182,99 @@ def read_header(blob: bytes) -> dict:
     }
 
 
+# Full `pcl_offs` header, as named by eeu.mod's schema: 89 uint16 fields,
+# then 24 x (flags, no_of_segments, no_of_shape_points) `adas_shape_counts`
+# rows, then node_radius_total_cnt, no_of_segs_with_node_radius (326 bytes).
+PCL_OFFS_FIELDS = (
+    'pos_list', 'pos_cnt', 'alt_list', 'alt_cnt',
+    'exc_pos_list', 'exc_pos_cnt', 'exc_alt_list', 'exc_alt_cnt',
+    'node_list', 'node_cnt', 'seg_list', 'seg_cnt',
+    'attr_list', 'attr_cnt', 'abs_addr_list', 'abs_addr_cnt',
+    'short_addr_list', 'short_addr_cnt', 'long_addr_list', 'long_addr_cnt',
+    'adas_list', 'adas_cnt', 'adas_speed_list', 'adas_speed_cnt',
+    'adas_oot_list', 'adas_oot_cnt', 'truck_list', 'truck_cnt',
+    'truck_speed_list', 'truck_speed_cnt', 'truck_oot_list', 'truck_oot_cnt',
+    'shape_list', 'shape_cnt', 'shape_size', 'turn_res_list',
+    'turn_res_cnt', 'abs_addr_list_2', 'abs_addr_cnt_2', 'short_addr_list_2',
+    'short_addr_cnt_2', 'long_addr_list_2', 'long_addr_cnt_2', 'turn_info_list',
+    'turn_info_cnt', 'turn_info_time_dep_cnt', 'turn_info_vehicle_dep_cnt',
+    'drivable_time_dependent_list', 'drivable_time_dependent_cnt',
+    'drivable_info_list', 'drivable_info_cnt',
+    'drivable_info_time_and_vehicle_dep_cnt',
+    'drivable_oot_list', 'drivable_oot_cnt', 'lane_offs_list', 'lane_offs_cnt',
+    'lane_list', 'lane_cnt', 'lane_conn_list', 'lane_conn_cnt',
+    'lane_pair_list', 'lane_pair_cnt', 'lane_arm_list', 'lane_arm_cnt',
+    'slope_offs_list', 'slope_offs_cnt', 'slope_list', 'slope_cnt',
+    'citylistid_list', 'citylistid_cnt', 'intersection_view_list',
+    'intersection_view_count', 'intersection_view_arm_list',
+    'intersection_view_arm_cnt', 'intersection_view_image_name_list',
+    'intersection_view_image_name_size', 'junction_view_list',
+    'junction_view_count', 'junction_view_image_name_list',
+    'junction_view_image_name_size', 'traffic_sign_list', 'traffic_sign_cnt',
+    'traffic_sign_exc_list', 'traffic_sign_exc_cnt', 'overtaking_list',
+    'overtaking_cnt', 'traffic_sign_total_text_length', 'adas2_list',
+    'adas2_cnt',
+)
+PCL_OFFS_SIZE = 326
+_PCL_OFFS = struct.Struct('<%dH' % (len(PCL_OFFS_FIELDS) + 24 * 3 + 2))
+assert _PCL_OFFS.size == PCL_OFFS_SIZE
+# Every `*_list` offset and the field right after it (its count/size).
+PCL_SECTIONS = tuple(
+    (f, PCL_OFFS_FIELDS[i + 1]) for i, f in enumerate(PCL_OFFS_FIELDS)
+    if f.endswith('_list') or f.endswith('_list_2'))
+_PCL_IDX = {f: i for i, f in enumerate(PCL_OFFS_FIELDS)}
+_PCL_SECTION_IDX = tuple((_PCL_IDX[f], _PCL_IDX[c]) for f, c in PCL_SECTIONS)
+
+
+def read_pcl_offs(blob: bytes) -> dict:
+    """The whole 326-byte parcel header as named fields.
+
+    Returns every PCL_OFFS_FIELDS entry, plus `adas_shape_counts` (24 dicts:
+    `flags` and its bits shape_height/slope/radius_present, shape_present,
+    node_radius_present, `no_of_segments`, `no_of_shape_points`) and
+    `node_radius_total_cnt` / `no_of_segs_with_node_radius`."""
+    if len(blob) < PCL_OFFS_SIZE:
+        raise ValueError(f'parcel too short: {len(blob)} bytes')
+    v = _PCL_OFFS.unpack_from(blob, 0)
+    n = len(PCL_OFFS_FIELDS)
+    out = dict(zip(PCL_OFFS_FIELDS, v[:n]))
+    rows = []
+    for k in range(24):
+        flags, nseg, npts = v[n + 3 * k:n + 3 * k + 3]
+        rows.append({
+            'flags': flags,
+            'shape_height_present': flags & 1,
+            'shape_slope_present': (flags >> 1) & 1,
+            'shape_radius_present': (flags >> 2) & 1,
+            'shape_present': (flags >> 3) & 1,
+            'node_radius_present': (flags >> 4) & 3,
+            'no_of_segments': nseg,
+            'no_of_shape_points': npts,
+        })
+    out['adas_shape_counts'] = rows
+    out['node_radius_total_cnt'], out['no_of_segs_with_node_radius'] = v[-2:]
+    return out
+
+
+def section_offsets(blob: bytes) -> list[tuple[str, int, int]]:
+    """`(list_field, offset, count)` for every non-empty section in the
+    header, sorted by offset (blob order is not header order: e.g. the
+    `*_addr_list_2` sections sit right after `short_addr_list`)."""
+    v = _PCL_OFFS.unpack_from(blob, 0)
+    return sorted(((PCL_OFFS_FIELDS[i], v[i], v[j]) for i, j in _PCL_SECTION_IDX if v[j]),
+                  key=lambda s: s[1])
+
+
 def _section_size(blob: bytes, table: Sequence[tuple], index: int) -> int:
-    """Section end = nearest larger offset among the real sections 0..16."""
+    """Section end = nearest larger offset among ALL non-empty sections of
+    the full header (not just entries 0..16: on mg layers turn restrictions
+    or drivable data can follow the segments)."""
     off = table[index][0]
-    later = [table[j][0] for j in range(HEADER_ENTRIES)
-             if table[j][1] and table[j][0] > off]
+    if len(blob) < PCL_OFFS_SIZE:
+        later = [table[j][0] for j in range(HEADER_ENTRIES)
+                 if table[j][1] and table[j][0] > off]
+    else:
+        later = [o for _, o, _ in section_offsets(blob) if o > off]
     return (min(later) - off) if later else (len(blob) - off)
 
 

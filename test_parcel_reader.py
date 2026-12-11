@@ -56,6 +56,31 @@ def check_fixture():
     assert len(p['addresses']['long']) == EXPECTED['long_addr']
     assert p['segments_tail'] == b'', len(p['segments_tail'])
 
+    # Full 326-byte pcl_offs header: agrees with the 17-entry table, the
+    # non-empty sections are distinct offsets inside the blob, and the 24
+    # adas_shape_counts rows partition the segments (shape rows first).
+    # Fixed-size records fill their section exactly once every section's
+    # end is known (short_addr: 32 x 11 bytes, then abs_addr_list_2).
+    h = pr.read_pcl_offs(blob)
+    t = p['header']['table']
+    for name, i in (('pos', 0), ('exc_pos', 2), ('node', 4), ('seg', 5),
+                    ('abs_addr', 7), ('short_addr', 8), ('shape', 16)):
+        assert (h[name + '_list'], h[name + '_cnt']) == t[i], (name, t[i])
+    offs = [o for _, o, _ in pr.section_offsets(blob)]
+    assert len(set(offs)) == len(offs) and offs[0] == 326 and offs[-1] <= len(blob)
+    for name, rec in (('abs_addr', 7), ('short_addr', 11), ('abs_addr_list_2', 7),
+                      ('short_addr_list_2', 11)):
+        lf = name if name.endswith('_2') else name + '_list'
+        cf = lf.replace('_list', '_cnt')
+        nxt = [o for o in offs if o > h[lf]]
+        assert (min(nxt) if nxt else len(blob)) - h[lf] == rec * h[cf], name
+    rows = h['adas_shape_counts']
+    assert len(rows) == 24
+    assert sum(r['no_of_segments'] for r in rows) == EXPECTED['segments']
+    assert sum(r['no_of_segments'] for r in rows if r['shape_present']) == EXPECTED['shapes']
+    later = [o for o in offs if o > h['shape_list']]
+    assert h['shape_size'] == (min(later) if later else len(blob)) - h['shape_list']
+
     # Every node reference points at a real segment; every segment endpoint
     # points at a real position array (main or exc, per its marker).
     for nd in p['nodes']:
