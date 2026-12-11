@@ -297,6 +297,36 @@ def _seg_to_road_id(blob, table):
     return dict(zip(np.concatenate(segs).tolist(), np.concatenate(rids).tolist()))
 
 
+def decode_arrays(blob):
+    """Fast equivalent of parse_parcel() + build_polylines(), as arrays.
+    Returns None if Numba is unavailable or the parcel needs the reference
+    decoder; otherwise a tuple
+    (seginfo, left, right, starts, lon_deg, lat_deg, seg_to_road_id):
+    int64 per-segment arrays, `starts` (n_seg + 1) offsets into the
+    float64 point arrays, and the {seg: road_id} dict."""
+    if not HAVE_NUMBA:
+        return None
+    hdr = _pr.read_header(blob)  # raises exactly like the reference path
+    t = hdr["table"]
+    pos_off, pos_cnt = hdr["positions"]
+    exc_off, exc_cnt = hdr["exc_positions"]
+    seg_off, seg_cnt = hdr["segments"]
+    nodes_off, _ = hdr["nodes"]
+    shp_off, shp_cnt = hdr["shapes"]
+    b = np.frombuffer(blob, dtype=np.uint8)
+    ok, seginfo, left, right, starts, pt_lon, pt_lat = _kernel(
+        b,
+        pos_off, _pr._section_size(blob, t, _pr.TAB_POSITIONS), pos_cnt,
+        exc_off, _pr._section_size(blob, t, _pr.TAB_EXC_POSITIONS), exc_cnt,
+        seg_off, _pr._section_size(blob, t, _pr.TAB_SEGMENTS), seg_cnt,
+        nodes_off, _pr._section_size(blob, t, _pr.TAB_NODES),
+        shp_off, shp_cnt)
+    if not ok:
+        return None
+    return (seginfo, left, right, starts[:seg_cnt + 1], pt_lon / 1e5, pt_lat / 1e5,
+            _seg_to_road_id(blob, t))
+
+
 def decode_polylines(blob):
     """Fast equivalent of parse_parcel() + build_polylines() for the map
     viewer. Returns None if Numba is unavailable or the parcel needs the

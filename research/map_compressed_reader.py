@@ -6208,3 +6208,94 @@ def build_tile_features_from_parcel(blob, name_lookup=None):
             "feature_index": len(features),
         })
     return features, node_degree, node_coord
+
+
+def build_tile_arrays_from_parcel(blob):
+    """Array form of build_tile_features_from_parcel(): the same segments
+    (those with >= 2 points, in the same order) as one dict of numpy
+    arrays instead of one dict per segment.
+
+    Returns (arrays, node_degree, node_coord), where `arrays` holds
+    "xy" (N, 2) float64 lon/lat degrees of every kept segment's points,
+    concatenated; "starts" (m + 1) int64 offsets into "xy"; and per kept
+    segment int64 "left", "right", "seginfo" and "road_id" (-1 = no
+    address-list entry). node_degree/node_coord are the same dicts
+    build_tile_features_from_parcel() returns, in the same key order.
+    Names are not resolved here (the caller maps "road_id" itself)."""
+    fast = _pf.decode_arrays(blob)
+    if fast is not None:
+        seginfo, left, right, starts, lon, lat, seg_to_road_id = fast
+        n_seg = len(seginfo)
+        road_id = np.full(n_seg, -1, dtype=np.int64)
+        if seg_to_road_id:
+            segs = np.fromiter(seg_to_road_id.keys(), dtype=np.int64, count=len(seg_to_road_id))
+            rids = np.fromiter(seg_to_road_id.values(), dtype=np.int64, count=len(seg_to_road_id))
+            ok = (segs >= 0) & (segs < n_seg)
+            road_id[segs[ok]] = rids[ok]
+    else:
+        parsed = _pr.parse_parcel(blob)
+        polylines = _pr.build_polylines(parsed)
+        seg_to_road_id = {}
+        for key in ("abs", "short", "long"):
+            for rec in parsed["addresses"][key]:
+                seg_to_road_id[rec["seg"]] = rec["road_id"]
+        n_seg = len(polylines)
+        road_id = np.array([seg_to_road_id.get(p["seg"], -1) for p in polylines], dtype=np.int64)
+        lens = np.array([len(p["points_deg"]) for p in polylines], dtype=np.int64)
+        starts = np.zeros(n_seg + 1, dtype=np.int64)
+        np.cumsum(lens, out=starts[1:])
+        flat = np.array([c for p in polylines for pt in p["points_deg"] for c in pt],
+                        dtype=np.float64).reshape(-1, 2)
+        lon, lat = flat[:, 0], flat[:, 1]
+        seginfo = np.array([p["seginfo_index"] for p in polylines], dtype=np.int64)
+        left = np.array([p["left_node"] for p in polylines], dtype=np.int64)
+        right = np.array([p["right_node"] for p in polylines], dtype=np.int64)
+
+    # Keep segments with >= 2 points (build_tile_features_from_parcel()'s
+    # own filter), then pack their points.
+    lens = np.diff(starts)
+    keep = np.flatnonzero(lens >= 2)
+    if len(keep) == n_seg:
+        xy = np.empty((int(starts[-1]), 2), dtype=np.float64)
+        xy[:, 0] = lon[:starts[-1]]
+        xy[:, 1] = lat[:starts[-1]]
+        new_starts = starts.astype(np.int64, copy=True)
+    else:
+        klens = lens[keep]
+        new_starts = np.zeros(len(keep) + 1, dtype=np.int64)
+        np.cumsum(klens, out=new_starts[1:])
+        total = int(new_starts[-1])
+        src = np.arange(total, dtype=np.int64) + np.repeat(starts[keep] - new_starts[:-1], klens)
+        xy = np.empty((total, 2), dtype=np.float64)
+        xy[:, 0] = lon[src]
+        xy[:, 1] = lat[src]
+    left, right = left[keep], right[keep]
+    arrays = {
+        "xy": xy,
+        "starts": new_starts,
+        "left": left,
+        "right": right,
+        "seginfo": seginfo[keep],
+        "road_id": road_id[keep],
+    }
+
+    # node_degree/node_coord in build_tile_features_from_parcel()'s own
+    # insertion order: left then right endpoint of each segment in turn.
+    m = len(keep)
+    if m:
+        seq = np.empty(2 * m, dtype=np.int64)
+        seq[0::2] = left
+        seq[1::2] = right
+        uniq, first, counts = np.unique(seq, return_index=True, return_counts=True)
+        order = np.argsort(first, kind="stable")
+        uniq, first, counts = uniq[order], first[order], counts[order]
+        # Endpoint point index of sequence entry k: segment k // 2's first
+        # point (even k) or last point (odd k).
+        seg_of = first // 2
+        pt = np.where(first % 2 == 0, new_starts[seg_of], new_starts[seg_of + 1] - 1)
+        ids = uniq.tolist()
+        node_degree = dict(zip(ids, counts.tolist()))
+        node_coord = dict(zip(ids, map(tuple, xy[pt].tolist())))
+    else:
+        node_degree, node_coord = {}, {}
+    return arrays, node_degree, node_coord

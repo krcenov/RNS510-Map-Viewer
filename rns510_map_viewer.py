@@ -117,12 +117,10 @@ What changed vs. the v1 raw-lines viewer (see README §10 for full details)
    that TILE's own decoded feature list, the feature's byte offset within
    the decompressed tile, the point's index within that feature's own
    "points" list, decoded (lon, lat), and any road_naming-matched name.
-   MapData.decode_tile() now tags every decoded feature dict with
-   "layer"/"tile_id"/"tile_offset"/"tile_declen"/"feature_index" so this
-   survives flat pooling across layers/tiles and name_features()'s
-   dict-copy (road_naming.name_features() copies the input dict with
-   `dict(feat)`, so any extra keys already on a feature ride along
-   unchanged). Each pick is numbered, drawn on the canvas as a small ring +
+   Every decoded feature carries "layer"/"tile_id"/"tile_offset"/
+   "tile_declen"/"feature_index" (today read from its TileSegments, see
+   MapData.decode_tile()) so this survives flat pooling across
+   layers/tiles. Each pick is numbered, drawn on the canvas as a small ring +
    number (App._redraw()'s new picked-points pass, positioned in (lon,lat)
    so marks stay correctly placed across pan/zoom), and appended as a
    plain-text row to a new selectable/copyable `tk.Text` panel
@@ -329,6 +327,8 @@ Known v2 limitations (explicit, not oversights) -- see README §10:
     for the full writeup.
 """
 
+import bisect
+import collections.abc
 import io
 import json
 import functools
@@ -1108,37 +1108,267 @@ def _rgb_key(hex_color, size):
 
 
 def _render_cache(feat):
-    """Per-segment cache dict for view-independent render data (its numpy
-    point array, its render plan). MapData.decode_tile() creates it on the
-    ORIGINAL decoded feature; ensure_area_loaded()'s `dict(feat)` copies
-    then share that same dict, so a segment's cache survives every new
-    pooled copy instead of being rebuilt per area load."""
+    """Per-feature cache dict for view-independent render data (its numpy
+    point array, its render plan), for features that aren't tile-backed
+    (TileSegments keep their own per-tile cache)."""
     rc = feat.get("_render_cache")
     if rc is None:
         rc = feat["_render_cache"] = {}
     return rc
 
 
-def _whole_tile_run(feats, i):
-    """If feats[i:] starts with exactly one decoded tile's full segment
-    list, in order (each feature's shared _render_cache is that tile's
-    own, see MapData.decode_tile()), return that tile's segment count;
-    else 0."""
-    rc = feats[i].get("_render_cache")
-    if rc is None or rc.get("ti") != 0:
-        return 0
-    rcs = rc["tile"]["rcs"]
-    m = len(rcs)
-    if i + m > len(feats):
-        return 0
-    for j in range(1, m):
-        if feats[i + j].get("_render_cache") is not rcs[j]:
-            return 0
-    return m
+class TileSegments(collections.abc.Sequence):
+    """One decoded tile's road segments, stored as arrays (MapData.
+    decode_tile()): every segment's points in one (N, 2) float64 lon/lat
+    array `xy`, segment i being xy[starts[i]:starts[i + 1]], plus per-
+    segment int64 `left`/`right` (real node ids), `seginfo` (eeu.si
+    index) and `road_id` (-1 = none), object array `names` (eeu.rd name
+    via road_id, or None) and bool array `highway`.
+
+    Acts as a read-only sequence of Segment views (dict-like, with the
+    same keys the old per-segment feature dicts had), so code that wants
+    one segment at a time still can; the redraw and click-identify paths
+    read the arrays directly instead.
+
+    `naming` is (named_ranges_per_segment, is_highway_array) once
+    MapData.ensure_area_loaded() has run nearest-coordinate name matching
+    on this tile (layers without address data), else None (every segment
+    is one run named by its own road_id). `block` caches App's render
+    plan for this tile."""
+
+    __slots__ = ("layer", "tile_id", "tile_offset", "tile_declen", "unresolved",
+                 "xy", "starts", "left", "right", "seginfo", "road_id", "names",
+                 "highway", "naming", "block", "_segs", "_base_ranges", "__weakref__")
+
+    def __init__(self, layer, tile_id, tile_offset, tile_declen, unresolved, arrays=None,
+                 names=None, highway=None):
+        self.layer = layer
+        self.tile_id = tile_id
+        self.tile_offset = tile_offset
+        self.tile_declen = tile_declen
+        self.unresolved = unresolved
+        if arrays is None:
+            arrays = {"xy": np.zeros((0, 2), dtype=np.float64),
+                      "starts": np.zeros(1, dtype=np.int64)}
+            for k in ("left", "right", "seginfo", "road_id"):
+                arrays[k] = np.zeros(0, dtype=np.int64)
+        self.xy = arrays["xy"]
+        self.starts = arrays["starts"]
+        self.left = arrays["left"]
+        self.right = arrays["right"]
+        self.seginfo = arrays["seginfo"]
+        self.road_id = arrays["road_id"]
+        m = len(self.left)
+        self.names = names if names is not None else np.full(m, None, dtype=object)
+        self.highway = highway if highway is not None else np.zeros(m, dtype=bool)
+        self.naming = None
+        self.block = None
+        self._segs = None
+        self._base_ranges = None
+
+    @property
+    def tiles(self):
+        return (self,)
+
+    def __len__(self):
+        return len(self.starts) - 1
+
+    def segments(self):
+        segs = self._segs
+        if segs is None:
+            segs = self._segs = tuple(Segment(self, i) for i in range(len(self)))
+        return segs
+
+    def __getitem__(self, i):
+        return self.segments()[i]
+
+    def __iter__(self):
+        return iter(self.segments())
+
+    def __eq__(self, other):
+        return _seq_eq(self, other)
+
+    __hash__ = object.__hash__
+
+    def is_highway_array(self):
+        naming = self.naming
+        return naming[1] if naming is not None else self.highway
+
+    def ranges(self, i):
+        """Segment i's named_ranges list: [(start, end, name), ...]."""
+        naming = self.naming
+        if naming is not None:
+            return naming[0][i]
+        base = self._base_ranges
+        if base is None:
+            ends = (np.diff(self.starts) - 1).tolist()
+            base = self._base_ranges = [[(0, e, nm)] for e, nm in zip(ends, self.names.tolist())]
+        return base[i]
+
+
+def _seq_eq(a, b):
+    if a is b:
+        return True
+    if not isinstance(b, (list, tuple, collections.abc.Sequence)) or isinstance(b, str):
+        return NotImplemented
+    if len(a) != len(b):
+        return False
+    return all(x == y for x, y in zip(a, b))
+
+
+def _seg_points(t, i):
+    s, e = int(t.starts[i]), int(t.starts[i + 1])
+    return list(map(tuple, t.xy[s:e].tolist()))
+
+
+def _seg_road_id(t, i):
+    r = int(t.road_id[i])
+    return None if r < 0 else r
+
+
+# Segment's built-in keys (the old per-segment feature dict's keys).
+_SEG_GETTERS = {
+    "points": _seg_points,
+    "named_ranges": lambda t, i: t.ranges(i),
+    "left_node": lambda t, i: int(t.left[i]),
+    "right_node": lambda t, i: int(t.right[i]),
+    "road_id": _seg_road_id,
+    "is_highway": lambda t, i: bool(t.is_highway_array()[i]),
+    "seginfo_index": lambda t, i: int(t.seginfo[i]),
+    "feature_index": lambda t, i: i,
+    "layer": lambda t, i: t.layer,
+    "tile_id": lambda t, i: t.tile_id,
+    "tile_offset": lambda t, i: t.tile_offset,
+    "tile_declen": lambda t, i: t.tile_declen,
+    "topology_unresolved": lambda t, i: t.unresolved,
+}
+
+
+class Segment(collections.abc.MutableMapping):
+    """Dict-like view of segment `i` of a TileSegments. Reads come from the
+    tile's arrays; keys set on the view (e.g. a cache) are kept on the
+    view itself and take precedence."""
+
+    __slots__ = ("tile", "i", "_extra")
+
+    def __init__(self, tile, i):
+        self.tile = tile
+        self.i = i
+        self._extra = None
+
+    @property
+    def n(self):
+        return int(self.tile.starts[self.i + 1] - self.tile.starts[self.i])
+
+    @property
+    def xy(self):
+        st = self.tile.starts
+        return self.tile.xy[st[self.i]:st[self.i + 1]]
+
+    def __getitem__(self, key):
+        extra = self._extra
+        if extra is not None and key in extra:
+            return extra[key]
+        g = _SEG_GETTERS.get(key)
+        if g is None:
+            raise KeyError(key)
+        return g(self.tile, self.i)
+
+    def __setitem__(self, key, value):
+        if self._extra is None:
+            self._extra = {}
+        self._extra[key] = value
+
+    def __delitem__(self, key):
+        if self._extra is None or key not in self._extra:
+            raise KeyError(key)
+        del self._extra[key]
+
+    def __iter__(self):
+        yield from _SEG_GETTERS
+        if self._extra:
+            yield from (k for k in self._extra if k not in _SEG_GETTERS)
+
+    def __len__(self):
+        extra = self._extra or ()
+        return len(_SEG_GETTERS) + sum(1 for k in extra if k not in _SEG_GETTERS)
+
+    def __repr__(self):
+        return "Segment(%s tile %s #%d)" % (self.tile.layer, self.tile.tile_id, self.i)
+
+
+class FeatureList(collections.abc.Sequence):
+    """The pooled road segments of an area load (MapData.
+    ensure_area_loaded()): the non-empty TileSegments in `tiles`, in
+    order, read as one flat sequence of Segment views."""
+
+    __slots__ = ("tiles", "_ends", "__weakref__")
+
+    def __init__(self, tiles=()):
+        self.tiles = [t for t in tiles if len(t)]
+        self._ends = list(itertools.accumulate(len(t) for t in self.tiles))
+
+    def __len__(self):
+        return self._ends[-1] if self._ends else 0
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[k] for k in range(*i.indices(len(self)))]
+        n = len(self)
+        if i < 0:
+            i += n
+        if not 0 <= i < n:
+            raise IndexError("FeatureList index out of range")
+        k = bisect.bisect_right(self._ends, i)
+        base = self._ends[k - 1] if k else 0
+        return self.tiles[k].segments()[i - base]
+
+    def __iter__(self):
+        for t in self.tiles:
+            yield from t.segments()
+
+    def __eq__(self, other):
+        return _seq_eq(self, other)
+
+    __hash__ = object.__hash__
+
+
+def _count_points_and_named_runs(features):
+    """(total points, number of named runs) over `features`."""
+    tiles = _tiles_of(features)
+    if tiles is None:
+        n_points = sum(len(f["points"]) for f in features)
+        n_named = sum(1 for f in features for (_, _, name) in f.get("named_ranges", ()) if name)
+        return n_points, n_named
+    n_points = sum(len(t.xy) for t in tiles)
+    n_named = 0
+    for t in tiles:
+        if t.naming is not None:
+            n_named += sum(1 for rr in t.naming[0] for (_, _, name) in rr if name)
+        else:
+            n_named += sum(1 for name in t.names.tolist() if name)
+    return n_points, n_named
+
+
+def _tiles_of(features):
+    """The TileSegments behind `features` (a FeatureList or a single
+    TileSegments), or None for any other sequence of feature dicts."""
+    if isinstance(features, (FeatureList, TileSegments)):
+        return features.tiles
+    return None
+
+
+def _feat_len(feat):
+    """Number of points of one feature (dict or Segment)."""
+    if type(feat) is Segment:
+        return feat.n
+    return len(feat["points"])
 
 
 def _feat_xy(feat):
     """A feature's points as an (n, 2) float64 array, built once."""
+    if type(feat) is Segment:
+        return feat.xy
     rc = _render_cache(feat)
     xy = rc.get("xy")
     if xy is None:
@@ -1213,11 +1443,24 @@ def _packed_points(features):
     c = _PACKED_POINTS_CACHE
     if c["features"] is features and c["n"] == len(features):
         return c["packed"]
+    tiles = _tiles_of(features)
+    if tiles is not None:
+        # Tile arrays: every segment has >= 2 points, so every feature
+        # contributes and owners is the identity.
+        if tiles:
+            xy = np.concatenate([t.xy for t in tiles])
+            offs = np.cumsum([0] + [len(t.xy) for t in tiles[:-1]])
+            starts = np.concatenate([t.starts[:-1] + o for t, o in zip(tiles, offs.tolist())]
+                                    + [np.array([len(xy)], dtype=np.int64)])
+            packed = (xy, starts, range(len(features)))
+        else:
+            packed = None
+        c["features"], c["n"], c["packed"] = features, len(features), packed
+        return packed
     parts = []
     owners = []
     for feat_idx, feat in enumerate(features):
-        pts = feat.get("points")
-        if not pts:
+        if not _feat_len(feat) if type(feat) is Segment else not feat.get("points"):
             continue
         parts.append(_feat_xy(feat))
         owners.append(feat_idx)
@@ -1356,24 +1599,48 @@ def find_nearest_line_segment(features, topo_caches, click_lon, click_lat, cente
     if abs(cos_lat) < 1e-9:
         cos_lat = 1e-9 if cos_lat >= 0 else -1e-9
 
-    def proj(lon, lat):
-        return (lon - click_lon) * cos_lat * scale, (lat - click_lat) * scale
-
-    best = None
-    best_d2 = max_px * max_px
-    for feat, a_idx, b_idx in _iter_high_confidence_edges(features, topo_caches):
-        lon_a, lat_a = feat["points"][a_idx]
-        lon_b, lat_b = feat["points"][b_idx]
-        ax, ay = proj(lon_a, lat_a)
-        bx, by = proj(lon_b, lat_b)
-        d2 = _point_segment_dist2(0.0, 0.0, ax, ay, bx, by)
-        if d2 <= best_d2:
-            best_d2 = d2
-            best = (feat, a_idx, b_idx)
-    if best is None:
+    del topo_caches  # unused -- see _iter_high_confidence_edges()
+    # Vectorized over every drawn edge at once: the same edges
+    # _iter_high_confidence_edges() yields, the same arithmetic in the same
+    # order as _point_segment_dist2() (so the same float results), and the
+    # same tie rule (its `<=` kept the LAST edge at the minimum distance).
+    packed = _packed_points(features)
+    if packed is None:
         return None
-    feat, a_idx, b_idx = best
-    return _point_info(feat, a_idx), _point_info(feat, b_idx)
+    xy_all, starts, owners = packed
+    tiles = _tiles_of(features)
+    if tiles is not None:
+        unresolved = np.concatenate([np.full(len(t), bool(t.unresolved)) for t in tiles])
+    else:
+        unresolved = np.array([bool(features[o].get("topology_unresolved")) for o in owners], dtype=bool)
+    lens = np.diff(starts)
+    n_edges = np.where(unresolved, 0, np.maximum(lens - 1, 0))
+    a = _ranges_to_index(np.stack((starts[:-1], starts[:-1] + n_edges), axis=1).ravel())
+    if not len(a):
+        return None
+    ax = (xy_all[a, 0] - click_lon) * cos_lat * scale
+    ay = (xy_all[a, 1] - click_lat) * scale
+    bx = (xy_all[a + 1, 0] - click_lon) * cos_lat * scale
+    by = (xy_all[a + 1, 1] - click_lat) * scale
+    dx, dy = bx - ax, by - ay
+    seg_len2 = dx * dx + dy * dy
+    degenerate = seg_len2 <= 1e-12
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = ((0.0 - ax) * dx + (0.0 - ay) * dy) / np.where(degenerate, 1.0, seg_len2)
+    t = np.maximum(0.0, np.minimum(1.0, t))
+    cx, cy = ax + t * dx, ay + t * dy
+    ex = np.where(degenerate, 0.0 - ax, 0.0 - cx)
+    ey = np.where(degenerate, 0.0 - ay, 0.0 - cy)
+    d2 = ex * ex + ey * ey
+    hits = np.flatnonzero(d2 <= max_px * max_px)
+    if not len(hits):
+        return None
+    d2_min = d2[hits].min()
+    flat = int(a[hits[d2[hits] == d2_min][-1]])
+    part = int(np.searchsorted(starts, flat, side="right")) - 1
+    feat = features[owners[part]]
+    a_idx = flat - int(starts[part])
+    return _point_info(feat, a_idx), _point_info(feat, a_idx + 1)
 
 
 def bbox_contains(outer, inner, tol=1e-9):
@@ -1622,7 +1889,7 @@ class MapData:
     dynamic-loading feature depends on -- documented here per the task
     brief's request to write down whatever granularity was chosen):
     ------------------------------------------------------------------
-    - `tile_caches` {layer: {tile_id: decode_features() result}} -- ONE
+    - `tile_caches` {layer: {tile_id: TileSegments}} (decode_tile()) -- ONE
       cache per layer, keyed separately, because tile_id numbering is
       independent per layer (mg3's tile_id 100 and mp0's tile_id 100 are
       unrelated tiles) -- pooling multiple layers together at once must not
@@ -1686,6 +1953,7 @@ class MapData:
         self.cty_path = None         # rns510_iso.IsoFileRef, set by load() -- no extraction (README §4)
         self.si_path = None          # rns510_iso.IsoFileRef, set by load() -- no extraction
         self.si_records = None      # list[si_reader.SegInfo], set by load() -- index == a feature's own "seginfo_index"
+        self._si_arrays = None      # si_arrays() cache: (si_records, rank, divided, paved)
 
         self.layer_paths = {}       # {layer: rns510_iso.IsoFileRef into the ISO -- no extraction, see load()}
         self.directories = {}       # {layer: mcr.read_directory() result}
@@ -1818,8 +2086,9 @@ class MapData:
         # exact `named` list already built for that tile set. Without
         # this, EVERY call (every pan/zoom/resize, not just ones that
         # decode a new tile) rebuilt the WHOLE pooled feature list from
-        # scratch -- `dict(feat)` for every single pooled feature, plus
-        # re-scanning all of them for `unresolved_by_tile` -- even though
+        # scratch -- at the time a `dict(feat)` copy of every pooled
+        # feature (now a FeatureList view over the tiles, no copies), plus
+        # re-scanning all of them for unresolved tiles -- even though
         # `match_feature()` itself was already properly cached per-tile
         # above. Measured: ~150-300ms on every redraw over an 80K-feature
         # viewport, just for that bookkeeping, paid again even when zero
@@ -2608,18 +2877,12 @@ class MapData:
         for layer, tile_ids in (self.active_tile_ids or {}).items():
             cache = self.tile_caches.get(layer, {})
             for tid in tile_ids:
-                feats = cache.get(tid)
-                if not feats:
+                tile = cache.get(tid)
+                if not tile or len(tile.xy) < 2:
                     continue
-                lons = []
-                lats = []
-                for feat in feats:
-                    for lon, lat in feat.get("points", ()):
-                        lons.append(lon)
-                        lats.append(lat)
-                if len(lons) < 2:
-                    continue
-                boxes[(layer, tid)] = (min(lons), max(lons), min(lats), max(lats))
+                lo = tile.xy.min(axis=0).tolist()
+                hi = tile.xy.max(axis=0).tolist()
+                boxes[(layer, tid)] = (lo[0], hi[0], lo[1], hi[1])
         return boxes
 
     def _road_name_lookup(self, road_id):
@@ -2639,13 +2902,42 @@ class MapData:
         is_highway = bool(self.rd_cache.highway[road_id])
         return name, is_highway
 
+    def _names_for_road_ids(self, road_ids):
+        """_road_name_lookup() over an int64 array of road ids (-1 = none),
+        one lookup per distinct id: (object array of names, bool array of
+        highway bits), aligned with `road_ids`."""
+        uniq, inv = np.unique(road_ids, return_inverse=True)
+        lut_names = np.full(len(uniq), None, dtype=object)
+        lut_hw = np.zeros(len(uniq), dtype=bool)
+        for k, rid in enumerate(uniq.tolist()):
+            if rid >= 0:
+                lut_names[k], lut_hw[k] = self._road_name_lookup(rid)
+        return lut_names[inv.ravel()], lut_hw[inv.ravel()]
+
+    def si_arrays(self):
+        """eeu.si's rank/divided/paved as numpy arrays (index = a segment's
+        seginfo index), built once from `si_records`; None until load()
+        has read eeu.si."""
+        recs = self.si_records
+        if recs is None:
+            return None
+        cached = self._si_arrays
+        if cached is None or cached[0] is not recs:
+            rank = np.fromiter((r.rank for r in recs), dtype=np.int64, count=len(recs))
+            divided = np.fromiter((bool(r.divided) for r in recs), dtype=bool, count=len(recs))
+            paved = np.fromiter((bool(r.paved) for r in recs), dtype=bool, count=len(recs))
+            cached = self._si_arrays = (recs, rank, divided, paved)
+        return cached[1:]
+
     def decode_tile(self, layer, tile_id, want_adjacency=False, want_seg_predict=False):
         """Decompress one tile and decode it with the REAL segment/node
-        parcel model (a later session -- `mcr.build_tile_features_from_
+        parcel model (a later session -- `mcr.build_tile_arrays_from_
         parcel()`, see `research/mp0-parcel-internals.md` and the wiki's
         MAP_COMPRESSED Container Format page for the full writeup of why
-        this replaces `decode_features()`'s own polyline model). Each
-        returned "feature" is now one real road SEGMENT (left node +
+        this replaces `decode_features()`'s own polyline model). Returns a
+        TileSegments: the tile's segments as arrays, read one at a time
+        as dict-like Segment views. Each
+        "feature" is now one real road SEGMENT (left node +
         shape points + right node), not an arbitrarily-chained run of
         coordinate-block points -- real connectivity (which segments
         touch which node) and real naming (`eeu.rd` via each segment's
@@ -2692,45 +2984,20 @@ class MapData:
             f.seek(offset)
             raw = zlib.decompress(f.read(complen))
 
+        # Stored as arrays (TileSegments), not one dict per segment: at a
+        # wide view an area load pools hundreds of thousands of segments,
+        # and building a dict + a list of point tuples for each one was
+        # most of the load time.
         try:
-            features, node_degree, node_coord = mcr.build_tile_features_from_parcel(
-                raw, name_lookup=self._road_name_lookup)
+            arrays, node_degree, node_coord = mcr.build_tile_arrays_from_parcel(raw)
             unresolved = False
         except Exception:
-            features, node_degree, node_coord = [], {}, {}
+            arrays, node_degree, node_coord = None, {}, {}
             unresolved = True
-
-        kept = []
-        for feat in features:
-            feat["layer"] = layer
-            feat["tile_id"] = tile_id
-            feat["tile_offset"] = offset
-            feat["tile_declen"] = declen
-            feat["feature_index"] = len(kept)
-            feat["topology_unresolved"] = unresolved
-            kept.append(feat)
-
-        # Render caches (see _render_cache()/_whole_tile_run()), built
-        # here because decode_tile() runs on the background loader thread:
-        # one (n, 2) float64 array for the whole tile, each segment's own
-        # array a view into it, plus a per-tile dict App._redraw() keeps
-        # its cached tile render plan in.
-        if kept and all(len(f["points"]) >= 2 for f in kept):
-            # fromiter over the flattened floats: several times faster than
-            # np.array() over a list of (lon, lat) tuples.
-            n_total = sum(len(f["points"]) for f in kept)
-            tile_xy = np.fromiter(
-                itertools.chain.from_iterable(itertools.chain.from_iterable(f["points"] for f in kept)),
-                dtype=np.float64, count=2 * n_total).reshape(-1, 2)
-            tile_rc = {"xy": tile_xy}
-            rcs = []
-            pos = 0
-            for j, feat in enumerate(kept):
-                n = len(feat["points"])
-                rc = feat["_render_cache"] = {"xy": tile_xy[pos:pos + n], "tile": tile_rc, "ti": j}
-                rcs.append(rc)
-                pos += n
-            tile_rc["rcs"] = tuple(rcs)
+        names = highway = None
+        if arrays is not None and len(arrays["road_id"]):
+            names, highway = self._names_for_road_ids(arrays["road_id"])
+        kept = TileSegments(layer, tile_id, offset, declen, unresolved, arrays, names, highway)
 
         self.topo_caches[layer][tile_id] = {"node_degree": node_degree, "unresolved": unresolved}
         self._node_coord_caches[layer][tile_id] = node_coord
@@ -3346,23 +3613,22 @@ class MapData:
         if cache_key == self._named_features_cache_key:
             named = self._named_features_cache_result
         else:
-            named = []
+            # No per-segment copies: the pooled list is a FeatureList view
+            # over the cached tiles themselves (see TileSegments).
+            tiles = []
             for layer in layers:
                 cache = self.tile_caches[layer]
                 for tid in per_layer_tile_ids[layer]:
-                    feats = cache.get(tid)
-                    if not feats:
-                        continue
-                    named.extend(dict(feat) for feat in feats)
+                    tile = cache.get(tid)
+                    if tile:
+                        tiles.append(tile)
+            named = FeatureList(tiles)
 
-            unresolved_by_tile = {}
-            for feat in named:
-                if feat.get("topology_unresolved") or feat.get("layer") != "mp0":
-                    unresolved_by_tile.setdefault((feat["layer"], feat["tile_id"]), []).append(feat)
-            if unresolved_by_tile:
+            to_match = [t for t in named.tiles if t.unresolved or t.layer != "mp0"]
+            if to_match:
                 if progress:
                     progress("Matching decoded features against real road names...")
-                rd_index = self.rd_index_for_bbox(*ebox)
+                rd_index = None
                 # Shared across every tile resolved in THIS batch (a later
                 # session, perf fix) -- real segments share real junction
                 # NODE coordinates with their neighbors (bit-identical, not
@@ -3371,27 +3637,37 @@ class MapData:
                 # own docstring for the measured 3.2x duplication rate this
                 # cuts out. Exact, not an approximation.
                 point_cache = {}
-                for (layer, tid), feats in unresolved_by_tile.items():
-                    ncache = self.name_caches[layer]
-                    key = (tid, name_tol_m)
+                highway_names = self.highway_names
+                for tile in to_match:
+                    ncache = self.name_caches[tile.layer]
+                    key = (tile.tile_id, name_tol_m)
                     ranges_list = ncache.get(key)
                     if ranges_list is None:
-                        ranges_list = [rdn.match_feature(feat["points"], rd_index, tol_m=name_tol_m,
+                        if rd_index is None:
+                            rd_index = self.rd_index_for_bbox(*ebox)
+                        pts = tile.xy.tolist()
+                        st = tile.starts.tolist()
+                        ranges_list = [rdn.match_feature(pts[st[i]:st[i + 1]], rd_index, tol_m=name_tol_m,
                                                            point_cache=point_cache)
-                                        for feat in feats]
+                                        for i in range(len(st) - 1)]
                         ncache[key] = ranges_list
-                    for feat, named_ranges in zip(feats, ranges_list):
-                        feat["named_ranges"] = named_ranges
-                        if not feat.get("is_highway"):
-                            # `is_highway` came from the new model's own
-                            # road_id lookup, which is never available here
-                            # (see above) -- fall back to the OLD name-based
-                            # proxy (real eeu.rd `highway` bit, just reached
-                            # via name match instead of an exact road_id) so
-                            # highway coloring still works on these layers.
-                            name = _name_at_point(named_ranges, 0)
-                            highway_names = self.highway_names
-                            feat["is_highway"] = bool(name and highway_names and name in highway_names)
+                    naming = tile.naming
+                    if naming is not None and naming[0] is ranges_list and naming[2] is highway_names:
+                        continue
+                    # `is_highway` from the tile's own road_id lookup is
+                    # never available on these layers (see above) -- fall
+                    # back to the OLD name-based proxy (real eeu.rd
+                    # `highway` bit, just reached via name match instead of
+                    # an exact road_id) so highway coloring still works.
+                    hw = tile.highway.copy()
+                    if highway_names:
+                        for i, named_ranges in enumerate(ranges_list):
+                            if not hw[i]:
+                                name = _name_at_point(named_ranges, 0)
+                                hw[i] = bool(name and name in highway_names)
+                    # One assignment, so a redraw on the main thread never
+                    # sees ranges and highway bits from different calls.
+                    tile.naming = (ranges_list, hw, highway_names)
 
             self._named_features_cache_key = cache_key
             self._named_features_cache_result = named
@@ -5686,8 +5962,7 @@ class App:
             self.scale = scale_for_zoom_span_m(
                 DEFAULT_ZOOM_SPAN_M, self.canvas.winfo_width(), self.canvas.winfo_height())
             self._redraw()
-            n_points = sum(len(f["points"]) for f in self.features)
-            n_named = sum(1 for f in self.features for (_, _, name) in f.get("named_ranges", ()) if name)
+            n_points, n_named = _count_points_and_named_runs(self.features)
             n_tiles = sum(len(ids) for ids in result["tile_ids"].values())
             self._set_status(
                 "Loaded %d tile(s) across %d layer(s) near (%.5f, %.5f): %d road features "
@@ -5741,16 +6016,15 @@ class App:
         cos_lat = math.cos(math.radians(self.center_lat)) or 1e-9
         outlier_limit = span_deg * 2.5
         max_wx = max_wy = 1e-6
-        for feat in features:
-            for lon, lat in feat["points"]:
-                wx = abs((lon - self.center_lon) * cos_lat)
-                wy = abs(lat - self.center_lat)
-                if wx > outlier_limit or wy > outlier_limit:
-                    continue
-                if wx > max_wx:
-                    max_wx = wx
-                if wy > max_wy:
-                    max_wy = wy
+        packed = _packed_points(features)
+        if packed is not None:
+            xy = packed[0]
+            wx = np.abs((xy[:, 0] - self.center_lon) * cos_lat)
+            wy = np.abs(xy[:, 1] - self.center_lat)
+            ok = ~((wx > outlier_limit) | (wy > outlier_limit))
+            if ok.any():
+                max_wx = max(max_wx, float(wx[ok].max()))
+                max_wy = max(max_wy, float(wy[ok].max()))
         if max_wx <= 1e-6 and max_wy <= 1e-6:
             max_wx = max_wy = span_deg * cos_lat
         return 0.45 * min(w, h) / max(max_wx, max_wy)
@@ -6102,15 +6376,8 @@ class App:
         worker; touches no Tk state. Best-effort: on any error the redraw
         simply builds whatever plan is missing itself."""
         try:
-            i = 0
-            n = len(features)
-            while i < n:
-                m = _whole_tile_run(features, i)
-                if m:
-                    self._tile_block_plan(features, i, m, plan_key)
-                    i += m
-                else:
-                    i += 1
+            for tile in _tiles_of(features) or ():
+                self._tile_block_plan(tile, plan_key)
         except Exception:
             pass
 
@@ -6128,55 +6395,252 @@ class App:
         Vectorized: everything about a segment's drawing that doesn't
         depend on the view (road tier, bucket keys, dashed/divided, dot
         sizes, label ranges, junction degrees) is precomputed ONCE into a
-        cached "block plan" of numpy index arrays (_block_plan()) -- per
-        whole decoded TILE when a run of features is exactly one tile's
-        segments (the normal case: ensure_area_loaded() pools tiles in
-        order), else per single feature. Per redraw, each block costs a
-        few numpy appends, and every bucket is then filled by one numpy
-        gather over the chunk's projected points."""
+        cached "block plan" of numpy index arrays -- per decoded TILE
+        (_tile_block_plan()) when `features` is tile-backed (a FeatureList
+        or TileSegments, the normal case), else per single feature
+        (_single_block_plan(), e.g. a hand-built list of feature dicts).
+        Per redraw, each block costs a few numpy appends, and every bucket
+        is then filled by one numpy gather over the chunk's projected
+        points."""
         if gen != self._redraw_gen:
             return  # superseded -- a newer _redraw() has since started
         state = self._redraw_state
         feats = state["features"]
-        n_feats = len(feats)
+        tiles = _tiles_of(feats)
+        units = tiles if tiles is not None else feats
+        n_units = len(units)
         idx = state["idx"]
         plan_key = state["plan_key"]
 
         blocks = []
         count = 0
-        while idx < n_feats and count < self._REDRAW_CHUNK_SIZE:
-            m = _whole_tile_run(feats, idx)
-            if m:
-                blocks.append(self._tile_block_plan(feats, idx, m, plan_key))
+        while idx < n_units and count < self._REDRAW_CHUNK_SIZE:
+            if tiles is not None:
+                tile = tiles[idx]
+                if len(tile):
+                    blocks.append(self._tile_block_plan(tile, plan_key))
+                count += len(tile)
             else:
-                m = 1
-                if len(feats[idx]["points"]) >= 2:
+                if _feat_len(feats[idx]) >= 2:
                     blocks.append(self._single_block_plan(feats[idx], plan_key))
-            idx += m
-            count += m
+                count += 1
+            idx += 1
         if blocks:
             self._emit_road_blocks(state, blocks)
 
         state["idx"] = idx
-        if idx < n_feats:
+        if idx < n_units:
             self.root.after(1, lambda: self._redraw_process_chunk(gen))
         else:
             self._redraw_finish(gen)
 
-    def _tile_block_plan(self, feats, i, m, plan_key):
-        """Cached block plan for feats[i:i+m], which _whole_tile_run() has
-        confirmed is exactly one decoded tile's segments, in order. Reused
-        while the redraw toggles (`plan_key`) and every segment's
-        `named_ranges` object are unchanged."""
-        tile = feats[i]["_render_cache"]["tile"]
-        named = tuple(feats[i + j].get("named_ranges") for j in range(m))
-        cached = tile.get("block")
-        if (cached is not None and cached[0] == plan_key
-                and all(a is b for a, b in zip(cached[1], named))):
+    def _tile_block_plan(self, tile, plan_key):
+        """Cached block plan for one TileSegments. Reused while the redraw
+        toggles (`plan_key`) and the tile's name matching (`naming`) are
+        unchanged."""
+        naming = tile.naming
+        cached = tile.block
+        if cached is not None and cached[0] == plan_key and cached[1] is naming:
             return cached[2]
-        block = self._block_plan(feats[i:i + m], plan_key, tile.get("xy"))
-        tile["block"] = (plan_key, named, block)
+        block = self._tile_render_plan(tile, plan_key)
+        tile.block = (plan_key, naming, block)
         return block
+
+    # Point index offset per segment in _tile_render_plan()'s sort keys:
+    # key = segment * _SLOTS + slot (entry/label order within the segment).
+    _SLOTS = 1 << 20
+
+    def _tile_render_plan(self, tile, plan_key):
+        """Vectorized _block_plan() for a whole TileSegments: the same block
+        (same groups in the same first-seen order, same ranges, labels and
+        midpoints) as folding _feature_render_plan() over its segments.
+        Segments whose name ranges are anything but one run over the whole
+        segment (possible only after nearest-coordinate name matching)
+        still go through _feature_render_plan() one at a time."""
+        connected_roads_on, show_junctions, _ = plan_key
+        data = self.data
+        m = len(tile)
+        st = tile.starts
+        first = st[:-1]
+        n = np.diff(st)
+        seg = np.arange(m, dtype=np.int64)
+        S = self._SLOTS
+
+        # eeu.si rank/divided/paved per segment (see _feature_render_plan()).
+        si = data.si_arrays() if data is not None else None
+        if si is not None and len(si[0]):
+            rank_all, div_all, paved_all = si
+            sidx = tile.seginfo
+            si_ok = (sidx >= 0) & (sidx < len(rank_all))
+            safe = np.where(si_ok, sidx, 0)
+            rank = np.where(si_ok, rank_all[safe], -1)
+            divided = si_ok & div_all[safe]
+            unpaved = si_ok & ~paved_all[safe]
+        else:
+            si_ok = np.zeros(m, dtype=bool)
+            rank = np.full(m, -1, dtype=np.int64)
+            divided = unpaved = si_ok
+        is_mw = np.where(si_ok, rank >= 3, tile.is_highway_array())
+        is_art = si_ok & (rank >= 1)
+        label_max = np.where(is_mw, float(LABEL_MAX_SPAN_M_MOTORWAY),
+                             np.where(is_art, float(LABEL_MAX_SPAN_M_ARTERIAL),
+                                      float(LABEL_MAX_SPAN_M_LOCAL)))
+
+        # Per-segment name (one run over the whole segment), or a
+        # "complex" flag for anything else.
+        naming = tile.naming
+        if naming is None:
+            names = tile.names
+            simple = np.ones(m, dtype=bool)
+        else:
+            names = np.full(m, None, dtype=object)
+            simple = np.ones(m, dtype=bool)
+            n_list = n.tolist()
+            for i, rr in enumerate(naming[0]):
+                if not rr:
+                    continue
+                if len(rr) == 1 and rr[0][0] == 0 and rr[0][1] == n_list[i] - 1:
+                    names[i] = rr[0][2]
+                else:
+                    simple[i] = False
+        # Names are str or None: truthy = not None and not "".
+        not_none = np.not_equal(names, None).astype(bool)
+        named = not_none & np.not_equal(names, "").astype(bool)
+
+        keys = []
+        key_ids = {}
+
+        def kid(gkey):
+            k = key_ids.get(gkey)
+            if k is None:
+                k = key_ids[gkey] = len(keys)
+                keys.append(gkey)
+            return k
+
+        e_order, e_gid, e_a, e_b = [], [], [], []
+
+        def add(mask, slot, gid, a, b):
+            sel = np.flatnonzero(mask)
+            if not len(sel):
+                return
+            e_order.append(sel * S + slot)
+            e_gid.append(np.broadcast_to(gid, (m,))[sel])
+            e_a.append(first[sel] + np.broadcast_to(a, (m,))[sel])
+            e_b.append(first[sel] + np.broadcast_to(b, (m,))[sel])
+
+        lines_drawn = connected_roads_on and data is not None and not tile.unresolved
+        if lines_drawn:
+            mw = simple & is_mw
+            if mw.any():
+                gb = np.where(divided, kid((_RK_DIVIDED, 0, _rgb_key(HIGHWAY_BORDER_COLOR, 4.8))),
+                              kid((_RK_EDGES, 0, _rgb_key(HIGHWAY_BORDER_COLOR, 4.8))))
+                gf = np.where(divided, kid((_RK_DIVIDED, 0, _rgb_key(HIGHWAY_COLOR, 2.2))),
+                              kid((_RK_EDGES, 0, _rgb_key(HIGHWAY_COLOR, 2.2))))
+                add(mw, 0, gb, 0, n - 1)
+                add(mw, 1, gf, 0, n - 1)
+            art = simple & ~is_mw & is_art
+            if art.any():
+                g = np.where(rank >= 2, kid((_RK_EDGES, 0, _rgb_key(ARTERIAL_COLOR, 2.0))),
+                             kid((_RK_EDGES, 0, _rgb_key(SECONDARY_COLOR, 1.6))))
+                add(art, 0, g, 0, n - 1)
+            plain = simple & ~is_mw & ~is_art
+            if plain.any():
+                g = np.empty(m, dtype=np.int64)
+                for t in (0, 1):
+                    for nm in (False, True):
+                        style = (ROAD_COLOR_MAJOR, 1.6) if nm else (ROAD_COLOR_UNNAMED, 1.0)
+                        sel = plain & (unpaved == bool(t)) & (named == nm)
+                        if sel.any():
+                            g[sel] = kid((_RK_EDGES, t, _rgb_key(*style)))
+                add(plain, 0, g, 0, n - 1)
+        else:
+            g = np.empty(m, dtype=np.int64)
+            for radius, sel in ((1.6, n >= 60), (1.3, (n < 60) & (n >= 15)),
+                                (1.1, (n < 15) & not_none), (1.0, (n < 15) & ~not_none)):
+                sel = sel & simple
+                if sel.any():
+                    g[sel] = kid((_RK_DOTS, 2, _rgb_key(DOT_COLOR, radius * 2)))
+            add(simple, 2, g, 0, n)
+
+        if connected_roads_on and show_junctions and data is not None:
+            nd = data.topo_caches.get(tile.layer, {}).get(tile.tile_id, {}).get("node_degree", {})
+            if nd:
+                nk = np.fromiter(nd.keys(), dtype=np.int64, count=len(nd))
+                nv = np.fromiter(nd.values(), dtype=np.int64, count=len(nd))
+                order = np.argsort(nk)
+                nk, nv = nk[order], nv[order]
+
+                def degree(nodes):
+                    pos = np.minimum(np.searchsorted(nk, nodes), len(nk) - 1)
+                    return np.where(nk[pos] == nodes, nv[pos], 0)
+
+                g_major = kid((_RK_DOTS, 2, _rgb_key(MAJOR_JUNCTION_COLOR, 6.4)))
+                g_minor = kid((_RK_DOTS, 2, _rgb_key(JUNCTION_COLOR, 4.8)))
+                for slot, nodes, a in ((3, tile.left, 0), (4, tile.right, n - 1)):
+                    deg = degree(nodes)
+                    add(simple & (deg >= 3), slot, np.where(deg >= 5, g_major, g_minor), a, a + 1)
+
+        # Labels of simple segments: one per named segment.
+        l_order = [seg[simple & named] * S]
+        lsel = np.flatnonzero(simple & named)
+        l_s = [first[lsel]]
+        l_e = [first[lsel] + n[lsel] - 1]
+        l_max = [label_max[lsel]]
+        l_names = [names[lsel]]
+
+        # Complex segments: the per-segment plan, keyed the same way.
+        complex_idx = np.flatnonzero(~simple).tolist()
+        if complex_idx:
+            c_order, c_gid, c_a, c_b = [], [], [], []
+            cl_order, cl_s, cl_e, cl_max, cl_names = [], [], [], [], []
+            first_list = first.tolist()
+            for i in complex_idx:
+                _, _, entries, labels = self._feature_render_plan(Segment(tile, i), plan_key)
+                base = first_list[i]
+                for slot, (gkey, a, b) in enumerate(entries):
+                    c_order.append(i * S + slot)
+                    c_gid.append(kid(gkey))
+                    c_a.append(base + a)
+                    c_b.append(base + b)
+                for slot, (s, e, name, max_span) in enumerate(labels):
+                    cl_order.append(i * S + slot)
+                    cl_s.append(base + s)
+                    cl_e.append(base + e)
+                    cl_max.append(max_span)
+                    cl_names.append(name)
+            if c_order:
+                for dst, src in ((e_order, c_order), (e_gid, c_gid), (e_a, c_a), (e_b, c_b)):
+                    dst.append(np.array(src, dtype=np.int64))
+            if cl_order:
+                l_order.append(np.array(cl_order, dtype=np.int64))
+                l_s.append(np.array(cl_s, dtype=np.int64))
+                l_e.append(np.array(cl_e, dtype=np.int64))
+                l_max.append(np.array(cl_max, dtype=np.float64))
+                obj = np.empty(len(cl_names), dtype=object)
+                obj[:] = cl_names
+                l_names.append(obj)
+
+        groups = {}
+        if e_order:
+            order = np.concatenate(e_order)
+            srt = np.argsort(order, kind="stable")
+            gid = np.concatenate(e_gid).astype(np.int64)[srt]
+            ea = np.concatenate(e_a)[srt]
+            eb = np.concatenate(e_b)[srt]
+            u, fi = np.unique(gid, return_index=True)
+            for g in u[np.argsort(fi)].tolist():
+                sel = gid == g
+                groups[keys[g]] = np.stack((ea[sel], eb[sel]), axis=1).ravel()
+
+        lo = np.concatenate(l_order)
+        lsrt = np.argsort(lo, kind="stable")
+        label_bounds = np.stack((np.concatenate(l_s)[lsrt], np.concatenate(l_e)[lsrt]), axis=1)
+        label_max_span = np.concatenate(l_max).astype(np.float64)[lsrt]
+        label_names = np.concatenate(l_names)[lsrt].tolist()
+
+        midpoints = (first + n // 2)[is_mw]
+        return (tile.xy, groups, midpoints.astype(np.int64), label_bounds.astype(np.int64),
+                label_max_span, label_names)
 
     def _single_block_plan(self, feat, plan_key):
         """Cached block plan for one feature (anything not pooled as a
@@ -6318,7 +6782,7 @@ class App:
         Folded into a cached block plan by _block_plan(); `plan_key` =
         (connected_roads_on, show_junctions, si_records_loaded)."""
         connected_roads_on, show_junctions, _ = plan_key
-        n = len(feat["points"])
+        n = _feat_len(feat)
         named_ranges = feat.get("named_ranges")
         ranges = named_ranges or [(0, n - 1, None)]
 
