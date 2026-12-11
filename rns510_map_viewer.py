@@ -332,6 +332,7 @@ Known v2 limitations (explicit, not oversights) -- see README §10:
 import io
 import json
 import functools
+import itertools
 import math
 import os
 import shutil
@@ -1059,6 +1060,92 @@ def _name_at_point(named_ranges, point_index):
     return None
 
 
+def _ranges_to_index(bounds):
+    """`bounds` = [a0, b0, a1, b1, ...] (half-open ranges) -> one int64
+    array holding a0..b0-1, a1..b1-1, ... in order."""
+    ab = np.asarray(bounds, dtype=np.int64).reshape(-1, 2)
+    starts, lengths = ab[:, 0], ab[:, 1] - ab[:, 0]
+    total = int(lengths.sum())
+    if total == 0:
+        return np.zeros(0, dtype=np.int64)
+    first = np.cumsum(lengths) - lengths  # output position of each range
+    return np.arange(total, dtype=np.int64) + np.repeat(starts - first, lengths)
+
+
+def _bucket_arrays(buckets, parts):
+    """Final float32 vertex array per bucket key: the numpy chunks the
+    chunked road loop produced for that key (in order), followed by any
+    plain-list vertices other draw passes appended. Key order = `buckets`'
+    own insertion order (GL draw order)."""
+    out = {}
+    for key, verts in buckets.items():
+        chunks = parts.get(key)
+        if not chunks:
+            out[key] = np.asarray(verts, dtype=np.float32)
+            continue
+        arrs = [c.astype(np.float32) for c in chunks]
+        if verts:
+            arrs.append(np.asarray(verts, dtype=np.float32))
+        out[key] = np.concatenate(arrs)
+    return out
+
+
+# Range kinds in App._feature_render_plan() entries: consecutive-point
+# edges, the same edges doubled/offset for a divided road, single points.
+_RK_EDGES, _RK_DIVIDED, _RK_DOTS = 0, 1, 2
+
+_RGB_KEY_CACHE = {}
+
+
+def _rgb_key(hex_color, size):
+    """GL bucket key (r, g, b, width_or_size), one shared tuple per
+    distinct key so cached render plans don't each hold their own copy."""
+    k = (hex_color, size)
+    key = _RGB_KEY_CACHE.get(k)
+    if key is None:
+        key = _RGB_KEY_CACHE[k] = _hex_to_rgb01(hex_color) + (size,)
+    return key
+
+
+def _render_cache(feat):
+    """Per-segment cache dict for view-independent render data (its numpy
+    point array, its render plan). MapData.decode_tile() creates it on the
+    ORIGINAL decoded feature; ensure_area_loaded()'s `dict(feat)` copies
+    then share that same dict, so a segment's cache survives every new
+    pooled copy instead of being rebuilt per area load."""
+    rc = feat.get("_render_cache")
+    if rc is None:
+        rc = feat["_render_cache"] = {}
+    return rc
+
+
+def _whole_tile_run(feats, i):
+    """If feats[i:] starts with exactly one decoded tile's full segment
+    list, in order (each feature's shared _render_cache is that tile's
+    own, see MapData.decode_tile()), return that tile's segment count;
+    else 0."""
+    rc = feats[i].get("_render_cache")
+    if rc is None or rc.get("ti") != 0:
+        return 0
+    rcs = rc["tile"]["rcs"]
+    m = len(rcs)
+    if i + m > len(feats):
+        return 0
+    for j in range(1, m):
+        if feats[i + j].get("_render_cache") is not rcs[j]:
+            return 0
+    return m
+
+
+def _feat_xy(feat):
+    """A feature's points as an (n, 2) float64 array, built once."""
+    rc = _render_cache(feat)
+    xy = rc.get("xy")
+    if xy is None:
+        xy = rc["xy"] = np.asarray(feat["points"], dtype=np.float64)
+    return xy
+
+
 def find_nearest_point(features, click_lon, click_lat, center_lat, scale, max_px=POINT_PICK_RADIUS_PX):
     """Click-to-identify core lookup (README §10 "v6 -> v7"): scan every
     point of every feature in `features` (the same flat, already-decoded/
@@ -1132,10 +1219,7 @@ def _packed_points(features):
         pts = feat.get("points")
         if not pts:
             continue
-        xy = feat.get("_xy")
-        if xy is None:
-            xy = feat["_xy"] = np.asarray(pts, dtype=np.float64)
-        parts.append(xy)
+        parts.append(_feat_xy(feat))
         owners.append(feat_idx)
     if parts:
         starts = np.cumsum([0] + [len(p) for p in parts])
@@ -2625,6 +2709,28 @@ class MapData:
             feat["feature_index"] = len(kept)
             feat["topology_unresolved"] = unresolved
             kept.append(feat)
+
+        # Render caches (see _render_cache()/_whole_tile_run()), built
+        # here because decode_tile() runs on the background loader thread:
+        # one (n, 2) float64 array for the whole tile, each segment's own
+        # array a view into it, plus a per-tile dict App._redraw() keeps
+        # its cached tile render plan in.
+        if kept and all(len(f["points"]) >= 2 for f in kept):
+            # fromiter over the flattened floats: several times faster than
+            # np.array() over a list of (lon, lat) tuples.
+            n_total = sum(len(f["points"]) for f in kept)
+            tile_xy = np.fromiter(
+                itertools.chain.from_iterable(itertools.chain.from_iterable(f["points"] for f in kept)),
+                dtype=np.float64, count=2 * n_total).reshape(-1, 2)
+            tile_rc = {"xy": tile_xy}
+            rcs = []
+            pos = 0
+            for j, feat in enumerate(kept):
+                n = len(feat["points"])
+                rc = feat["_render_cache"] = {"xy": tile_xy[pos:pos + n], "tile": tile_rc, "ti": j}
+                rcs.append(rc)
+                pos += n
+            tile_rc["rcs"] = tuple(rcs)
 
         self.topo_caches[layer][tile_id] = {"node_degree": node_degree, "unresolved": unresolved}
         self._node_coord_caches[layer][tile_id] = node_coord
@@ -5553,11 +5659,16 @@ class App:
         # independent of this UI.
         want_seg_predict = False
 
+        # Read on the main thread (Tk variables); the worker only uses it.
+        plan_key = self._current_plan_key()
+
         def do_load_area(progress):
-            return self.data.ensure_area_loaded(
+            result = self.data.ensure_area_loaded(
                 lon_min, lon_max, lat_min, lat_max, est_scale, progress=progress,
                 allowed_layers=allowed_layers, want_adjacency=want_adjacency,
                 want_seg_predict=want_seg_predict)
+            self._warm_render_plans(result["features"], plan_key)
+            return result
 
         def done(result, error):
             self._end_busy()
@@ -5953,6 +6064,11 @@ class App:
             "lines": {},
             "dashed_lines": {},
             "dots": {},
+            # Road-segment vertices, as numpy chunks per bucket key, one
+            # dict each for lines/dashed_lines/dots (same keys as those
+            # dicts, whose own insertion order still decides GL draw order).
+            # Combined with any plain-list vertices in _redraw_finish().
+            "road_parts": ({}, {}, {}),
             "w": w,
             "h": h,
             "placed": placed,
@@ -5960,9 +6076,10 @@ class App:
             "connected_roads_on": connected_roads_on,
             "road_label_candidates": [],
             "motorway_midpoints": [],
-            # Read once per redraw, not once per feature: a Tk variable
-            # read is a real Tcl round-trip, and the loop runs per road.
-            "show_junctions": self.show_junctions_var.get(),
+            # Everything a cached road render plan depends on besides the
+            # segments themselves (see _tile_block_plan()). The checkbox is
+            # read once per redraw: a Tk variable read is a Tcl round-trip.
+            "plan_key": self._current_plan_key(),
             "features": self.features,
             "idx": 0,
             "view_span_m": span_m_for_scale(self.scale, w, h),
@@ -5970,6 +6087,32 @@ class App:
         self._redraw_process_chunk(gen)
 
     _REDRAW_CHUNK_SIZE = 4000
+
+    def _current_plan_key(self):
+        """Cache key for road render plans: every redraw setting a plan
+        depends on besides the segments themselves. Reads Tk variables, so
+        main thread only."""
+        return (self.connected_roads_var.get(), self.show_junctions_var.get(),
+                self.data is not None and self.data.si_records is not None)
+
+    def _warm_render_plans(self, features, plan_key):
+        """Build and cache the tile render plans (_tile_block_plan()) for a
+        freshly loaded feature list, so the redraw that follows only does
+        the cheap per-view work. Called from the background area-load
+        worker; touches no Tk state. Best-effort: on any error the redraw
+        simply builds whatever plan is missing itself."""
+        try:
+            i = 0
+            n = len(features)
+            while i < n:
+                m = _whole_tile_run(features, i)
+                if m:
+                    self._tile_block_plan(features, i, m, plan_key)
+                    i += m
+                else:
+                    i += 1
+        except Exception:
+            pass
 
     def _redraw_process_chunk(self, gen):
         """One batch of _redraw()'s own big per-feature loop -- builds GL
@@ -5980,345 +6123,312 @@ class App:
         newer _redraw() started before this one finished) aborts here
         instead of finishing late and overwriting a newer frame -- same
         pattern this project's own App._maybe_reload_viewport()/
-        `_load_token` already uses for background tile loads."""
+        `_load_token` already uses for background tile loads.
+
+        Vectorized: everything about a segment's drawing that doesn't
+        depend on the view (road tier, bucket keys, dashed/divided, dot
+        sizes, label ranges, junction degrees) is precomputed ONCE into a
+        cached "block plan" of numpy index arrays (_block_plan()) -- per
+        whole decoded TILE when a run of features is exactly one tile's
+        segments (the normal case: ensure_area_loaded() pools tiles in
+        order), else per single feature. Per redraw, each block costs a
+        few numpy appends, and every bucket is then filled by one numpy
+        gather over the chunk's projected points."""
         if gen != self._redraw_gen:
             return  # superseded -- a newer _redraw() has since started
         state = self._redraw_state
         feats = state["features"]
-        lines = state["lines"]
-        dashed_lines = state["dashed_lines"]
-        dots = state["dots"]
-        connected_roads_on = state["connected_roads_on"]
-        road_label_candidates = state["road_label_candidates"]
-        motorway_midpoints = state["motorway_midpoints"]
-        view_span_m = state["view_span_m"]
+        n_feats = len(feats)
         idx = state["idx"]
-        end = min(idx + self._REDRAW_CHUNK_SIZE, len(feats))
+        plan_key = state["plan_key"]
 
-        # Vectorized projection for this WHOLE chunk at once (not a
-        # per-point Python loop) -- the real perf win over the old
-        # per-vertex _to_canvas() calls at this point count. NO-PAN space
-        # (see MapGLFrame's own docstring): pan_x/pan_y are applied once,
-        # at draw time, as a GL translate -- not baked into these buffers.
-        chunk_feats = [feats[i] for i in range(idx, end) if len(feats[i]["points"]) >= 2]
-        # Each feature's (lon, lat) array is built once and kept on the
-        # feature itself (features live in MapData.tile_caches for the
-        # session), instead of re-flattening every point through a Python
-        # generator on every redraw.
-        xy_parts = []
-        for feat in chunk_feats:
-            xy = feat.get("_xy")
-            if xy is None:
-                xy = feat["_xy"] = np.asarray(feat["points"], dtype=np.float64)
-            xy_parts.append(xy)
-        if xy_parts:
-            xy_all = np.concatenate(xy_parts)
-            all_cx, all_cy = self._to_canvas_nopan_vec(xy_all[:, 0], xy_all[:, 1])
-            # Plain Python floats from here on: the loop below reads
-            # coordinates one at a time, and indexing a numpy array per
-            # element is several times slower than indexing a list.
-            all_cx = all_cx.tolist()
-            all_cy = all_cy.tolist()
-        else:
-            all_cx = all_cy = []
-        show_junctions = state["show_junctions"]
-
-        pos = 0
-        for feat in chunk_feats:
-            pts = feat["points"]
-            n = len(pts)
-            cx = all_cx[pos:pos + n]
-            cy = all_cy[pos:pos + n]
-            pos += n
-            ranges = feat.get("named_ranges") or [(0, n - 1, None)]
-
-            # Connected-roads mode: a feature IS now one real road SEGMENT
-            # (decode_tile()'s own parcel model -- left node + real shape
-            # points + right node), so its own point CHAIN is always a
-            # genuine, directly-connected real road run -- no separate
-            # resolve/confidence step needed any more (that whole
-            # mechanism existed only because the OLD polyline model's own
-            # point sequence could legitimately jump between unrelated
-            # roads with no marker of where). The one exception is a
-            # "topology_unresolved" fallback feature (decode_tile()'s own
-            # rare old-model fallback, see its docstring) -- that one
-            # DOESN'T get a connecting line, for the exact same reason the
-            # old model never trusted its own point chain either.
-            feature_topology_unresolved = feat.get("topology_unresolved", False)
-            lines_drawn_for_feature = (
-                connected_roads_on and self.data is not None and not feature_topology_unresolved)
-
-            # Motorway tier: prefer the real eeu.si `rank` (0-4, a later
-            # session's own cracked join via each segment's own
-            # "seginfo_index" -- see decode_tile()'s own docstring and
-            # this module's SI_ISO_PATH comment) over the older, coarser
-            # `is_highway` bit. `rank` is independently ground-truth
-            # validated (5/5 of this project's own human-confirmed real
-            # segments: all 3 confirmed motorways + the still-under-
-            # construction A6 read rank=4, the confirmed local one-way
-            # street reads rank=0) AND, unlike `is_highway` (which comes
-            # from an address-list -> eeu.rd lookup), it's populated even
-            # on layers whose tiles carry no address-list entries at all
-            # (confirmed: eeu.mg4 itself -- this fixes a real, previously
-            # silent gap where mg4's own highways never rendered with
-            # this tier). The exact rank>=3 cutoff is a reasoned estimate
-            # (0-4 is a real, data-confirmed functional-class-like scale,
-            # but only its 2 extremes -- 0 and 4 -- have direct ground-
-            # truth; the 1-3 boundary is not independently confirmed) --
-            # falls back to `is_highway` when no eeu.si record resolves
-            # (si_records missing, or this segment's own seginfo_index is
-            # absent/out of range) rather than silently drawing nothing
-            # special.
-            si_idx = feat.get("seginfo_index")
-            seginfo = None
-            if self.data is not None and self.data.si_records is not None and si_idx is not None:
-                if 0 <= si_idx < len(self.data.si_records):
-                    seginfo = self.data.si_records[si_idx]
-            is_motorway_tier = seginfo.rank >= 3 if seginfo is not None else feat.get("is_highway", False)
-            is_arterial_tier = seginfo is not None and seginfo.rank >= 1
-            if is_motorway_tier:
-                label_max_span_m = LABEL_MAX_SPAN_M_MOTORWAY
-            elif is_arterial_tier:
-                label_max_span_m = LABEL_MAX_SPAN_M_ARTERIAL
+        blocks = []
+        count = 0
+        while idx < n_feats and count < self._REDRAW_CHUNK_SIZE:
+            m = _whole_tile_run(feats, idx)
+            if m:
+                blocks.append(self._tile_block_plan(feats, idx, m, plan_key))
             else:
-                label_max_span_m = LABEL_MAX_SPAN_M_LOCAL
+                m = 1
+                if len(feats[idx]["points"]) >= 2:
+                    blocks.append(self._single_block_plan(feats[idx], plan_key))
+            idx += m
+            count += m
+        if blocks:
+            self._emit_road_blocks(state, blocks)
 
-            # Route-shield candidates (real route codes like A1/E79/B32,
-            # see MapData.nearest_route_code()) -- collected here (one
-            # entry per motorway-tier FEATURE, same per-feature-not-per-
-            # edge reasoning as is_motorway_tier itself), resolved against
-            # the real eeu.rd route-code index in _redraw_finish() once
-            # the whole chunked loop is done, not per-feature here (a
-            # single vectorized nearest-neighbor lookup per candidate is
-            # cheap enough to defer, and keeps this per-chunk loop free of
-            # a MapData call per motorway segment). Collected regardless
-            # of `lines_drawn_for_feature`/`connected_roads_on`, same as
-            # ordinary road-name labels below -- a route shield is about
-            # the road's own real identity, not this view's line style.
-            if is_motorway_tier and view_span_m <= LABEL_MAX_SPAN_M_MOTORWAY:
-                mid = n // 2
-                lon_mid, lat_mid = pts[mid]
-                motorway_midpoints.append((lon_mid, lat_mid, cx[mid], cy[mid]))
-
-            if lines_drawn_for_feature and is_motorway_tier:
-                # A per-FEATURE property (this new parcel model's own
-                # "a feature IS now one real road segment", see above), so
-                # it's the same for every edge of the whole chain, unlike
-                # the named/unnamed case below where color can change
-                # edge-to-edge. A real nav unit's own screen (reference
-                # photos, user's explicit request) draws a motorway as a
-                # bordered amber road, never a flat single-color line --
-                # faked here with NO new rendering machinery: the same
-                # edges are appended to TWO line buckets, a wider darker
-                # "border" one (HIGHWAY_BORDER_COLOR) and a narrower
-                # brighter "fill" one (HIGHWAY_COLOR) on top of it. Border
-                # bucket is always `setdefault()`-ed first, so it's always
-                # inserted (and therefore drawn, see MapGLFrame.redraw()'s
-                # own insertion-order comment) before the fill bucket --
-                # true regardless of which chunk/feature happens to hit
-                # this first, since this is the ONLY place either key is
-                # ever added to `lines`.
-                #
-                # Divided (real eeu.si `divided` -- see DIVIDED_CARRIAGE
-                # WAY_OFFSET_PX's own comment on why this is cosmetic/
-                # best-effort, not confirmed-accurate): draws the SAME
-                # border+fill pair TWICE, each copy offset perpendicular
-                # to the edge direction by a few pixels either side, for a
-                # real dual-carriageway look -- still zero new rendering
-                # machinery, just more edges in the same 2 buckets.
-                border_key = _hex_to_rgb01(HIGHWAY_BORDER_COLOR) + (4.8,)
-                fill_key = _hex_to_rgb01(HIGHWAY_COLOR) + (2.2,)
-                border_buf = lines.setdefault(border_key, [])
-                fill_buf = lines.setdefault(fill_key, [])
-                if seginfo is not None and seginfo.divided:
-                    off = DIVIDED_CARRIAGEWAY_OFFSET_PX
-                    for k in range(n - 1):
-                        ex, ey = cx[k + 1] - cx[k], cy[k + 1] - cy[k]
-                        elen = math.hypot(ex, ey) or 1.0
-                        nx, ny = -ey / elen * off, ex / elen * off
-                        for sx, sy in ((nx, ny), (-nx, -ny)):
-                            edge = (cx[k] + sx, cy[k] + sy, cx[k + 1] + sx, cy[k + 1] + sy)
-                            border_buf.extend(edge)
-                            fill_buf.extend(edge)
-                else:
-                    for k in range(n - 1):
-                        edge = (cx[k], cy[k], cx[k + 1], cy[k + 1])
-                        border_buf.extend(edge)
-                        fill_buf.extend(edge)
-            elif lines_drawn_for_feature and is_arterial_tier:
-                # "Arterial" tier (real eeu.si rank 1-2, i.e. primary/
-                # secondary -- below the motorway tier above, above the
-                # plain named/unnamed split below): single-tone, no
-                # border, just wider/more saturated than an ordinary
-                # named road, so the real road hierarchy this project
-                # only just cracked (see App.SI_ISO_PATH's own comment)
-                # is actually visible, not just a binary highway/not
-                # split. Same per-FEATURE reasoning as the motorway
-                # tier -- `rank` doesn't vary edge-to-edge. Split further
-                # by rank itself (2 vs 1, see ARTERIAL_COLOR/
-                # SECONDARY_COLOR's own comment on why NOT `class`).
-                primary = seginfo.rank >= 2
-                color, width = (ARTERIAL_COLOR, 2.0) if primary else (SECONDARY_COLOR, 1.6)
-                key = _hex_to_rgb01(color) + (width,)
-                buf = lines.setdefault(key, [])
-                for k in range(n - 1):
-                    buf.extend((cx[k], cy[k], cx[k + 1], cy[k + 1]))
-            elif lines_drawn_for_feature:
-                # Consecutive points of THIS segment's own chain -- always
-                # a real, directly-connected run (see above), so a simple
-                # walk, not a graph (a real segment never branches
-                # mid-chain; branching happens only AT a shared node,
-                # i.e. where two DIFFERENT segments/features meet).
-                #
-                # Perf: almost every real segment has exactly ONE named
-                # range end-to-end (one road_id -> one name), so
-                # line_color/line_width are the SAME for every edge of the
-                # whole feature in the overwhelming common case -- batch
-                # consecutive edges sharing the same (color, width) into
-                # one run, appended to that bucket's vertex list as a
-                # single extend() instead of one call per edge.
-                #
-                # Unpaved (real eeu.si `paved`, only checked for this
-                # plain/local tier -- see UNPAVED_DASH_* comment on why
-                # the other 2 tiers skip it): routes to `dashed_lines`
-                # instead of `lines` -- a per-FEATURE choice of BUCKET,
-                # not color, so it's made once here, outside the per-edge
-                # run-batching loop below (which still only varies color/
-                # width by name, unchanged).
-                target_lines = dashed_lines if (seginfo is not None and not seginfo.paved) else lines
-                run_start = 0
-                run_color = run_width = None
-                for a in range(n - 1):
-                    edge_name = _name_at_point(feat.get("named_ranges"), a) or \
-                        _name_at_point(feat.get("named_ranges"), a + 1)
-                    line_color, line_width = (ROAD_COLOR_MAJOR, 1.6) if edge_name else \
-                        (ROAD_COLOR_UNNAMED, 1.0)
-
-                    if run_color is None:
-                        run_color, run_width = line_color, line_width
-                    elif (line_color, line_width) != (run_color, run_width):
-                        key = _hex_to_rgb01(run_color) + (run_width,)
-                        buf = target_lines.setdefault(key, [])
-                        for k in range(run_start, a):
-                            buf.extend((cx[k], cy[k], cx[k + 1], cy[k + 1]))
-                        run_start, run_color, run_width = a, line_color, line_width
-                if run_color is not None:
-                    key = _hex_to_rgb01(run_color) + (run_width,)
-                    buf = target_lines.setdefault(key, [])
-                    for k in range(run_start, n - 1):
-                        buf.extend((cx[k], cy[k], cx[k + 1], cy[k + 1]))
-
-            for start, rng_end, name in ranges:
-                # Perf-refactor note: named this `rng_end`, not `end`, to
-                # avoid shadowing the OUTER `end` (this chunk's own feature-
-                # index boundary) -- a real bug caught during verification:
-                # reusing the same name here clobbered the chunk boundary
-                # with whatever this loop's LAST named range happened to
-                # end at, corrupting `state["idx"]` once the loop finished.
-                n_vertices = rng_end - start + 1
-                if n_vertices < 2:
-                    continue
-                if n_vertices >= 60:
-                    radius = 1.6
-                elif n_vertices >= 15:
-                    radius = 1.3
-                elif name is not None:
-                    radius = 1.1
-                else:
-                    radius = 1.0
-                # Dots, not connected lines: drawing each decoded vertex as
-                # an independent point (instead of connecting consecutive
-                # points) sidesteps the still-unsolved segmentation problem
-                # entirely (README S3.6/S8) -- a feature's point sequence
-                # can legitimately jump between unrelated real road
-                # segments with no marker of where one ends and the next
-                # begins. Plotting points independently can never draw a
-                # line between two unrelated points; dense real road
-                # geometry still reads as a recognizable street shape from
-                # the point density alone.
-                #
-                # ONLY drawn when `lines_drawn_for_feature` is False (a
-                # fallback for topology_unresolved features, or whenever
-                # "Draw connected roads" itself is off) -- a later session,
-                # user's explicit request for a clean solid-road look (a
-                # real nav unit's own screen, reference photo) instead of
-                # every road ALSO being carpeted in a dot at every decoded
-                # vertex on top of its own connecting line. Click-to-
-                # identify (App._on_point_pick() -> find_nearest_point())
-                # is unaffected either way -- it searches this feature's
-                # raw point data directly, never what got rendered.
-                # GL point size is a diameter, not a radius -- 2x the old
-                # PIL ellipse radius for the same visual dot size.
-                if not lines_drawn_for_feature:
-                    key = _hex_to_rgb01(DOT_COLOR) + (radius * 2,)
-                    buf = dots.setdefault(key, [])
-                    for k in range(start, rng_end + 1):
-                        buf.extend((cx[k], cy[k]))
-
-                if name:
-                    # `pix_len` doubles as road_label_candidates' own sort
-                    # key below (longest-run-first, so it wins dedup over
-                    # a short, easily-repeated one) -- MIN_LABEL_PIXEL_LEN
-                    # itself only screens out a genuinely degenerate
-                    # (near-zero-length, e.g. duplicate-point) run, not a
-                    # real decluttering pass: that's LABEL_DEDUP_PX's own
-                    # job below, in _redraw_finish(). A real NAMED STREET
-                    # is now typically many short individual segments
-                    # (this parcel model's own "a feature IS one real
-                    # segment", see above) -- requiring any SINGLE one of
-                    # them to itself span a long on-screen distance (the
-                    # old, much bigger threshold) would starve the label
-                    # list almost completely at ordinary street-level
-                    # zoom (measured on a real dense Sofia viewport:
-                    # median segment length 2.3px, only 0.07% ever reached
-                    # the old 26px cutoff) -- it's the NAMED STREET that
-                    # should be long enough to deserve a label, not any
-                    # one of its many short constituent segments.
-                    x0, y0 = cx[start], cy[start]
-                    x1, y1 = cx[rng_end], cy[rng_end]
-                    pix_len = math.hypot(x1 - x0, y1 - y0)
-                    # Real eeu.si-rank-tiered zoom gating (user's explicit
-                    # request): a local street's own name only qualifies
-                    # once zoomed in close; a motorway's stays eligible
-                    # across a much wider zoom-out range -- same 3 tiers
-                    # `is_motorway_tier`/`is_arterial_tier` above already
-                    # use for line styling, see `label_max_span_m`'s own
-                    # comment (LABEL_MAX_SPAN_M_* constants).
-                    if pix_len >= MIN_LABEL_PIXEL_LEN and view_span_m <= label_max_span_m:
-                        mid = (start + rng_end) // 2
-                        road_label_candidates.append((pix_len, name, cx[mid], cy[mid]))
-
-            # "Highlight junctions" (see show_junctions_var's own comment
-            # in __init__): same dot bucket mechanism as above, just a
-            # different (color, size) key, so it always paints on top of
-            # a plain road dot in the SAME draw call group (buckets with a
-            # bigger point size happen to be drawn in dict-insertion
-            # order here, which is fine -- junction markers are large
-            # enough, and rare enough, that draw order between distinct
-            # GL_POINTS calls is not visually significant in practice).
-            # Degree is the REAL, literal count of segments touching this
-            # feature's own left/right NODE (decode_tile()'s own
-            # `node_degree`, tile-level, shared across every segment that
-            # touches that node) -- only the segment's own TWO endpoints
-            # can be junctions; intermediate shape points are real
-            # geometry, not real nodes.
-            if connected_roads_on and show_junctions and self.data is not None:
-                layer, tile_id = feat.get("layer"), feat.get("tile_id")
-                node_degree = self.data.topo_caches.get(layer, {}).get(tile_id, {}).get("node_degree", {})
-                for node_id, pt_idx in ((feat.get("left_node"), 0), (feat.get("right_node"), n - 1)):
-                    deg = node_degree.get(node_id, 0)
-                    if deg < 3:
-                        continue
-                    color = MAJOR_JUNCTION_COLOR if deg >= 5 else JUNCTION_COLOR
-                    size = 6.4 if deg >= 5 else 4.8
-                    jkey = _hex_to_rgb01(color) + (size,)
-                    dots.setdefault(jkey, []).extend((cx[pt_idx], cy[pt_idx]))
-
-        state["idx"] = end
-        if end < len(feats):
+        state["idx"] = idx
+        if idx < n_feats:
             self.root.after(1, lambda: self._redraw_process_chunk(gen))
         else:
             self._redraw_finish(gen)
+
+    def _tile_block_plan(self, feats, i, m, plan_key):
+        """Cached block plan for feats[i:i+m], which _whole_tile_run() has
+        confirmed is exactly one decoded tile's segments, in order. Reused
+        while the redraw toggles (`plan_key`) and every segment's
+        `named_ranges` object are unchanged."""
+        tile = feats[i]["_render_cache"]["tile"]
+        named = tuple(feats[i + j].get("named_ranges") for j in range(m))
+        cached = tile.get("block")
+        if (cached is not None and cached[0] == plan_key
+                and all(a is b for a, b in zip(cached[1], named))):
+            return cached[2]
+        block = self._block_plan(feats[i:i + m], plan_key, tile.get("xy"))
+        tile["block"] = (plan_key, named, block)
+        return block
+
+    def _single_block_plan(self, feat, plan_key):
+        """Cached block plan for one feature (anything not pooled as a
+        whole decoded tile, e.g. a hand-built feature list)."""
+        rc = _render_cache(feat)
+        named = feat.get("named_ranges")
+        cached = rc.get("block")
+        if cached is not None and cached[0] == plan_key and cached[1] is named:
+            return cached[2]
+        block = self._block_plan([feat], plan_key, None)
+        rc["block"] = (plan_key, named, block)
+        return block
+
+    def _block_plan(self, feats, plan_key, xy=None):
+        """Fold the per-segment plans (_feature_render_plan()) of `feats`
+        (each with >= 2 points) into one block:
+        (xy, groups, midpoints, label_bounds, label_max_span, label_names)
+        -- `xy` the block's (n, 2) points, `groups` {(kind, target_index,
+        bucket_key): int64 [a0, b0, a1, b1, ...]} of half-open ranges into
+        `xy` (dict order = first-seen order), `midpoints` the point index
+        of each motorway segment's middle point, and one row per label
+        candidate. `xy`, if given, must already equal the concatenation
+        of the features' points (a decoded tile's own array)."""
+        groups = {}
+        midpoints = []
+        label_bounds = []
+        label_max_span = []
+        label_names = []
+        xy_parts = []
+        pos = 0
+        for feat in feats:
+            n, is_motorway, entries, labels = self._feature_render_plan(feat, plan_key)
+            if xy is None:
+                xy_parts.append(_feat_xy(feat))
+            if is_motorway:
+                midpoints.append(pos + n // 2)
+            for gkey, a, b in entries:
+                g = groups.get(gkey)
+                if g is None:
+                    g = groups[gkey] = []
+                g.append(pos + a)
+                g.append(pos + b)
+            for s, e, name, max_span in labels:
+                label_bounds.append(pos + s)
+                label_bounds.append(pos + e)
+                label_max_span.append(max_span)
+                label_names.append(name)
+            pos += n
+        if xy is None:
+            xy = np.concatenate(xy_parts)
+        return (xy,
+                {k: np.asarray(v, dtype=np.int64) for k, v in groups.items()},
+                np.asarray(midpoints, dtype=np.int64),
+                np.asarray(label_bounds, dtype=np.int64).reshape(-1, 2),
+                np.asarray(label_max_span, dtype=np.float64),
+                label_names)
+
+    def _emit_road_blocks(self, state, blocks):
+        """Append one chunk's road lines/dots/label candidates/motorway
+        midpoints to `state` (see _redraw_process_chunk())."""
+        view_span_m = state["view_span_m"]
+        targets = (state["lines"], state["dashed_lines"], state["dots"])
+        road_parts = state["road_parts"]
+        want_midpoints = view_span_m <= LABEL_MAX_SPAN_M_MOTORWAY
+
+        # Concatenate the blocks, shifting each one's indices by its offset.
+        # A bucket key is setdefault()-ed into its target dict the first
+        # time it's seen -- the same feature order the old per-edge loop
+        # used, and that dict order is the GL draw order.
+        xy_parts = []
+        groups = {}
+        mid_parts = []
+        label_parts = []
+        label_names = []
+        pos = 0
+        for xy, bgroups, mids, lbounds, lmax, lnames in blocks:
+            xy_parts.append(xy)
+            for gkey, bounds in bgroups.items():
+                g = groups.get(gkey)
+                if g is None:
+                    g = groups[gkey] = []
+                    targets[gkey[1]].setdefault(gkey[2], [])
+                g.append(bounds + pos)
+            if want_midpoints and len(mids):
+                mid_parts.append(mids + pos)
+            if lnames:
+                sel = np.flatnonzero(lmax >= view_span_m)
+                if len(sel):
+                    label_parts.append(lbounds[sel] + pos)
+                    label_names.extend(lnames[i] for i in sel.tolist())
+            pos += len(xy)
+
+        # Vectorized projection for the WHOLE chunk at once. NO-PAN space
+        # (see MapGLFrame's own docstring): pan_x/pan_y are applied once,
+        # at draw time, as a GL translate -- not baked into these buffers.
+        xy_all = np.concatenate(xy_parts)
+        cx, cy = self._to_canvas_nopan_vec(xy_all[:, 0], xy_all[:, 1])
+
+        off = DIVIDED_CARRIAGEWAY_OFFSET_PX
+        for (kind, t, key), bounds_list in groups.items():
+            k = _ranges_to_index(np.concatenate(bounds_list))
+            if kind == _RK_DOTS:
+                arr = np.stack((cx[k], cy[k]), axis=1).ravel()
+            else:
+                x0, y0, x1, y1 = cx[k], cy[k], cx[k + 1], cy[k + 1]
+                if kind == _RK_EDGES:
+                    arr = np.stack((x0, y0, x1, y1), axis=1).ravel()
+                else:  # _RK_DIVIDED: each edge twice, offset to either side
+                    ex, ey = x1 - x0, y1 - y0
+                    elen = np.hypot(ex, ey)
+                    elen[elen == 0] = 1.0
+                    nx, ny = -ey / elen * off, ex / elen * off
+                    plus = np.stack((x0 + nx, y0 + ny, x1 + nx, y1 + ny), axis=1)
+                    minus = np.stack((x0 - nx, y0 - ny, x1 - nx, y1 - ny), axis=1)
+                    arr = np.stack((plus, minus), axis=1).ravel()
+            road_parts[t].setdefault(key, []).append(arr)
+
+        if label_names:
+            se = np.concatenate(label_parts)
+            s, e = se[:, 0], se[:, 1]
+            pix_len = np.hypot(cx[e] - cx[s], cy[e] - cy[s])
+            keep = np.flatnonzero(pix_len >= MIN_LABEL_PIXEL_LEN)
+            mid = (s[keep] + e[keep]) // 2
+            candidates = state["road_label_candidates"]
+            for i, plen, mx, my in zip(keep.tolist(), pix_len[keep].tolist(),
+                                       cx[mid].tolist(), cy[mid].tolist()):
+                candidates.append((plen, label_names[i], mx, my))
+
+        if mid_parts:
+            m = np.concatenate(mid_parts)
+            state["motorway_midpoints"].extend(zip(
+                xy_all[m, 0].tolist(), xy_all[m, 1].tolist(), cx[m].tolist(), cy[m].tolist()))
+
+    def _feature_render_plan(self, feat, plan_key):
+        """View-independent drawing plan for one road segment (n >= 2
+        points): (n, is_motorway, entries, labels), where each entry is
+        ((kind, target_index, bucket_key), a, b) -- a half-open point/edge
+        index range -- and each label is (start, end, name, max_span_m).
+        Folded into a cached block plan by _block_plan(); `plan_key` =
+        (connected_roads_on, show_junctions, si_records_loaded)."""
+        connected_roads_on, show_junctions, _ = plan_key
+        n = len(feat["points"])
+        named_ranges = feat.get("named_ranges")
+        ranges = named_ranges or [(0, n - 1, None)]
+
+        # Connected-roads mode: a feature IS one real road SEGMENT
+        # (decode_tile()'s parcel model -- left node + shape points + right
+        # node), so its own point chain is always a genuine, directly-
+        # connected run. The one exception is a "topology_unresolved"
+        # fallback feature, which gets dots only, never a connecting line.
+        lines_drawn = (connected_roads_on and self.data is not None
+                       and not feat.get("topology_unresolved", False))
+
+        # Road tier from the real eeu.si `rank` (0-4, joined via the
+        # segment's own "seginfo_index"): rank >= 3 motorway, >= 1
+        # arterial. Ground truth: all 3 confirmed motorways + the A6 read
+        # rank 3-4, a confirmed local one-way street reads 0; the exact 1-3
+        # boundary is a reasoned estimate. Falls back to the older
+        # `is_highway` bit when no eeu.si record resolves.
+        si_idx = feat.get("seginfo_index")
+        si_records = self.data.si_records if self.data is not None else None
+        seginfo = None
+        if si_records is not None and si_idx is not None and 0 <= si_idx < len(si_records):
+            seginfo = si_records[si_idx]
+        is_motorway = seginfo.rank >= 3 if seginfo is not None else feat.get("is_highway", False)
+        is_arterial = seginfo is not None and seginfo.rank >= 1
+        if is_motorway:
+            label_max_span_m = LABEL_MAX_SPAN_M_MOTORWAY
+        elif is_arterial:
+            label_max_span_m = LABEL_MAX_SPAN_M_ARTERIAL
+        else:
+            label_max_span_m = LABEL_MAX_SPAN_M_LOCAL
+
+        entries = []
+        if lines_drawn and is_motorway:
+            # Bordered amber road (like a real nav unit's screen): the same
+            # edges go into a wider dark "border" bucket and a narrower
+            # bright "fill" bucket. Border is always registered first, so
+            # it's always drawn first. Divided (eeu.si `divided`, cosmetic
+            # -- see DIVIDED_CARRIAGEWAY_OFFSET_PX) draws the pair twice,
+            # offset to either side, for a dual-carriageway look.
+            kind = _RK_DIVIDED if (seginfo is not None and seginfo.divided) else _RK_EDGES
+            entries.append(((kind, 0, _rgb_key(HIGHWAY_BORDER_COLOR, 4.8)), 0, n - 1))
+            entries.append(((kind, 0, _rgb_key(HIGHWAY_COLOR, 2.2)), 0, n - 1))
+        elif lines_drawn and is_arterial:
+            # Arterial tier (rank 1-2): single tone, no border, split by
+            # rank itself (see ARTERIAL_COLOR/SECONDARY_COLOR).
+            color, width = (ARTERIAL_COLOR, 2.0) if seginfo.rank >= 2 else (SECONDARY_COLOR, 1.6)
+            entries.append(((_RK_EDGES, 0, _rgb_key(color, width)), 0, n - 1))
+        elif lines_drawn:
+            # Plain tier: per-edge named/unnamed color, batched into runs of
+            # consecutive edges sharing one (color, width). Unpaved (eeu.si
+            # `paved`, this tier only -- see UNPAVED_DASH_*) goes to the
+            # dashed_lines target instead.
+            target = 1 if (seginfo is not None and not seginfo.paved) else 0
+            if not named_ranges or (len(named_ranges) == 1 and named_ranges[0][0] <= 0
+                                    and named_ranges[0][1] >= n - 1):
+                # Common case: no name ranges at all, or one covering every
+                # point -- every edge gets the same style, one run.
+                named = named_ranges and named_ranges[0][2]
+                style = (ROAD_COLOR_MAJOR, 1.6) if named else (ROAD_COLOR_UNNAMED, 1.0)
+                entries.append(((_RK_EDGES, target, _rgb_key(*style)), 0, n - 1))
+            else:
+                run_start = 0
+                run_style = None
+                for a in range(n - 1):
+                    named = _name_at_point(named_ranges, a) or _name_at_point(named_ranges, a + 1)
+                    style = (ROAD_COLOR_MAJOR, 1.6) if named else (ROAD_COLOR_UNNAMED, 1.0)
+                    if run_style is None:
+                        run_style = style
+                    elif style != run_style:
+                        entries.append(((_RK_EDGES, target, _rgb_key(*run_style)), run_start, a))
+                        run_start, run_style = a, style
+                entries.append(((_RK_EDGES, target, _rgb_key(*run_style)), run_start, n - 1))
+
+        labels = []
+        for start, rng_end, name in ranges:
+            n_vertices = rng_end - start + 1
+            if n_vertices < 2:
+                continue
+            if n_vertices >= 60:
+                radius = 1.6
+            elif n_vertices >= 15:
+                radius = 1.3
+            elif name is not None:
+                radius = 1.1
+            else:
+                radius = 1.0
+            # Dots (one per decoded vertex) only where no connecting line is
+            # drawn: connected-roads off, or a topology_unresolved feature.
+            # GL point size is a diameter, so 2x the old PIL radius.
+            if not lines_drawn:
+                entries.append(((_RK_DOTS, 2, _rgb_key(DOT_COLOR, radius * 2)), start, rng_end + 1))
+            if name:
+                # Label candidate for the NAMED run; its on-screen length
+                # (needs the view) is checked per redraw.
+                labels.append((start, rng_end, name, label_max_span_m))
+
+        # "Highlight junctions": a segment endpoint whose real node degree
+        # (decode_tile()'s tile-level node_degree) is 3+ gets a bigger,
+        # differently colored dot. Only the two endpoints are real nodes.
+        if connected_roads_on and show_junctions and self.data is not None:
+            node_degree = self.data.topo_caches.get(feat.get("layer"), {}).get(
+                feat.get("tile_id"), {}).get("node_degree", {})
+            for node_id, pt_idx in ((feat.get("left_node"), 0), (feat.get("right_node"), n - 1)):
+                deg = node_degree.get(node_id, 0)
+                if deg < 3:
+                    continue
+                key = _rgb_key(MAJOR_JUNCTION_COLOR, 6.4) if deg >= 5 else _rgb_key(JUNCTION_COLOR, 4.8)
+                entries.append(((_RK_DOTS, 2, key), pt_idx, pt_idx + 1))
+
+        return (n, bool(is_motorway), tuple(entries), tuple(labels))
 
     def _redraw_finish(self, gen):
         """Everything _redraw() still does AFTER every feature has been
@@ -6701,9 +6811,10 @@ class App:
         # context was frequently still valid) to not get caught there,
         # but is not something to rely on.
         self.canvas.tkMakeCurrent()
-        lines_arr = {key: np.asarray(verts, dtype=np.float32) for key, verts in lines.items()}
-        dashed_lines_arr = {key: np.asarray(verts, dtype=np.float32) for key, verts in dashed_lines.items()}
-        dots_arr = {key: np.asarray(verts, dtype=np.float32) for key, verts in dots.items()}
+        road_parts = state["road_parts"]
+        lines_arr = _bucket_arrays(lines, road_parts[0])
+        dashed_lines_arr = _bucket_arrays(dashed_lines, road_parts[1])
+        dots_arr = _bucket_arrays(dots, road_parts[2])
 
         # Real per-category POI/Sirius icon textures (a later session's
         # fast-follow -- see the POI-loop's own docstring above): resolved
@@ -7457,12 +7568,17 @@ class App:
         # own comment on this same constant.
         want_seg_predict = False
 
+        # Read on the main thread (Tk variables); the worker only uses it.
+        plan_key = self._current_plan_key()
+
         def do_load(progress):
             lon_min, lon_max, lat_min, lat_max = vb
-            return self.data.ensure_area_loaded(
+            result = self.data.ensure_area_loaded(
                 lon_min, lon_max, lat_min, lat_max, scale, progress=progress,
                 allowed_layers=allowed_layers, want_adjacency=want_adjacency,
                 want_seg_predict=want_seg_predict)
+            self._warm_render_plans(result["features"], plan_key)
+            return result
 
         def done(result, error):
             if my_token != self._load_token:
