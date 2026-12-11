@@ -3628,29 +3628,34 @@ class MapData:
             if to_match:
                 if progress:
                     progress("Matching decoded features against real road names...")
-                rd_index = None
-                # Shared across every tile resolved in THIS batch (a later
-                # session, perf fix) -- real segments share real junction
-                # NODE coordinates with their neighbors (bit-identical, not
-                # just nearby), so the exact same (lon, lat) point recurs
-                # across many different features/tiles; see match_feature()'s
-                # own docstring for the measured 3.2x duplication rate this
-                # cuts out. Exact, not an approximation.
-                point_cache = {}
                 highway_names = self.highway_names
+                # Every uncached tile is matched in ONE vectorized batch
+                # (road_naming.match_point_ids(): repeated junction points
+                # are looked up once), then split back per tile.
+                fresh = {}
+                misses = [t for t in to_match
+                          if (t.tile_id, name_tol_m) not in self.name_caches[t.layer]]
+                if misses:
+                    rd_index = self.rd_index_for_bbox(*ebox)
+                    all_ids, names = rdn.match_point_ids(
+                        np.concatenate([t.xy for t in misses]), rd_index, tol_m=name_tol_m)
+                    hw_of_name = (np.array([nm in highway_names for nm in names] + [False], bool)
+                                  if highway_names else None)
+                    off = 0
+                    for t in misses:
+                        ids = all_ids[off:off + len(t.xy)]
+                        off += len(t.xy)
+                        ranges_list = rdn.runs_from_ids(ids, t.starts, names)
+                        self.name_caches[t.layer][(t.tile_id, name_tol_m)] = ranges_list
+                        first_hw = None
+                        if hw_of_name is not None and len(t.starts) > 1 and len(ids):
+                            st = t.starts
+                            nonempty = st[1:] > st[:-1]
+                            first_ids = np.where(nonempty, ids[np.minimum(st[:-1], len(ids) - 1)], -1)
+                            first_hw = hw_of_name[first_ids] & nonempty
+                        fresh[id(t)] = first_hw
                 for tile in to_match:
-                    ncache = self.name_caches[tile.layer]
-                    key = (tile.tile_id, name_tol_m)
-                    ranges_list = ncache.get(key)
-                    if ranges_list is None:
-                        if rd_index is None:
-                            rd_index = self.rd_index_for_bbox(*ebox)
-                        pts = tile.xy.tolist()
-                        st = tile.starts.tolist()
-                        ranges_list = [rdn.match_feature(pts[st[i]:st[i + 1]], rd_index, tol_m=name_tol_m,
-                                                           point_cache=point_cache)
-                                        for i in range(len(st) - 1)]
-                        ncache[key] = ranges_list
+                    ranges_list = self.name_caches[tile.layer][(tile.tile_id, name_tol_m)]
                     naming = tile.naming
                     if naming is not None and naming[0] is ranges_list and naming[2] is highway_names:
                         continue
@@ -3661,10 +3666,14 @@ class MapData:
                     # an exact road_id) so highway coloring still works.
                     hw = tile.highway.copy()
                     if highway_names:
-                        for i, named_ranges in enumerate(ranges_list):
-                            if not hw[i]:
-                                name = _name_at_point(named_ranges, 0)
-                                hw[i] = bool(name and name in highway_names)
+                        first_hw = fresh.get(id(tile))
+                        if first_hw is not None:
+                            hw |= first_hw
+                        else:
+                            for i, named_ranges in enumerate(ranges_list):
+                                if not hw[i]:
+                                    name = _name_at_point(named_ranges, 0)
+                                    hw[i] = bool(name and name in highway_names)
                     # One assignment, so a redraw on the main thread never
                     # sees ranges and highway bits from different calls.
                     tile.naming = (ranges_list, hw, highway_names)

@@ -170,19 +170,203 @@ RD_NAME_SIZE = 43
 METERS_PER_DEG_LAT = 111_320.0
 
 
+def _cell_code(gx, gy):
+    """One int64 key per (gx, gy) grid cell (gy offset to stay non-negative
+    in the low 32 bits)."""
+    return (gx << 32) + (gy + (1 << 31))
+
+
+def _decode_name_rows(name_cols):
+    """Decode a (k, RD_NAME_SIZE) uint8 block of eeu.rd name fields.
+    Returns (name_id int32[k], names list) where name_id is -1 for an empty
+    name. Same text as `bytes.split(b"\\x00", 1)[0].decode("latin-1")` per
+    row, but each distinct name is decoded once (bytes after a row's first
+    NUL are cleared first; see RdCache.distinct_names() for why)."""
+    k = len(name_cols)
+    if k == 0:
+        return np.zeros(0, np.int32), []
+    cols = np.array(name_cols, dtype=np.uint8)
+    cols[np.cumsum(cols == 0, axis=1) > 0] = 0
+    packed = np.ascontiguousarray(cols).view(np.dtype((np.void, RD_NAME_SIZE))).reshape(-1)
+    uniq, inverse = np.unique(packed, return_inverse=True)
+    names = []
+    remap = np.empty(len(uniq), np.int32)
+    for j, row in enumerate(uniq):
+        raw = row.tobytes().split(b"\x00", 1)[0]
+        if raw:
+            remap[j] = len(names)
+            names.append(raw.decode("latin-1"))
+        else:
+            remap[j] = -1
+    return remap[inverse.reshape(-1)], names
+
+
+def _index_from_records(lon_i, lat_i, lon, lat, name_cols, cell_deg, bbox):
+    """Build an RdSpatialIndex from the eeu.rd records inside a bbox (all
+    arrays in record order). Records with an empty name are dropped, as
+    before."""
+    name_id, names = _decode_name_rows(name_cols)
+    keep = name_id >= 0
+    arrays = (lon_i[keep].astype(np.int64), lat_i[keep].astype(np.int64),
+              np.asarray(lon[keep], np.float64), np.asarray(lat[keep], np.float64),
+              name_id[keep], names)
+    return RdSpatialIndex(None, None, cell_deg, bbox, len(lon_i), arrays=arrays)
+
+
 class RdSpatialIndex:
     """In-memory spatial index over a bounded lon/lat window of eeu.rd,
     built by build_rd_index()/build_rd_index_for_features(). Not meant to
-    be constructed directly."""
+    be constructed directly.
 
-    __slots__ = ("exact", "grid", "cell_deg", "bbox", "record_count")
+    Holds the named records as arrays (record order); the `exact`/`grid`
+    dicts used by the per-point lookups are built from them on first use.
+    `match_points()` is the batched form used for whole tiles."""
 
-    def __init__(self, exact, grid, cell_deg, bbox, record_count):
-        self.exact = exact          # {(lon_i, lat_i): name}
-        self.grid = grid            # {(gx, gy): [(lon, lat, name), ...]}
+    __slots__ = ("_exact", "_grid", "cell_deg", "bbox", "record_count", "_arrays", "_batch")
+
+    def __init__(self, exact, grid, cell_deg, bbox, record_count, arrays=None):
+        self._exact = exact         # {(lon_i, lat_i): name}
+        self._grid = grid           # {(gx, gy): [(lon, lat, name), ...]}
         self.cell_deg = cell_deg
         self.bbox = bbox            # (lon_min, lon_max, lat_min, lat_max)
         self.record_count = record_count  # number of eeu.rd records indexed
+        # (lon_i, lat_i, lon, lat, name_id, names), named records only.
+        self._arrays = arrays
+        self._batch = None
+
+    def _records(self):
+        if self._arrays is None:
+            # Built from dicts (old-style constructor): flatten the grid.
+            # Exact entries are used as-is (already last-record-wins).
+            lon_l, lat_l, nm_l = [], [], []
+            for cell in self._grid.values():
+                for plon, plat, name in cell:
+                    lon_l.append(plon); lat_l.append(plat); nm_l.append(name)
+            names = sorted(set(nm_l) | set(self._exact.values()))
+            pos = {n: i for i, n in enumerate(names)}
+            self._arrays = (None, None, np.array(lon_l, np.float64), np.array(lat_l, np.float64),
+                            np.array([pos[n] for n in nm_l], np.int32), names)
+        return self._arrays
+
+    @property
+    def exact(self):
+        if self._exact is None:
+            lon_i, lat_i, _, _, name_id, names = self._arrays
+            self._exact = dict(zip(zip(lon_i.tolist(), lat_i.tolist()),
+                                   [names[j] for j in name_id.tolist()]))
+        return self._exact
+
+    @property
+    def grid(self):
+        if self._grid is None:
+            _, _, lon, lat, name_id, names = self._arrays
+            cell = self.cell_deg
+            grid = {}
+            for plon, plat, j in zip(lon, lat, name_id.tolist()):
+                gx, gy = int(plon // cell), int(plat // cell)
+                grid.setdefault((gx, gy), []).append((plon, plat, names[j]))
+            self._grid = grid
+        return self._grid
+
+    def _batch_tables(self):
+        """Sorted lookup tables for match_points(), built once."""
+        if self._batch is None:
+            lon_i, lat_i, lon, lat, name_id, names = self._records()
+            if lon_i is None:
+                ex = self.exact
+                keys = np.array([(a << 32) | (b & 0xFFFFFFFF) for a, b in ex], np.int64)
+                pos = {n: i for i, n in enumerate(names)}
+                ex_ids = np.array([pos[n] for n in ex.values()], np.int32)
+                order = np.argsort(keys, kind="stable")
+                ex_keys, ex_ids = keys[order], ex_ids[order]
+                # Cell order inside the flattened grid is already the
+                # per-cell list order.
+                g_lon, g_lat, g_ids = lon, lat, name_id
+            else:
+                # Exact: last record wins for a repeated (lon_i, lat_i).
+                keys = (lon_i << 32) | (lat_i & 0xFFFFFFFF)
+                order = np.argsort(keys, kind="stable")
+                sk = keys[order]
+                last = np.ones(len(sk), bool)
+                last[:-1] = sk[1:] != sk[:-1]
+                ex_keys, ex_ids = sk[last], name_id[order][last]
+                g_lon, g_lat, g_ids = lon, lat, name_id
+            gx = np.floor_divide(g_lon, self.cell_deg).astype(np.int64)
+            gy = np.floor_divide(g_lat, self.cell_deg).astype(np.int64)
+            codes = _cell_code(gx, gy)
+            order = np.argsort(codes, kind="stable")   # keeps per-cell order
+            sc = codes[order]
+            cells, cell_start = np.unique(sc, return_index=True)
+            cell_end = np.append(cell_start[1:], len(sc))
+            self._batch = (ex_keys, ex_ids, cells, cell_start, cell_end,
+                           g_lon[order], g_lat[order], g_ids[order], names)
+        return self._batch
+
+    def match_points(self, lon, lat, tol_deg, chunk=1 << 15):
+        """Batched lookup_exact()-then-lookup_nearest() for arrays of
+        points. Returns (name_id int32[n], names); name_id is -1 where
+        neither lookup finds anything. Gives the same name as the per-point
+        lookups, including the nearest-match tie rule (smallest distance;
+        on a tie, the last candidate in the 3x3-cell scan order)."""
+        lon = np.asarray(lon, np.float64)
+        lat = np.asarray(lat, np.float64)
+        (ex_keys, ex_ids, cells, cell_start, cell_end,
+         p_lon, p_lat, p_ids, names) = self._batch_tables()
+        n = len(lon)
+        out = np.full(n, -1, np.int32)
+        if n == 0:
+            return out, names
+        if len(ex_keys):
+            qk = (np.rint(lon * 100000).astype(np.int64) << 32) | (np.rint(lat * 100000).astype(np.int64) & 0xFFFFFFFF)
+            j = np.minimum(np.searchsorted(ex_keys, qk), len(ex_keys) - 1)
+            hit = ex_keys[j] == qk
+            out[hit] = ex_ids[j[hit]]
+        miss = np.flatnonzero(out < 0)
+        if len(miss) == 0 or len(cells) == 0:
+            return out, names
+        tol2 = tol_deg * tol_deg
+        total = len(p_lon)
+        for c0 in range(0, len(miss), chunk):
+            q = miss[c0:c0 + chunk]
+            qlon, qlat = lon[q], lat[q]
+            gx = np.floor_divide(qlon, self.cell_deg).astype(np.int64)
+            gy = np.floor_divide(qlat, self.cell_deg).astype(np.int64)
+            cand_q, cand_p, cand_k = [], [], []
+            k = 0
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    code = _cell_code(gx + dx, gy + dy)
+                    ci = np.minimum(np.searchsorted(cells, code), len(cells) - 1)
+                    found = cells[ci] == code
+                    s = np.where(found, cell_start[ci], 0)
+                    cnt = np.where(found, cell_end[ci] - cell_start[ci], 0)
+                    m = int(cnt.sum())
+                    if m:
+                        rq = np.repeat(np.arange(len(q)), cnt)
+                        first = np.repeat(np.cumsum(cnt) - cnt, cnt)
+                        cand_q.append(rq)
+                        cand_p.append(np.repeat(s, cnt) + (np.arange(m) - first))
+                        cand_k.append(np.full(m, k, np.int64))
+                    k += 1
+            if not cand_q:
+                continue
+            cq = np.concatenate(cand_q)
+            cp = np.concatenate(cand_p)
+            ck = np.concatenate(cand_k)
+            d2 = (p_lon[cp] - qlon[cq]) ** 2 + (p_lat[cp] - qlat[cq]) ** 2
+            ok = d2 <= tol2
+            cq, cp, ck, d2 = cq[ok], cp[ok], ck[ok], d2[ok]
+            if not len(cq):
+                continue
+            # Scan order = (dx, dy) offset, then position within the cell.
+            scan = ck * total + cp
+            o = np.lexsort((-scan, d2, cq))
+            cq_s = cq[o]
+            firsts = np.ones(len(o), bool)
+            firsts[1:] = cq_s[1:] != cq_s[:-1]
+            sel = o[firsts]
+            out[q[cq[sel]]] = p_ids[cp[sel]]
+        return out, names
 
     def lookup_exact(self, lon, lat):
         return self.exact.get((round(lon * 100000), round(lat * 100000)))
@@ -234,23 +418,9 @@ def build_rd_index(rd_path, lon_min, lon_max, lat_min, lat_max, cell_deg=0.001):
 
     mask = (lon >= lon_min) & (lon <= lon_max) & (lat >= lat_min) & (lat <= lat_max)
     idxs = np.nonzero(mask)[0]
-
-    exact = {}
-    grid = {}
-    for i in idxs:
-        i = int(i)
-        off = i * RD_RECORD_SIZE
-        name_bytes = body[off + RD_NAME_OFFSET:off + RD_NAME_OFFSET + RD_NAME_SIZE].split(b"\x00", 1)[0]
-        if not name_bytes:
-            continue
-        name = name_bytes.decode("latin-1")
-        li, la = int(lon_i[i]), int(lat_i[i])
-        plon, plat = lon[i], lat[i]
-        exact[(li, la)] = name
-        gx, gy = int(plon // cell_deg), int(plat // cell_deg)
-        grid.setdefault((gx, gy), []).append((plon, plat, name))
-
-    return RdSpatialIndex(exact, grid, cell_deg, (lon_min, lon_max, lat_min, lat_max), len(idxs))
+    return _index_from_records(lon_i[idxs], lat_i[idxs], lon[idxs], lat[idxs],
+                               arr[idxs, RD_NAME_OFFSET:RD_NAME_OFFSET + RD_NAME_SIZE],
+                               cell_deg, (lon_min, lon_max, lat_min, lat_max))
 
 
 def build_rd_index_for_features(rd_path, features, pad_deg=0.02, cell_deg=0.001):
@@ -333,23 +503,11 @@ class RdCache:
         already-resident in-memory arrays instead of re-reading the file."""
         mask = (self.lon >= lon_min) & (self.lon <= lon_max) & (self.lat >= lat_min) & (self.lat <= lat_max)
         idxs = np.nonzero(mask)[0]
-
-        exact = {}
-        grid = {}
-        for i in idxs:
-            i = int(i)
-            off = i * RD_RECORD_SIZE
-            name_bytes = self.body[off + RD_NAME_OFFSET:off + RD_NAME_OFFSET + RD_NAME_SIZE].split(b"\x00", 1)[0]
-            if not name_bytes:
-                continue
-            name = name_bytes.decode("latin-1")
-            li, la = int(self.lon_i[i]), int(self.lat_i[i])
-            plon, plat = self.lon[i], self.lat[i]
-            exact[(li, la)] = name
-            gx, gy = int(plon // cell_deg), int(plat // cell_deg)
-            grid.setdefault((gx, gy), []).append((plon, plat, name))
-
-        return RdSpatialIndex(exact, grid, cell_deg, (lon_min, lon_max, lat_min, lat_max), len(idxs))
+        n = self.record_count
+        arr = np.frombuffer(self.body, dtype=np.uint8, count=n * RD_RECORD_SIZE).reshape(n, RD_RECORD_SIZE)
+        return _index_from_records(self.lon_i[idxs], self.lat_i[idxs], self.lon[idxs], self.lat[idxs],
+                                   arr[idxs, RD_NAME_OFFSET:RD_NAME_OFFSET + RD_NAME_SIZE],
+                                   cell_deg, (lon_min, lon_max, lat_min, lat_max))
 
     def distinct_names(self):
         """Every distinct real street name found ANYWHERE in eeu.rd, GLOBAL
@@ -488,6 +646,58 @@ def match_feature(points, index, tol_m=75, point_cache=None):
             cur = names[i]
     runs.append((start, len(names) - 1, cur))
     return runs
+
+
+def match_point_ids(xy, index, tol_m=75):
+    """Name every point of an (n, 2) lon/lat array in one batch. Returns
+    (name_id int32[n], names) with -1 for no match; same per-point result
+    as match_feature()'s lookups. Repeated points are looked up once."""
+    xy = np.ascontiguousarray(xy, dtype=np.float64).reshape(-1, 2)
+    if not len(xy):
+        return np.zeros(0, np.int32), index._batch_tables()[-1]
+    uniq, inverse = np.unique(xy.view(np.complex128).reshape(-1), return_inverse=True)
+    ids, names = index.match_points(uniq.real, uniq.imag, _tol_deg_for_meters(tol_m))
+    return ids[inverse.reshape(-1)], names
+
+
+def runs_from_ids(ids, starts, names):
+    """Collapse per-point name ids into match_feature()-style run lists,
+    one per polyline `starts[i]:starts[i+1]` (points concatenated)."""
+    starts = np.asarray(starts, np.int64)
+    nseg = len(starts) - 1
+    n = int(starts[-1]) if nseg >= 0 and len(starts) else 0
+    if nseg <= 0:
+        return []
+    if n == 0:
+        return [[] for _ in range(nseg)]
+    ids = np.asarray(ids)[:n]
+    brk = np.zeros(n, bool)
+    brk[0] = True
+    brk[1:] = ids[1:] != ids[:-1]
+    brk[starts[:-1][starts[:-1] < n]] = True
+    b = np.flatnonzero(brk)
+    e = np.append(b[1:], n) - 1
+    seg = np.searchsorted(starts, b, side="right") - 1
+    base = starts[seg]
+    table = list(names) + [None]
+    run_ids = ids[b].astype(np.int64)
+    run_ids[run_ids < 0] = len(table) - 1
+    runs = list(zip((b - base).tolist(), (e - base).tolist(), [table[j] for j in run_ids.tolist()]))
+    ends = np.cumsum(np.bincount(seg, minlength=nseg)).tolist()
+    out = []
+    a = 0
+    for z in ends:
+        out.append(runs[a:z])
+        a = z
+    return out
+
+
+def match_polylines(xy, starts, index, tol_m=75):
+    """Batched `[match_feature(points[starts[i]:starts[i+1]]) for i ...]`
+    over polylines stored as one concatenated (n, 2) point array. Same
+    output, one vectorized lookup for all points."""
+    ids, names = match_point_ids(xy, index, tol_m=tol_m)
+    return runs_from_ids(ids, starts, names)
 
 
 def name_features(features, index, tol_m=75):
