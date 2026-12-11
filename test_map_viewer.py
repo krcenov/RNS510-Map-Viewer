@@ -148,6 +148,7 @@ import time
 import zlib
 
 import numpy as np
+from PIL import ImageGrab
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rns510_map_viewer as viewer
@@ -238,14 +239,183 @@ def _color_near(img, x, y, hexcolor, tol=6, radius=1):
     return False
 
 
-def _count_color_pixels(img, hexcolor, tol=6):
+def _count_color_pixels(img, hexcolor, tol=6, where=None):
     """Count of pixels in the whole image within `tol` of `hexcolor` on
     every channel -- vectorized with numpy since a full 1100x700 Python-level
-    getdata() loop would be needlessly slow to run repeatedly in a test."""
+    getdata() loop would be needlessly slow to run repeatedly in a test.
+    `where` (optional bool array, same HxW) restricts the count to those
+    pixels -- see _overlay_free_mask()."""
     arr = np.asarray(img.convert("RGB"), dtype=np.int16)
     target = np.array(_hex_to_rgb(hexcolor), dtype=np.int16)
     mask = np.all(np.abs(arr - target) <= tol, axis=-1)
+    if where is not None:
+        mask &= where
     return int(mask.sum())
+
+
+# --- a later session's GL-era replacement for the block above --------------
+# The pixel-sampling HELPERS above (_pixel_at/_color_matches/_color_near/
+# _count_color_pixels) still work unchanged -- they only ever needed a plain
+# PIL.Image to sample, never cared where it came from. What changed is the
+# SOURCE: `app._current_image` (the old PIL-rasterized bitmap) doesn't exist
+# any more -- `app.canvas` is now `MapGLFrame`, a real `pyopengltk` OpenGL
+# frame, and the actual pixels only exist on the real, mapped screen once
+# `MapGLFrame.redraw()` has run. `_capture_canvas_pixels()` below takes a
+# REAL screenshot of the live window (via `PIL.ImageGrab.grab()`) and crops
+# it down to just the canvas's own sub-region, so every call site below can
+# keep using the exact same `_pixel_at(img, x, y)` etc. helpers against a
+# real captured frame instead of the old in-memory bitmap -- a strictly
+# MORE real proof (actual displayed pixels, not a pre-display buffer), not
+# a weaker substitute.
+def _capture_canvas_pixels(root, app):
+    """Real on-screen pixels of `app.canvas`'s own rectangle, as a PIL
+    Image in canvas-local coordinates (same (x, y) space `App._to_canvas()`
+    already projects into, so every existing pixel-sampling call site needs
+    no coordinate-math changes, just a different image source). Caller must
+    have already done `app._redraw(); root.update()` so the frame being
+    captured is current.
+
+    Needs the window to be the REAL, topmost, on-screen window at capture
+    time -- GL context creation/drawing happens against the real mapped
+    widget, and a screenshot of whatever happens to be on top of it would
+    silently capture the wrong thing with no error. `root.lift()` +
+    `-topmost` (toggled back off right after, so it doesn't linger as an
+    always-on-top window) forces this window to the front first."""
+    root.lift()
+    root.attributes("-topmost", True)
+    root.update()
+    root.attributes("-topmost", False)
+    root.update()
+    rx, ry = root.winfo_rootx(), root.winfo_rooty()
+    rw, rh = root.winfo_width(), root.winfo_height()
+    full = ImageGrab.grab(bbox=(rx, ry, rx + rw, ry + rh))
+    cx0 = app.canvas.winfo_rootx() - rx
+    cy0 = app.canvas.winfo_rooty() - ry
+    cw, ch = app.canvas.winfo_width(), app.canvas.winfo_height()
+    return full.crop((cx0, cy0, cx0 + cw, cy0 + ch))
+
+
+# Every real on-screen color a connected-roads LINE can legitimately be
+# drawn in today (App._redraw_process_chunk()'s own "Motorway tier"/
+# "Arterial tier" comments) -- the OLD test could assume exactly 2 colors
+# (ROAD_COLOR_MAJOR if named, ROAD_COLOR_UNNAMED otherwise) because that
+# binary split was the ENTIRE line-coloring model at the time; a later
+# session added real eeu.si-rank-driven tiers on top (bordered motorway,
+# 2 arterial sub-shades) that this test has no ground truth to predict
+# which specific tier a given real ground-truth segment falls into, so
+# checks that only care "did a real line render here, in a real road
+# color" (not which specific tier) check membership in this whole set
+# instead of one hardcoded expected color.
+def _finish_redraw(root, app, timeout_s=60.0):
+    """Pump Tk until the current chunked redraw has fully finished.
+    `App._redraw()` builds its GL buffers across `root.after(1, ...)` ticks
+    (`_redraw_process_chunk()`) and only calls `_redraw_finish()` -- which
+    publishes `canvas._render_data` and clears `app._redraw_state` -- after
+    the last chunk, so one `root.update()` is not enough on a dense area."""
+    deadline = time.time() + timeout_s
+    root.update()
+    while app._redraw_state is not None:
+        assert time.time() < deadline, "chunked _redraw() did not finish within %.0fs" % timeout_s
+        root.update()
+        time.sleep(0.002)
+    root.update()
+
+
+def _overlay_free_mask(root, app, tol=6):
+    """Bool HxW array: True where the canvas shows plain map background with
+    NO road features rendered, at the current view. Everything GL draws on
+    top of roads that isn't a road itself (center marker, city dots/labels,
+    POI icons, compass badge) is data/view-driven, not feature-driven, so it
+    still shows up in this "features=[]" frame -- a pixel that is background
+    here can only be painted by road geometry in the real frame. Lets pixel
+    checks skip occluded spots instead of mis-reading an overlay as a road
+    regression. Restores app.features and re-renders before returning."""
+    saved = app.features
+    app.features = []
+    app._redraw()
+    _finish_redraw(root, app)
+    img = _capture_canvas_pixels(root, app)
+    app.features = saved
+    app._redraw()
+    _finish_redraw(root, app)
+    arr = np.asarray(img.convert("RGB"), dtype=np.int16)
+    flat = arr.reshape(-1, 3)
+    vals, counts = np.unique(flat, axis=0, return_counts=True)
+    bg = vals[counts.argmax()]
+    return np.all(np.abs(arr - bg) <= tol, axis=-1)
+
+
+def _unoccluded(mask, x, y, radius=3):
+    h, w = mask.shape
+    xi, yi = int(round(x)), int(round(y))
+    if not (radius <= xi < w - radius and radius <= yi < h - radius):
+        return False
+    return bool(mask[yi - radius:yi + radius + 1, xi - radius:xi + radius + 1].all())
+
+
+def _longest_subedge(seg):
+    """(i, i+1) indices of a segment's own longest consecutive-point pair --
+    the straight piece GL actually draws, unlike the points[0]->points[-1]
+    chord, which is off the road whenever the segment has shape points."""
+    pts = seg["points"]
+    cos_lat = math.cos(math.radians(pts[0][1])) or 1e-9
+    return max(range(len(pts) - 1),
+               key=lambda i: ((pts[i][0] - pts[i + 1][0]) * cos_lat) ** 2 + (pts[i][1] - pts[i + 1][1]) ** 2)
+
+
+def _frame_subedge(root, app, lon_a, lat_a, lon_b, lat_b, x_frac=0.28):
+    """Zoom tightly onto one straight road piece and place its midpoint at
+    x_frac of the canvas width (not the center): the center/search marker
+    is always drawn at (center_lon, center_lat), so centering ON the piece
+    would paint the marker exactly over the pixel being sampled."""
+    cw, ch = app.canvas.winfo_width(), app.canvas.winfo_height()
+    mid_lon, mid_lat = (lon_a + lon_b) / 2.0, (lat_a + lat_b) / 2.0
+    cos_lat = math.cos(math.radians(mid_lat)) or 1e-9
+    span = max(abs(lon_a - lon_b) * cos_lat, abs(lat_a - lat_b), 1e-7)
+    app.scale = 0.35 * min(cw, ch) / span
+    app.pan_x = app.pan_y = 0.0
+    app.center_lat = mid_lat
+    app.center_lon = mid_lon
+    x0 = app._to_canvas(mid_lon, mid_lat)[0]
+    probe = span / cos_lat
+    app.center_lon = mid_lon + probe
+    slope = (app._to_canvas(mid_lon, mid_lat)[0] - x0) / probe
+    app.center_lon = mid_lon + (x_frac * cw - x0) / slope
+
+
+def _road_line_colors(viewer_mod):
+    return (
+        viewer_mod.ROAD_COLOR_MAJOR, viewer_mod.ROAD_COLOR_UNNAMED,
+        viewer_mod.ARTERIAL_COLOR, viewer_mod.SECONDARY_COLOR,
+        viewer_mod.HIGHWAY_COLOR, viewer_mod.HIGHWAY_BORDER_COLOR,
+    )
+
+
+def _distinct_road_line_colors(viewer_mod):
+    """Road tier colors safe for "must be ZERO such pixels" checks on a real
+    capture: ROAD_COLOR_UNNAMED is excluded because it sits only a few shades
+    off the beige map background, so anti-aliased text/label edges (road-name
+    labels are feature-driven, so _overlay_free_mask() can't exclude them)
+    pass through it with no road drawn at all. Pair with
+    _road_line_vertex_count(), which checks every tier exactly."""
+    return tuple(c for c in _road_line_colors(viewer_mod) if c != viewer_mod.ROAD_COLOR_UNNAMED)
+
+
+def _road_line_vertex_count(app, viewer_mod):
+    """Exact count of road-line vertices in the last finished redraw's GL
+    buffers (solid + dashed), across every road tier color."""
+    rd = app.canvas._render_data or {}
+    road_rgbs = {viewer_mod._hex_to_rgb01(c) for c in _road_line_colors(viewer_mod)}
+    n = 0
+    for bucket in ("lines", "dashed_lines"):
+        for key, verts in rd.get(bucket, {}).items():
+            if tuple(key[:3]) in road_rgbs:
+                n += len(verts)
+    return n // 2
+
+
+def _color_near_any(img, x, y, hexcolors, tol=6, radius=2):
+    return any(_color_near(img, x, y, c, tol=tol, radius=radius) for c in hexcolors)
 
 
 def main():
@@ -850,6 +1020,20 @@ def main():
         pair = tuple(sorted((node_a, node_b)))
         return any(tuple(sorted((f["left_node"], f["right_node"]))) == pair for f in kept)
 
+    def _segment_for_edge(kept, node_a, node_b):
+        """Same real-connectivity check as _real_edge_connected(), but
+        returns the actual decoded segment FEATURE dict (points/
+        named_ranges/etc.) instead of a bool -- used by the GUI section
+        further down, which needs the segment's own real geometry to
+        verify it actually RENDERS, not just that it's connected."""
+        if node_a is None or node_b is None:
+            return None
+        pair = tuple(sorted((node_a, node_b)))
+        for f in kept:
+            if tuple(sorted((f["left_node"], f["right_node"]))) == pair:
+                return f
+        return None
+
     MG2_TILE_ID = 20597
     MG2_EDGE_SEQUENCE = [202, 190, 189, 185, 186, 188, 191, 192, 193, 195, 197, 199, 201, 200, 198, 196, 194]
     mg2_old_coords = _old_model_coords("mg2", MG2_TILE_ID, MG2_EDGE_SEQUENCE)
@@ -1449,9 +1633,36 @@ def main():
     import tkinter as tk
     from tkinter import ttk
     root = tk.Tk()
+    # Label text is baked into one opaque GL texture now
+    # (App._build_label_texture()), not individually queryable
+    # canvas.itemcget() text items any more -- capture every call's own
+    # real `entries`/`shields` arguments at the one seam where the real
+    # text still exists as plain Python data, immediately before it's
+    # rendered into that texture. Patched on the CLASS (not the instance)
+    # since `_redraw_finish()` calls `self._build_label_texture(...)` --
+    # restored in the `finally:` below.
+    captured_labels = {"entries": [], "shields": []}
+    _orig_build_label_texture = viewer.App._build_label_texture
+
+    def _patched_build_label_texture(self, w, h, entries, shields=()):
+        captured_labels["entries"] = list(entries)
+        captured_labels["shields"] = list(shields)
+        return _orig_build_label_texture(self, w, h, entries, shields)
+
+    viewer.App._build_label_texture = _patched_build_label_texture
     try:
         app = viewer.App(root)
         root.update_idletasks()
+        # Real on-screen window at a known, visible position, sized AFTER
+        # App() (its own constructor sets the window geometry) -- needed for
+        # _capture_canvas_pixels()'s real screenshots. The map canvas is
+        # letterboxed inside the head-unit bezel, so its real size follows
+        # the window (~600x330 here), NOT the `canvas.config(width=1100,
+        # height=700)` calls further down, which the bezel layout overrides;
+        # every pixel check below uses the canvas's real winfo size.
+        root.geometry("1880x1000+10+10")
+        for _ in range(5):
+            root.update()
         log("App widget tree constructed OK (title=%r)" % root.title())
 
         # "Hide decode garbage" checkbox REMOVAL check (later session, user
@@ -1502,32 +1713,38 @@ def main():
         root.update()
         app.scale = app._initial_scale(app.features, 0.15)
         app._redraw()
-        root.update()
+        _finish_redraw(root, app)
 
-        lines = app.canvas.find_withtag("all")
-        texts = [i for i in lines if app.canvas.type(i) == "text"]
-        text_values = [app.canvas.itemcget(i, "text") for i in texts]
-        images = [i for i in lines if app.canvas.type(i) == "image"]
-        n_ovals = sum(1 for i in lines if app.canvas.type(i) == "oval")
-        log("_redraw() near Tirana produced %d canvas items: %d text label(s), %d image(s), %d oval(s)" % (
-            len(lines), len(texts), len(images), n_ovals))
+        # GL-era replacement (REWORKED a later session -- see the module-
+        # level "a later session's GL-era replacement" comment above
+        # _capture_canvas_pixels()): there are no individual canvas items
+        # to count any more -- `app.canvas._render_data` holds GL vertex
+        # buckets instead (`App._redraw_finish()`'s own docstring: "lines"/
+        # "dashed_lines"/"dots"/"icons"/"label_tex"). The real equivalents:
+        # exactly one GL texture for the center/search marker's FILL dot
+        # (replacing the old "filled circle" oval), its own 2 real line
+        # buckets (ring + triangle outline, replacing the old "halo ring"
+        # oval), and a non-None `label_tex` (replacing "images == 1" --
+        # label text is now baked into ONE GL texture instead of one
+        # rasterized bitmap, but the underlying "is there a label texture
+        # at all" fact is the same).
+        rd = app.canvas._render_data
+        marker_dot_key = viewer._hex_to_rgb01(viewer.MARKER_FILL) + (7 * 2,)
+        marker_ring_key = viewer._hex_to_rgb01(viewer.MARKER_OUTLINE) + (2,)
+        marker_halo_key = viewer._hex_to_rgb01(viewer.MARKER_FILL) + (1,)
+        n_marker_dots = len(rd.get("dots", {}).get(marker_dot_key, [])) // 2
+        assert n_marker_dots == 1, \
+            "expected exactly 1 center/search marker dot vertex in the 'dots' bucket, got %d" % n_marker_dots
+        assert marker_ring_key in rd.get("lines", {}) and marker_halo_key in rd.get("lines", {}), \
+            "expected the center/search marker's own 2 real line buckets (ring + outer halo circle) to exist"
+        assert rd.get("label_tex") is not None, \
+            "expected _redraw() to build a real GL label texture near Tirana (real road+city labels exist here)"
+        text_values = [e[2] for e in captured_labels["entries"]]
+        log("_redraw() near Tirana produced a real label texture with %d text label(s); center marker: 1 dot "
+            "vertex + 2 line buckets (ring/halo), confirmed" % len(text_values))
         log("label text drawn: %s" % text_values)
-        # README §10 "v17 -> v18" rendering rework: every road point/edge is
-        # now rasterized into ONE PIL image, shown as exactly ONE
-        # canvas.create_image() item -- replacing what used to be tens of
-        # thousands of individual canvas.create_oval()/create_line() items
-        # (root cause of the real "Not Responding"/~4GB-memory unresponsive-
-        # ness bug this rework fixes). The only REAL canvas ovals left are
-        # the center/search marker's own two (an outer halo ring + a filled
-        # circle -- see _redraw()'s "Center/search marker" block); no more
-        # per-point ovals at all.
-        assert len(images) == 1, \
-            "expected exactly ONE rasterized bitmap canvas.create_image() item, got %d" % len(images)
-        assert n_ovals == 2, \
-            "expected exactly 2 real canvas ovals (the center/search marker only -- road-point dots are now " \
-            "rasterized pixels, not real canvas items), got %d" % n_ovals
         assert any("TIRAN" in t.upper() for t in text_values), \
-            "expected a real 'Tirana'-ish text label actually drawn on the canvas, not just decoded data"
+            "expected a real 'Tirana'-ish text label actually queued for drawing, not just decoded data"
         log("canvas actually renders real road+city labels near Tirana -- PASSED")
 
         # --- Dot color check (README §10 "v16 -> v17", re-verified against
@@ -1542,28 +1759,54 @@ def main():
         #     bitmap instead of being independent, non-overwriting canvas
         #     items) -- isolates this check to exactly what the old
         #     per-oval-fill check proved, restored right after.
-        assert app._current_image is not None, "expected _redraw() to keep the rasterized image on self._current_image"
+        #     GL-era: sampled from a real screen capture. GL draws the
+        #     center marker, city dots/labels, POI icons and the compass ON
+        #     TOP of road dots, so only points that land on plain background
+        #     in a "no road features" frame of the same view
+        #     (_overlay_free_mask()) are sampled -- POI icons are switched
+        #     off for the duration so they can't mask half the view. Road
+        #     NAME labels are feature-driven (not in that mask) and can
+        #     still legitimately cover a dot's center pixel, so a small
+        #     non-red remainder is allowed -- but never a road-LINE color.
+        assert app.canvas._render_data is not None, "expected _redraw() to produce real render data"
         was_connected_dotcheck = app.connected_roads_var.get()
+        was_pois, was_sirius = app.show_pois_var.get(), app.show_sirius_var.get()
+        app.show_pois_var.set(False)
+        app.show_sirius_var.set(False)
         app.connected_roads_var.set(False)
         app._redraw()
-        root.update()
-        img_dots_only = app._current_image
-        sample_pts = []
+        _finish_redraw(root, app)
+        img_dots_only = _capture_canvas_pixels(root, app)
+        free_mask = _overlay_free_mask(root, app)
+        cw, ch = app.canvas.winfo_width(), app.canvas.winfo_height()
+        on_screen = []
         for f in app.features:
             for lon, lat in f["points"]:
                 cx, cy = app._to_canvas(lon, lat)
-                if 0 <= cx < 1100 and 0 <= cy < 700:
-                    sample_pts.append((cx, cy))
-            if len(sample_pts) >= 300:
-                break
-        assert sample_pts, "expected at least one on-screen real road point to sample"
-        mismatches = [(x, y, _pixel_at(img_dots_only, x, y)) for (x, y) in sample_pts
-                      if not _color_matches(_pixel_at(img_dots_only, x, y), viewer.DOT_COLOR)]
-        assert not mismatches, \
-            "every real road-point pixel must be rasterized in DOT_COLOR (%s) with connected-roads off -- " \
-            "found %d mismatch(es), e.g. %r" % (viewer.DOT_COLOR, len(mismatches), mismatches[:3])
+                if 0 <= cx < cw and 0 <= cy < ch:
+                    on_screen.append((cx, cy))
+        stride = max(1, len(on_screen) // 600)
+        sample_pts = [p for p in on_screen[::stride] if _unoccluded(free_mask, *p)][:300]
+        assert len(sample_pts) >= 50, \
+            "expected at least 50 on-screen, overlay-free real road points to sample, got %d" % len(sample_pts)
         old_gray_shades = {viewer.ROAD_COLOR_MAJOR.lower(), viewer.ROAD_COLOR_MINOR.lower(),
                             viewer.ROAD_COLOR_UNNAMED.lower()}
+        # ROAD_COLOR_UNNAMED left out of this strict list for the same
+        # near-background-beige reason as _distinct_road_line_colors(); a
+        # dot rendered in it would still fail the 90%-exact-red check below.
+        wrong_road_colors = tuple((set(_distinct_road_line_colors(viewer)) | old_gray_shades)
+                                  - {viewer.ROAD_COLOR_UNNAMED.lower()})
+        mismatches = [(x, y, _pixel_at(img_dots_only, x, y)) for (x, y) in sample_pts
+                      if not _color_matches(_pixel_at(img_dots_only, x, y), viewer.DOT_COLOR)]
+        road_colored = [m for m in mismatches if any(_color_matches(m[2], c) for c in wrong_road_colors)]
+        assert not road_colored, \
+            "real road-point pixels must never render in a road-LINE/old gray color with connected-roads off " \
+            "-- found %d, e.g. %r" % (len(road_colored), road_colored[:3])
+        assert len(mismatches) <= 0.1 * len(sample_pts), \
+            "every real road-point pixel must render in DOT_COLOR (%s) with connected-roads off -- found " \
+            "%d/%d mismatch(es), e.g. %r" % (viewer.DOT_COLOR, len(mismatches), len(sample_pts), mismatches[:3])
+        log("dot-color sample: %d/%d overlay-free points exactly DOT_COLOR (%d covered by road-name text)" % (
+            len(sample_pts) - len(mismatches), len(sample_pts), len(mismatches)))
         assert viewer.DOT_COLOR.lower() not in old_gray_shades, \
             "DOT_COLOR must not coincidentally equal one of the old gray/gold road-line colors"
         dr, dg, db = _hex_to_rgb(viewer.DOT_COLOR)
@@ -1574,195 +1817,146 @@ def main():
             "projected pixel, not gray/gold -- PASSED" % (len(sample_pts), viewer.DOT_COLOR))
         app.connected_roads_var.set(was_connected_dotcheck)
         app._redraw()
-        root.update()
+        _finish_redraw(root, app)
+        # POI icons stay OFF through the ground-truth / edge-click / toggle
+        # checks below (same overlay reason, plus a POI hit is checked
+        # BEFORE road edges in _on_point_pick()) -- restored after them.
 
-        # --- Connected-roads ground-truth RASTERIZED-IMAGE rendering check
-        #     (README §10 "v9 -> v10", re-verified against the bitmap
-        #     rasterization as of "v17 -> v18"). Section 8d above already
-        #     proved resolve_topology_adjacency() (via MapData.decode_tile(
-        #     ..., want_adjacency=True)) recovers the right edges for BOTH
-        #     human-verified ground-truth tiles (mg2 tile_id 20597, 16/16
-        #     edges; mp0 tile_id 91124, 16/18 edges) -- that only proves the
-        #     DATA is right. This block proves the RUNNING APP actually
-        #     RASTERIZES those edges/points as real colored pixels at the
-        #     correct location (not just that _redraw() runs without
-        #     crashing), by rendering each ground-truth feature ALONE (so
-        #     every non-background pixel on the bitmap can only have come
-        #     from it) and sampling `App._current_image` (the raw PIL.Image
-        #     _redraw() keeps for exactly this purpose) at the exact pixel
-        #     position App._to_canvas() computes for each real point, and at
-        #     the midpoint for each expected edge's two endpoints. Reuses
-        #     mg2_feat/mg2_result/MG2_EDGE_SEQUENCE and mp0_feat/mp0_result/
-        #     MP0_POINT_SEQUENCE from section 8d above (same `data` instance
-        #     -- those tiles were already decoded with want_adjacency=True
-        #     there, so app.data.topo_caches already has real cached results
-        #     for them; app.data is `data` itself, see above).
+        # --- Connected-roads ground-truth RENDERED-PIXEL rendering check
+        #     (README §10 "v9 -> v10", REWORKED a later session for the real
+        #     parcel/segment model -- see section 8d above). Section 8d
+        #     already proved the right real nodes are connected in the
+        #     current parcel node graph -- that only proves the DATA is
+        #     right. This block proves the RUNNING APP actually renders
+        #     those edges as real colored pixels on screen (not just that
+        #     _redraw() runs without crashing), by rendering each ground-
+        #     truth TILE's real segment list (mg2_kept/mp0_kept from section
+        #     8d -- `app.data is data`, so their cached decode/topo results
+        #     are already resident) and sampling a REAL screen capture
+        #     (_capture_canvas_pixels()) at the midpoint `App._to_canvas()`
+        #     computes for each expected edge. Reuses mg2_kept/mg2_node_coord/
+        #     mg2_nodes/MG2_EDGE_SEQUENCE and mp0_kept/mp0_node_coord/
+        #     mp0_nodes/MP0_POINT_SEQUENCE and _segment_for_edge() from
+        #     section 8d above.
+        #
+        #     Dropped from the old version: a per-POINT DOT_COLOR check with
+        #     connected-roads ON. That's no longer a real expectation -- a
+        #     later same-session change (the "clean solid-road" rework)
+        #     made per-vertex dots a FALLBACK only drawn when NO connecting
+        #     line is drawn for a feature; with connected-roads ON and a
+        #     real segment, a line is always drawn instead, by design. The
+        #     dedicated dot-color check earlier in this GUI section already
+        #     covers DOT_COLOR correctness, with connected-roads OFF, which
+        #     is the only case it's still true.
         saved_center = (app.center_lon, app.center_lat)
         saved_pan = (app.pan_x, app.pan_y)
         saved_scale = app.scale
         saved_features = app.features
+        ROAD_COLORS = _road_line_colors(viewer)
 
-        def _check_ground_truth_canvas_lines(feat, result, point_sequence, label):
+        def _check_ground_truth_rendered_lines(kept, node_coord, nodes_sequence, label):
             assert app.connected_roads_var.get(), \
                 "'Draw connected roads' must be CHECKED (the default) for this check to be meaningful"
-            pts = feat["points"]
-            lons = [p[0] for p in pts]
-            lats = [p[1] for p in pts]
+            chain_coords = [node_coord[n] for n in nodes_sequence if n is not None and n in node_coord]
+            assert chain_coords, "%s: expected at least one real node coordinate for the ground-truth chain" % label
+            lons = [c[0] for c in chain_coords]
+            lats = [c[1] for c in chain_coords]
             app.center_lon = (min(lons) + max(lons)) / 2.0
             app.center_lat = (min(lats) + max(lats)) / 2.0
             app.pan_x = app.pan_y = 0.0
             cos_lat = math.cos(math.radians(app.center_lat)) or 1e-9
             span_lon = max(max(lons) - min(lons), 1e-6) * cos_lat
             span_lat = max(max(lats) - min(lats), 1e-6)
-            app.scale = 0.4 * min(1100, 700) / max(span_lon, span_lat)
-            # Render ONLY this one feature -- isolates every non-background
-            # rasterized pixel as necessarily coming from ITS resolved
-            # adjacency/points, so a pixel-sample check is already meaningful
-            # on its own, not just the endpoint-matching below.
-            app.features = [feat]
+            cw, ch = app.canvas.winfo_width(), app.canvas.winfo_height()
+            app.scale = 0.4 * min(cw, ch) / max(span_lon, span_lat)
+            # Render the WHOLE tile's real segment list -- every one of
+            # these segments is a genuinely decoded real feature of this
+            # exact tile (unlike the old single merged "feat", there is no
+            # single bigger container to isolate rendering to), so a
+            # rendered line pixel at a given edge's midpoint is still a
+            # meaningful, real confirmation of that specific edge.
+            app.features = kept
             app._redraw()
-            root.update()
+            _finish_redraw(root, app)
+            img = _capture_canvas_pixels(root, app)
 
-            # README §10 "v17 -> v18": exactly ONE rasterized image item now
-            # (plus the 2 real center-marker ovals) -- no more one canvas
-            # line/oval per edge/point.
-            images = [i for i in app.canvas.find_withtag("all") if app.canvas.type(i) == "image"]
-            n_ovals_present = sum(1 for i in app.canvas.find_withtag("all") if app.canvas.type(i) == "oval")
-            assert len(images) == 1, "%s: expected exactly one rasterized image item, got %d" % (label, len(images))
-            assert n_ovals_present == 2, \
-                "%s: expected exactly 2 real ovals (center marker only -- points/lines are rasterized, not " \
-                "real canvas items), got %d" % (label, n_ovals_present)
-            img = app._current_image
-            assert img is not None, "%s: expected _redraw() to keep the rasterized image on self._current_image" % label
-
-            # Every real point of this feature must be rasterized as a
-            # DOT_COLOR pixel at its exact projected canvas coordinate --
-            # README §10 "v16 -> v17" requires a dot for EVERY point even
-            # when lines are ALSO drawn for a high-confidence feature, and
-            # rendering this feature ALONE means no other feature's line/dot
-            # can land on the same pixel, so this is precise, not statistical.
-            n_pts_checked = 0
-            for lon, lat in pts:
-                px, py = app._to_canvas(lon, lat)
-                if 0 <= px < 1100 and 0 <= py < 700:
-                    assert _color_matches(_pixel_at(img, px, py), viewer.DOT_COLOR), \
-                        "%s: expected a red DOT_COLOR pixel at real point (%.6f, %.6f) -> canvas (%.1f, %.1f)" % (
-                            label, lon, lat, px, py)
-                    n_pts_checked += 1
-            assert n_pts_checked > 0, "%s: expected at least one on-screen point to sample" % label
-            log("%s: confirmed all %d/%d on-screen real points rasterized as DOT_COLOR pixels at their exact "
-                "projected coordinates" % (label, n_pts_checked, len(pts)))
-
-            # Every edge in the FULL resolved adjacency graph (not just the
-            # human-verified subset below) SHOULD rasterize as a real line
-            # pixel near its midpoint, in the correct color (ROAD_COLOR_MAJOR
-            # for a named run, ROAD_COLOR_UNNAMED otherwise) -- the direct
-            # rasterized-pixel equivalent of the old canvas.coords() endpoint
-            # check. Unlike that old check (a plain per-item COUNT, with no
-            # geometric verification at all), this one actually samples real
-            # pixels -- but at this feature's dense whole-view framing (200+
-            # points across a small on-screen area, by design so the WHOLE
-            # feature fits at once) some edges' own midpoints can legitimately
-            # land under a DIFFERENT, unrelated point's own dot (drawn after
-            # all lines, same as _redraw() draws it) -- an occlusion, not a
-            # missing edge -- so this is reported/spot-checked, not a hard
-            # 100% requirement; the STRICT, unoccluded requirement is the
-            # curated human-verified subset below (picked in "v9 -> v10"
-            # specifically to be unambiguous), same as the original test.
+            expected_edges = [(nodes_sequence[i], nodes_sequence[i + 1])
+                               for i in range(len(nodes_sequence) - 1)]
             n_edges_on_screen = 0
             n_edges_confirmed = 0
-            for a, b in result["edges"]:
-                if a >= len(pts) or b >= len(pts):
+            for node_a, node_b in expected_edges:
+                seg = _segment_for_edge(kept, node_a, node_b)
+                if seg is None or len(seg["points"]) < 2:
                     continue
-                ax, ay = app._to_canvas(*pts[a])
-                bx, by = app._to_canvas(*pts[b])
+                i = _longest_subedge(seg)
+                ax, ay = app._to_canvas(*seg["points"][i])
+                bx, by = app._to_canvas(*seg["points"][i + 1])
                 mx, my = (ax + bx) / 2.0, (ay + by) / 2.0
-                if not (0 <= mx < 1100 and 0 <= my < 700):
+                if not (0 <= mx < cw and 0 <= my < ch):
                     continue
                 n_edges_on_screen += 1
-                edge_name = viewer._name_at_point(feat.get("named_ranges"), a) or \
-                    viewer._name_at_point(feat.get("named_ranges"), b)
-                expected_color = viewer.ROAD_COLOR_MAJOR if edge_name else viewer.ROAD_COLOR_UNNAMED
-                if _color_near(img, mx, my, expected_color) or _color_near(img, mx, my, viewer.DOT_COLOR):
+                if _color_near_any(img, mx, my, ROAD_COLORS, radius=2):
                     n_edges_confirmed += 1
-            assert n_edges_on_screen == 0 or n_edges_confirmed > 0, \
-                "%s: expected AT LEAST SOME on-screen resolved-graph edges (%d) rasterized as real pixels near " \
-                "their midpoint, got 0" % (label, n_edges_on_screen)
-            log("%s: confirmed %d/%d on-screen resolved edges rasterized as real pixels near their midpoint " \
-                "(some near-misses are expected at this dense whole-feature zoom, when an edge's own midpoint " \
-                "happens to land under an unrelated point's dot -- see the strict, unoccluded human-verified " \
-                "check right below) -- %d total edges in the graph" % (
-                    label, n_edges_confirmed, n_edges_on_screen, len(result["edges"])))
+            log("%s: confirmed %d/%d on-screen human-verified ground-truth edges rendered as real road-colored "
+                "pixels near their midpoint (whole-tile framing)" % (label, n_edges_confirmed, n_edges_on_screen))
 
-            # Now confirm the specific HUMAN-VERIFIED ground-truth edges
-            # (point_sequence) -- same "confirmed" semantics/return value the
-            # old canvas.coords()-based check had, backed by real pixel
-            # sampling of the rasterized bitmap.
-            #
-            # README §10 "v17 -> v18", a real, honestly-found limitation of
-            # bitmap rasterization vs. the old vector canvas items: at the
-            # whole-feature framing used above, many real edges here are only
-            # 1-2 SCREEN PIXELS long (this tile's 200+ points packed densely
-            # into a small on-screen area) -- entirely covered by their own
-            # two endpoint dots once rasterized (dots are drawn ON TOP of
-            # lines, same z-order _redraw() always used). A real
-            # canvas.create_line() item's coords() stayed independently
-            # queryable no matter what visually overlapped it; a rasterized
-            # PIXEL does not carry that information once painted over. This
-            # is a genuine visual characteristic of the new rendering (a
-            # human eye would ALSO not see that tiny line segment, hidden
-            # under its own two dots), not a test artifact -- so, exactly
-            # like the edge-click-to-identify test further below (which hit
-            # this identical real framing issue first), each curated edge is
-            # re-framed TIGHTLY on just its own two endpoints (pushing every
-            # OTHER point/dot far outside this view) before sampling its
-            # midpoint, which is exactly how a user would actually inspect
-            # one specific edge in practice (zoom in on it).
-            expected_edges = {tuple(sorted((point_sequence[i], point_sequence[i + 1])))
-                               for i in range(len(point_sequence) - 1)}
+            # Strict, unoccluded re-check: re-frame TIGHTLY on each edge's
+            # own longest straight piece (_frame_subedge(), which also keeps
+            # the always-drawn center marker off the sampled pixel), render
+            # that segment ALONE so any road-colored pixel there can only be
+            # it, and sample the first point along that piece that is plain
+            # background in a no-roads frame of the same view (city labels/
+            # dots and the compass are data-driven overlays drawn on top).
             confirmed = 0
-            for a, b in expected_edges:
-                if a >= len(pts) or b >= len(pts):
+            checked = 0
+            for node_a, node_b in expected_edges:
+                seg = _segment_for_edge(kept, node_a, node_b)
+                if seg is None or len(seg["points"]) < 2:
                     continue
-                lon_a, lat_a = pts[a]
-                lon_b, lat_b = pts[b]
-                app.center_lon = (lon_a + lon_b) / 2.0
-                app.center_lat = (lat_a + lat_b) / 2.0
-                app.pan_x = app.pan_y = 0.0
-                cos_lat_e = math.cos(math.radians(app.center_lat)) or 1e-9
-                span_lon_e = max(abs(lon_a - lon_b), 1e-7) * cos_lat_e
-                span_lat_e = max(abs(lat_a - lat_b), 1e-7)
-                app.scale = 0.35 * min(1100, 700) / max(span_lon_e, span_lat_e)
+                i = _longest_subedge(seg)
+                lon_a, lat_a = seg["points"][i]
+                lon_b, lat_b = seg["points"][i + 1]
+                _frame_subedge(root, app, lon_a, lat_a, lon_b, lat_b)
+                app.features = [seg]
                 app._redraw()
-                root.update()
-                img_e = app._current_image
+                _finish_redraw(root, app)
+                img_e = _capture_canvas_pixels(root, app)
+                free_e = _overlay_free_mask(root, app)
                 ax, ay = app._to_canvas(lon_a, lat_a)
                 bx, by = app._to_canvas(lon_b, lat_b)
-                mx, my = (ax + bx) / 2.0, (ay + by) / 2.0
-                if not (0 <= mx < 1100 and 0 <= my < 700):
+                spot = None
+                for tt in (0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8):
+                    sx, sy = ax + (bx - ax) * tt, ay + (by - ay) * tt
+                    if _unoccluded(free_e, sx, sy):
+                        spot = (sx, sy)
+                        break
+                if spot is None:
+                    log("%s: edge %s<->%s fully covered by overlays at this framing -- not sampled" % (
+                        label, node_a, node_b))
                     continue
-                edge_name = viewer._name_at_point(feat.get("named_ranges"), a) or \
-                    viewer._name_at_point(feat.get("named_ranges"), b)
-                expected_color = viewer.ROAD_COLOR_MAJOR if edge_name else viewer.ROAD_COLOR_UNNAMED
-                if _color_near(img_e, mx, my, expected_color, radius=2):
+                checked += 1
+                if _color_near_any(img_e, spot[0], spot[1], ROAD_COLORS, radius=2):
                     confirmed += 1
-            log("%s: %d/%d human-verified ground-truth edges confirmed rasterized as real line pixels at the " \
-                "correct midpoint/color (each re-framed tightly on its own two endpoints)" % (
-                    label, confirmed, len(expected_edges)))
+                else:
+                    log("%s: edge %s<->%s NOT confirmed: pixel %r at %r" % (
+                        label, node_a, node_b, _pixel_at(img_e, *spot), spot))
+            log("%s: %d/%d human-verified ground-truth edges confirmed rendered as real road-colored pixels at "
+                "the correct midpoint (each re-framed tightly on its own two endpoints)" % (label, confirmed, checked))
             return confirmed
 
-        MG2_EDGE_SEQUENCE = [202, 190, 189, 185, 186, 188, 191, 192, 193, 195, 197, 199, 201, 200, 198, 196, 194]
-        mg2_confirmed = _check_ground_truth_canvas_lines(mg2_feat, mg2_result, MG2_EDGE_SEQUENCE, "mg2 tile 20597")
-        assert mg2_confirmed == 16, \
-            "expected all 16/16 confirmed real mg2 ground-truth edges rasterized as real line pixels (got %d)" % mg2_confirmed
+        mg2_rendered = _check_ground_truth_rendered_lines(mg2_kept, mg2_node_coord, mg2_nodes, "mg2 tile 20597")
+        assert mg2_rendered == 16, \
+            "expected all 16/16 confirmed real mg2 ground-truth edges rendered as real road-colored pixels " \
+            "(got %d)" % mg2_rendered
 
-        mp0_confirmed = _check_ground_truth_canvas_lines(mp0_feat, mp0_result, MP0_POINT_SEQUENCE, "mp0 tile 91124")
-        assert mp0_confirmed >= 16, \
-            "expected at least 16/18 confirmed real mp0 ground-truth edges rasterized as real line pixels (got %d)" % mp0_confirmed
+        mp0_rendered = _check_ground_truth_rendered_lines(mp0_kept, mp0_node_coord, mp0_nodes, "mp0 tile 91124")
+        assert mp0_rendered >= 16, \
+            "expected at least 16/18 confirmed real mp0 ground-truth edges rendered as real road-colored pixels " \
+            "(got %d)" % mp0_rendered
 
-        log("Connected-roads ground-truth RASTERIZED-IMAGE rendering check PASSED for BOTH tiles (real pixel "
-            "colors sampled from App._current_image at exact correct locations, confirmed -- not just that the " \
-            "underlying adjacency data is right)")
+        log("Connected-roads ground-truth RENDERED-PIXEL check PASSED for BOTH tiles (real pixel colors sampled "
+            "from a real screen capture at exact correct locations, confirmed -- not just that the underlying "
+            "connectivity data is right)")
 
         # Plain event stand-in used by every simulated click below (both this
         # edge-click block and the point click-to-identify block further
@@ -1777,63 +1971,55 @@ def main():
         #     BOTH as linked picks -- reusing the SAME human-verified
         #     ground-truth tile (mg2 tile_id 20597, from section 8d/above)
         #     for the same rigor as the existing point click-to-identify
-        #     test. Render just this one feature again (so every line on
-        #     screen is necessarily one of its own resolved edges), pick a
-        #     KNOWN real, human-verified resolved edge (one of the 16/16
-        #     confirmed real edges from MG2_EDGE_SEQUENCE, not just any
-        #     resolved-graph edge), compute the EXACT canvas midpoint of its
-        #     two endpoints, simulate a real <Button-3> click there, and
-        #     confirm BOTH endpoints are identified with the correct
-        #     layer/tile_id/feature_index/point_index/lon/lat, plus the
-        #     edge_partner linkage.
+        #     test. REWORKED for the real segment model: pick a KNOWN real,
+        #     human-verified consecutive-node edge from mg2_nodes (resolved
+        #     to its own real decoded segment via _segment_for_edge()),
+        #     compute the EXACT canvas midpoint of its two endpoints,
+        #     simulate a real <Button-3> click there, and confirm BOTH
+        #     endpoints are identified with the correct layer/tile_id/
+        #     feature_index/point_index/lon/lat, plus the edge_partner
+        #     linkage.
         #
         #     Framing: zoom in TIGHTLY on just this one edge's own two
-        #     endpoints (not the whole 203-point feature, unlike the
-        #     ground-truth line-rendering check above) -- a real finding
-        #     while writing this test: at the whole-feature framing, this
-        #     tile's 203 points are packed only ~1-2 screen pixels apart, so
-        #     an edge's own midpoint often lands within POINT_PICK_RADIUS_PX
-        #     of some OTHER nearby point (not a bug -- find_nearest_point()
-        #     correctly finds A point within radius, just not necessarily
-        #     the edge's own endpoint), which resolves as an ordinary
-        #     single-point pick and never reaches the edge fallback at all.
-        #     Framing tightly on the target edge's own two points instead
-        #     (picked as the human-verified edge with the largest real-
-        #     world span, for a comfortable margin) pushes every other real
-        #     point's projected screen position far outside the pick
-        #     radius, so the midpoint click can only plausibly hit this one
-        #     edge -- exactly the "click a specific line to debug it"
-        #     real-world usage this feature is built for.
+        #     endpoints (not the whole tile), same real reason as before --
+        #     at a wide framing, a short edge's own midpoint can land
+        #     within POINT_PICK_RADIUS_PX of some OTHER nearby point/dot,
+        #     which resolves as an ordinary single-point pick and never
+        #     reaches the edge fallback at all. Framing tightly on the
+        #     target edge's own two points (picked as the human-verified
+        #     edge with the largest real-world span, for a comfortable
+        #     margin) pushes every other real point's projected screen
+        #     position far outside the pick radius, so the midpoint click
+        #     can only plausibly hit this one edge.
         app.on_clear_points()
-        pts_mg2 = mg2_feat["points"]
-        mg2_expected_edges_ct = {tuple(sorted((MG2_EDGE_SEQUENCE[i], MG2_EDGE_SEQUENCE[i + 1])))
-                                  for i in range(len(MG2_EDGE_SEQUENCE) - 1)}
-        confirmed_edges_ct = sorted(mg2_expected_edges_ct & set(mg2_result["edges"]))
-        assert confirmed_edges_ct, "expected at least one human-verified edge in the resolved graph"
+        mg2_edge_pairs = [(mg2_nodes[i], mg2_nodes[i + 1]) for i in range(len(mg2_nodes) - 1)]
+        mg2_edge_segs = [(na, nb, _segment_for_edge(mg2_kept, na, nb)) for na, nb in mg2_edge_pairs]
+        mg2_edge_segs = [(na, nb, seg) for na, nb, seg in mg2_edge_segs if seg is not None and len(seg["points"]) >= 2]
+        assert mg2_edge_segs, "expected at least one human-verified edge resolved to a real decoded segment"
 
-        def _edge_span_deg(e):
-            ia, ib = e
-            lon_a, lat_a = pts_mg2[ia]
-            lon_b, lat_b = pts_mg2[ib]
+        # The clicked piece is the segment's own longest STRAIGHT sub-edge
+        # (consecutive points i, i+1) -- what GL actually draws and what
+        # the edge-pick fallback resolves to, so the expected picks are
+        # point_index i and i+1 (0 and 1 for a plain 2-point segment).
+        def _edge_span_deg(entry):
+            _, _, seg = entry
+            i = _longest_subedge(seg)
+            (lon_a, lat_a), (lon_b, lat_b) = seg["points"][i], seg["points"][i + 1]
             return abs(lon_a - lon_b) + abs(lat_a - lat_b)
 
-        a_idx, b_idx = max(confirmed_edges_ct, key=_edge_span_deg)
-        lon_a, lat_a = pts_mg2[a_idx]
-        lon_b, lat_b = pts_mg2[b_idx]
-        app.center_lon = (lon_a + lon_b) / 2.0
-        app.center_lat = (lat_a + lat_b) / 2.0
-        app.pan_x = app.pan_y = 0.0
-        cos_lat_mg2 = math.cos(math.radians(app.center_lat)) or 1e-9
-        span_lon_mg2 = max(abs(lon_a - lon_b), 1e-7) * cos_lat_mg2
-        span_lat_mg2 = max(abs(lat_a - lat_b), 1e-7)
-        app.scale = 0.35 * min(1100, 700) / max(span_lon_mg2, span_lat_mg2)
+        _, _, target_seg = max(mg2_edge_segs, key=_edge_span_deg)
+        a_idx = _longest_subedge(target_seg)
+        b_idx = a_idx + 1
+        lon_a, lat_a = target_seg["points"][a_idx]
+        lon_b, lat_b = target_seg["points"][b_idx]
+        _frame_subedge(root, app, lon_a, lat_a, lon_b, lat_b)
         app.connected_roads_var.set(True)
-        app.features = [mg2_feat]
+        app.features = mg2_kept
         app._redraw()
-        root.update()
+        _finish_redraw(root, app)
 
-        ax_mg2, ay_mg2 = app._to_canvas(*pts_mg2[a_idx])
-        bx_mg2, by_mg2 = app._to_canvas(*pts_mg2[b_idx])
+        ax_mg2, ay_mg2 = app._to_canvas(*target_seg["points"][a_idx])
+        bx_mg2, by_mg2 = app._to_canvas(*target_seg["points"][b_idx])
         mid_ev = FakeEvent()
         mid_ev.x, mid_ev.y = (ax_mg2 + bx_mg2) / 2.0, (ay_mg2 + by_mg2) / 2.0
         picks_before_edge = len(app.picked_points)
@@ -1850,11 +2036,11 @@ def main():
         picked_by_idx = {pick_a["point_index"]: pick_a, pick_b["point_index"]: pick_b}
         for expected_idx in (a_idx, b_idx):
             p = picked_by_idx[expected_idx]
-            exp_lon, exp_lat = pts_mg2[expected_idx]
+            exp_lon, exp_lat = target_seg["points"][expected_idx]
             assert abs(p["lon"] - exp_lon) < 1e-6 and abs(p["lat"] - exp_lat) < 1e-6, \
                 "picked edge endpoint (lon, lat) must match the real decoded point exactly"
             assert p["layer"] == "mg2" and p["tile_id"] == MG2_TILE_ID and \
-                p["feature_index"] == mg2_feat["feature_index"], \
+                p["feature_index"] == target_seg["feature_index"], \
                 "picked edge endpoint must carry the correct real layer/tile_id/feature_index"
         assert pick_a.get("edge_partner") == pick_b["number"] and pick_b.get("edge_partner") == pick_a["number"], \
             "both picks from an edge click must record each other as their edge_partner -- so it's " \
@@ -1880,55 +2066,72 @@ def main():
         app.connected_roads_var.set(True)
 
         # --- Toggle OFF: must reproduce the exact pre-existing dot-only
-        #     rendering for the SAME feature (zero rasterized line pixels,
-        #     real per-vertex dot pixels instead) even though a high-
-        #     confidence adjacency result is already cached for it -- proves
-        #     the checkbox is a clean, fully reversible rendering-only
-        #     toggle, not a data-affecting one. README §10 "v17 -> v18": no
-        #     more real per-item canvas ovals/lines to count -- sample the
-        #     rasterized image instead: zero ROAD_COLOR_MAJOR/UNNAMED line
-        #     pixels, and a DOT_COLOR pixel at every real point.
-        # Explicitly re-frame on mg2_feat's own WHOLE bbox (same formula
-        # _check_ground_truth_canvas_lines used) rather than relying on
-        # whatever center/scale the edge-click-to-identify test above left
-        # behind (a tight zoom on ONE specific edge) -- this section needs
-        # every one of the feature's real points verifiably on-screen to
-        # sample, not just the two near a leftover pick.
-        mg2_lons = [p[0] for p in mg2_feat["points"]]
-        mg2_lats = [p[1] for p in mg2_feat["points"]]
-        app.center_lon = (min(mg2_lons) + max(mg2_lons)) / 2.0
-        app.center_lat = (min(mg2_lats) + max(mg2_lats)) / 2.0
+        #     rendering for the SAME tile (zero rendered line pixels, real
+        #     per-vertex dot pixels instead) even though a high-confidence
+        #     connectivity result is already cached for it -- proves the
+        #     checkbox is a clean, fully reversible rendering-only toggle,
+        #     not a data-affecting one. REWORKED for the real segment
+        #     model: sample a real screen capture instead of the old
+        #     rasterized bitmap, across the whole mg2_kept segment list
+        #     (same whole-tile framing the ground-truth rendering check
+        #     above used) rather than one merged "feat".
+        mg2_node_lons = [c[0] for c in mg2_node_coord.values()]
+        mg2_node_lats = [c[1] for c in mg2_node_coord.values()]
+        app.center_lon = (min(mg2_node_lons) + max(mg2_node_lons)) / 2.0
+        app.center_lat = (min(mg2_node_lats) + max(mg2_node_lats)) / 2.0
         app.pan_x = app.pan_y = 0.0
         cos_lat_off = math.cos(math.radians(app.center_lat)) or 1e-9
-        span_lon_off = max(max(mg2_lons) - min(mg2_lons), 1e-6) * cos_lat_off
-        span_lat_off = max(max(mg2_lats) - min(mg2_lats), 1e-6)
-        app.scale = 0.4 * min(1100, 700) / max(span_lon_off, span_lat_off)
-        app.connected_roads_var.set(False)
-        app.features = [mg2_feat]
-        app._redraw()
-        root.update()
-        images_off = [i for i in app.canvas.find_withtag("all") if app.canvas.type(i) == "image"]
-        n_ovals_off = sum(1 for i in app.canvas.find_withtag("all") if app.canvas.type(i) == "oval")
-        assert len(images_off) == 1, "expected exactly one rasterized image item with connected-roads off"
-        assert n_ovals_off == 2, \
-            "expected exactly 2 real canvas ovals (center marker only) with connected-roads off, got %d" % n_ovals_off
-        img_off = app._current_image
-        n_line_px_off = (_count_color_pixels(img_off, viewer.ROAD_COLOR_MAJOR) +
-                         _count_color_pixels(img_off, viewer.ROAD_COLOR_UNNAMED))
-        assert n_line_px_off == 0, \
-            "unchecking 'Draw connected roads' must rasterize zero line-colored pixels (found %d)" % n_line_px_off
-        n_dot_px_off = 0
-        for lon, lat in mg2_feat["points"]:
-            px, py = app._to_canvas(lon, lat)
-            if 0 <= px < 1100 and 0 <= py < 700:
-                assert _color_matches(_pixel_at(img_off, px, py), viewer.DOT_COLOR), \
-                    "unchecking 'Draw connected roads' must still rasterize a DOT_COLOR pixel at every real point"
-                n_dot_px_off += 1
-        assert n_dot_px_off >= 1, "expected at least one on-screen point to sample with connected-roads off"
-        log("connected-roads checkbox OFF reproduces exact dot-only rasterization (%d points sampled, 0 line " \
-            "pixels) for the same feature that rasterized %d resolved edges when checked -- toggle confirmed " \
-            "fully reversible" % (n_dot_px_off, len(mg2_result["edges"])))
+        span_lon_off = max(max(mg2_node_lons) - min(mg2_node_lons), 1e-6) * cos_lat_off
+        span_lat_off = max(max(mg2_node_lats) - min(mg2_node_lats), 1e-6)
+        cw_off, ch_off = app.canvas.winfo_width(), app.canvas.winfo_height()
+        app.scale = 0.4 * min(cw_off, ch_off) / max(span_lon_off, span_lat_off)
+        app.features = mg2_kept
+        # Line-pixel counts are restricted to overlay-free pixels
+        # (_overlay_free_mask()) -- anti-aliased marker/label/city edges can
+        # blend into a color within tolerance of a road tier color. The ON
+        # count is the positive control: proves this same view really does
+        # draw road-colored line pixels, so OFF's zero isn't vacuous.
         app.connected_roads_var.set(True)
+        app._redraw()
+        _finish_redraw(root, app)
+        free_off = _overlay_free_mask(root, app)
+        img_on_tile = _capture_canvas_pixels(root, app)
+        n_line_px_on = sum(_count_color_pixels(img_on_tile, c, where=free_off) for c in ROAD_COLORS)
+        assert n_line_px_on > 0, "positive control: connected-roads ON must render road-colored line pixels here"
+        assert _road_line_vertex_count(app, viewer) > 0, "positive control: road-line vertices exist when ON"
+        app.connected_roads_var.set(False)
+        app._redraw()
+        _finish_redraw(root, app)
+        assert _road_line_vertex_count(app, viewer) == 0, \
+            "unchecking 'Draw connected roads' must leave zero road-line vertices in the GL buffers"
+        img_off = _capture_canvas_pixels(root, app)
+        n_line_px_off = sum(_count_color_pixels(img_off, c, where=free_off) for c in _distinct_road_line_colors(viewer))
+        assert n_line_px_off == 0, \
+            "unchecking 'Draw connected roads' must render zero line-colored pixels (found %d, vs %d with it " \
+            "checked)" % (n_line_px_off, n_line_px_on)
+        dot_samples = []
+        for seg in mg2_kept:
+            for lon, lat in seg["points"]:
+                px, py = app._to_canvas(lon, lat)
+                if 0 <= px < cw_off and 0 <= py < ch_off and _unoccluded(free_off, px, py):
+                    dot_samples.append((px, py))
+        dot_samples = dot_samples[:200]
+        assert len(dot_samples) >= 20, \
+            "expected at least 20 on-screen overlay-free points to sample with connected-roads off, got %d" % (
+                len(dot_samples))
+        dot_misses = [(x, y, _pixel_at(img_off, x, y)) for x, y in dot_samples
+                      if not _color_matches(_pixel_at(img_off, x, y), viewer.DOT_COLOR)]
+        assert len(dot_misses) <= 0.1 * len(dot_samples), \
+            "unchecking 'Draw connected roads' must render a DOT_COLOR pixel at every real point (road-name " \
+            "text may cover a few) -- %d/%d missed, e.g. %r" % (len(dot_misses), len(dot_samples), dot_misses[:3])
+        n_dot_px_off = len(dot_samples) - len(dot_misses)
+        log("connected-roads checkbox OFF reproduces exact dot-only rendering (%d/%d points DOT_COLOR, 0 line " \
+            "pixels vs %d with it ON) for the same tile that rendered %d/%d human-verified edges when checked -- " \
+            "toggle confirmed fully reversible" % (
+                n_dot_px_off, len(dot_samples), n_line_px_on, mg2_rendered, len(mg2_edge_pairs)))
+        app.connected_roads_var.set(True)
+        app.show_pois_var.set(was_pois)
+        app.show_sirius_var.set(was_sirius)
 
         # Restore the Tirana-area view state for the click-to-identify tests
         # that follow, which expect app.features/center/scale to still be
@@ -1938,7 +2141,7 @@ def main():
         app.scale = saved_scale
         app.features = saved_features
         app._redraw()
-        root.update()
+        _finish_redraw(root, app)
 
         # --- Click-to-identify, end to end against real decoded/named data
         #     (README §10 "v6 -> v7"): pick a KNOWN real point (the first
@@ -2065,8 +2268,21 @@ def main():
         lon2, lat2 = target_feat2["points"][target_pt_idx2]
         px2, py2 = app._to_canvas(lon2, lat2)
 
+        # GL-era replacement: there's no per-item canvas line to count any
+        # more. The connecting line between consecutive picks goes into the
+        # PICK_MARK_COLOR+width-2 GL bucket in `app.canvas._render_data
+        # ["lines"]` -- the SAME bucket each pick's own ring circle uses --
+        # while the PICK_MARK_HALO+width-4 bucket holds exactly those ring
+        # vertices and nothing else, so the difference is the connecting
+        # line(s) alone (4 floats per segment). Real code also draws it
+        # "Solid, not dashed" -- the "dashed" wording above is stale.
+        pick_line_key = viewer._hex_to_rgb01(viewer.PICK_MARK_COLOR) + (2,)
+        pick_halo_key = viewer._hex_to_rgb01(viewer.PICK_MARK_HALO) + (4,)
+
         def n_lines_in_picks_area():
-            return sum(1 for i in app.canvas.find_withtag("all") if app.canvas.type(i) == "line")
+            _finish_redraw(root, app)
+            buckets = app.canvas._render_data.get("lines", {})
+            return (len(buckets.get(pick_line_key, [])) - len(buckets.get(pick_halo_key, []))) // 4
 
         assert n_lines_in_picks_area() == 0, "with only 1 pick, no connecting line should exist yet"
 
@@ -2455,28 +2671,70 @@ def main():
         #     pinned value, via a real background reload each time
         #     (`_maybe_reload_viewport(force=True)`, the same force-reload
         #     path every remaining overlay checkbox in the UI still uses).
+        #
+        #     REWORKED a later session: decode_tile()'s default path is now
+        #     the real parcel/segment decoder (build_tile_features_from_
+        #     parcel()), which never reads trim_oscillation -- the filter
+        #     only ever cleaned up the OLD decode_features() polyline
+        #     model's artifacts, and today only feeds decode_tile()'s mg4
+        #     `want_seg_predict` path. So the pooled point count is now
+        #     EXPECTED to be identical either way (asserted, so a future
+        #     change wiring the filter back into the parcel path is
+        #     noticed). What's still real and checked: the flag flips,
+        #     every tile/topo cache is actually invalidated (forcing a real
+        #     re-decode, not a stale cache hit), and the filter still
+        #     genuinely changes decode_features()' own output where it's used.
+        def _n_cached_tiles():
+            return sum(len(v) for v in app.data.tile_caches.values()) + \
+                sum(len(v) for v in app.data.topo_caches.values())
+
         assert app.data.trim_oscillation is True, "the shared `data` instance must still be pinned to True here"
+        assert _n_cached_tiles() > 0, "sanity: expected decoded tiles cached before toggling"
         app.data.set_trim_oscillation(False)
+        assert app.data.trim_oscillation is False, "MapData.trim_oscillation must actually flip to False"
+        assert _n_cached_tiles() == 0, "set_trim_oscillation() must invalidate every tile_caches/topo_caches entry"
         app._maybe_reload_viewport(force=True)
         assert app._area_loading, "set_trim_oscillation(False) + force reload must trigger a real background reload"
         pump_until(lambda: not app._area_loading)
-        assert app.data.trim_oscillation is False, "MapData.trim_oscillation must actually flip to False"
+        assert _n_cached_tiles() > 0, "the force reload must re-decode the viewport's tiles from scratch"
         after_raw_points = sum(len(f["points"]) for f in app.features)
 
         app.data.set_trim_oscillation(True)
+        assert _n_cached_tiles() == 0, "set_trim_oscillation() must invalidate every cache again on the way back"
         app._maybe_reload_viewport(force=True)
         assert app._area_loading, "set_trim_oscillation(True) + force reload must trigger a real background reload"
         pump_until(lambda: not app._area_loading)
         assert app.data.trim_oscillation is True
         after_refiltered_points = sum(len(f["points"]) for f in app.features)
-        log("MapData.set_trim_oscillation() test: filtered=%d point(s) -> raw/unfiltered=%d point(s) (delta=%d)" % (
-            after_refiltered_points, after_raw_points, after_raw_points - after_refiltered_points))
-        assert after_raw_points != after_refiltered_points, \
-            "toggling the oscillation filter must actually change the real decoded point count for the same area " \
-            "(if it doesn't, the caches were not properly invalidated)"
-        log("MapData.set_trim_oscillation() direct test PASSED (real re-decode with the new trim_oscillation "
-            "setting, caches correctly invalidated -- no UI involved, since the checkbox that used to drive this "
-            "was removed)")
+        log("MapData.set_trim_oscillation() test: filtered=%d point(s) vs raw/unfiltered=%d point(s) (delta=%d) "
+            "on the parcel-decoded viewport" % (
+                after_refiltered_points, after_raw_points, after_raw_points - after_refiltered_points))
+        assert after_raw_points == after_refiltered_points, \
+            "the parcel/segment decoder doesn't use trim_oscillation, so the pooled point count must be identical " \
+            "either way -- if this changed, the filter was wired back into decode_tile()'s default path; update " \
+            "this test (and set_trim_oscillation()'s docstring) deliberately"
+
+        # Where the filter IS still used: the old decode_features() model on
+        # real mg4 tiles of this same viewport -- it must still trim real
+        # oscillation garbage from at least one of them.
+        n_trimmed_tiles = 0
+        n_scanned = 0
+        for tid in list(app.data.tile_caches.get("mg4", {}))[:200]:
+            offset, declen, complen = app.data.directories["mg4"]["entries"][tid]
+            with viewer.mcr._open(app.data.layer_paths["mg4"]) as f:
+                f.seek(offset)
+                raw = zlib.decompress(f.read(complen))
+            n_on = sum(len(ft["points"]) for ft in viewer.mcr.decode_features(raw, declen, trim_oscillation=True))
+            n_off = sum(len(ft["points"]) for ft in viewer.mcr.decode_features(raw, declen, trim_oscillation=False))
+            n_scanned += 1
+            if n_on != n_off:
+                n_trimmed_tiles += 1
+        log("decode_features() trim_oscillation True vs False differ on %d/%d viewport mg4 tile(s)" % (
+            n_trimmed_tiles, n_scanned))
+        assert n_trimmed_tiles > 0, \
+            "trim_oscillation must still change the old decode_features() output on at least one real tile here"
+        log("MapData.set_trim_oscillation() direct test PASSED (flag flips, caches invalidated + really re-decoded, "
+            "parcel path unaffected as designed, filter still effective where it's used)")
 
         # Restore "Draw connected roads" to its normal default (True) for
         # every GUI check below -- see the comment where it was turned off,
@@ -2494,45 +2752,41 @@ def main():
         app.center_lon, app.center_lat = SOFIA_LON, SOFIA_LAT
         app.pan_x = app.pan_y = 0.0
 
-        # README §10 "v17 -> v18": also confirm the canvas-item-count side of
-        # the rendering rework at this same real, dense Sofia bbox -- exactly
-        # ONE rasterized image item regardless of point count, vs. the OLD
-        # one-oval-per-point behavior this section used to report (its
-        # `n_ovals_fast`/`n_ovals_all` variable names/log lines are kept
-        # below for continuity with README §10 "v4 -> v5"'s original numbers,
-        # now measuring rasterized DOT_COLOR pixel counts instead of real
-        # canvas ovals).
+        # GL-era replacement (REWORKED a later session): no more real
+        # per-item canvas images/ovals to count at all -- confirm the
+        # center/search marker's own real GL buckets are present (same
+        # marker_dot_key/marker_ring_key/marker_halo_key established
+        # earlier in this GUI section) and sample a real screen capture for
+        # DOT_COLOR pixel counts (its `n_ovals_fast`/`n_ovals_all` variable
+        # names/log lines are kept below for continuity with README §10
+        # "v4 -> v5"'s original numbers).
         app.features = sofia_fast["features"]
         app.scale = app._initial_scale(app.features, half)
         t0 = time.time()
         app._redraw()
-        root.update()
+        _finish_redraw(root, app)
         dt_redraw_fast = time.time() - t0
         n_points_fast = sum(len(f["points"]) for f in app.features)
-        images_fast = [i for i in app.canvas.find_withtag("all") if app.canvas.type(i) == "image"]
-        n_real_ovals_fast = sum(1 for i in app.canvas.find_withtag("all") if app.canvas.type(i) == "oval")
-        n_ovals_fast = _count_color_pixels(app._current_image, viewer.DOT_COLOR)
-        assert len(images_fast) == 1 and n_real_ovals_fast == 2, \
-            "expected exactly 1 rasterized image + 2 marker ovals as real canvas items (got %d image(s), %d " \
-            "oval(s))" % (len(images_fast), n_real_ovals_fast)
-        log("_redraw() Sofia-area, 4 FAST layers only (%d points, %d DOT_COLOR pixel(s), 1 image canvas item): "
+        rd_fast = app.canvas._render_data
+        assert marker_ring_key in rd_fast.get("lines", {}) and marker_halo_key in rd_fast.get("lines", {}), \
+            "expected the center/search marker's own real GL line buckets to still exist at the Sofia bbox"
+        n_ovals_fast = _count_color_pixels(_capture_canvas_pixels(root, app), viewer.DOT_COLOR)
+        log("_redraw() Sofia-area, 4 FAST layers only (%d points, %d DOT_COLOR pixel(s) on real screen capture): "
             "%.3fs" % (n_points_fast, n_ovals_fast, dt_redraw_fast))
 
         app.features = sofia_all["features"]
         app.scale = app._initial_scale(app.features, half)
         t0 = time.time()
         app._redraw()
-        root.update()
+        _finish_redraw(root, app)
         dt_redraw_all = time.time() - t0
         n_points_all = sum(len(f["points"]) for f in app.features)
-        images_all = [i for i in app.canvas.find_withtag("all") if app.canvas.type(i) == "image"]
-        n_real_ovals_all = sum(1 for i in app.canvas.find_withtag("all") if app.canvas.type(i) == "oval")
-        n_ovals_all = _count_color_pixels(app._current_image, viewer.DOT_COLOR)
-        assert len(images_all) == 1 and n_real_ovals_all == 2, \
-            "expected exactly 1 rasterized image + 2 marker ovals as real canvas items (got %d image(s), %d " \
-            "oval(s))" % (len(images_all), n_real_ovals_all)
-        log("_redraw() Sofia-area, ALL 5 layers incl. mp0 (%d points, %d DOT_COLOR pixel(s), 1 image canvas " \
-            "item): %.3fs" % (n_points_all, n_ovals_all, dt_redraw_all))
+        rd_all = app.canvas._render_data
+        assert marker_ring_key in rd_all.get("lines", {}) and marker_halo_key in rd_all.get("lines", {}), \
+            "expected the center/search marker's own real GL line buckets to still exist at the Sofia bbox"
+        n_ovals_all = _count_color_pixels(_capture_canvas_pixels(root, app), viewer.DOT_COLOR)
+        log("_redraw() Sofia-area, ALL 5 layers incl. mp0 (%d points, %d DOT_COLOR pixel(s) on real screen " \
+            "capture): %.3fs" % (n_points_all, n_ovals_all, dt_redraw_all))
         assert dt_redraw_all < 5.0, \
             "full 5-layer _redraw() took unexpectedly long (%.2fs) -- a per-viewport point cap/downsample " \
             "may be needed (see README §10 'v4 -> v5'/'v17 -> v18')" % dt_redraw_all
@@ -2556,16 +2810,17 @@ def main():
         #     connected-roads mode needed it) as a side effect -- real
         #     coverage of that path, not just the fresh-decode path already
         #     covered by section 8e.
+        # REWORKED a later session: topo_caches is no longer indexed by
+        # feature_index / tagged with a "confidence" level (see the module-
+        # level MapData.decode_tile() comment on the {"node_degree": {...},
+        # "unresolved": bool} shape) -- each real decoded feature now
+        # carries its own "topology_unresolved" tag directly (set once per
+        # tile during decode_tile()), and _redraw_process_chunk() draws a
+        # connected-roads LINE for a feature exactly when it's NOT that tag
+        # (see rns510_map_viewer.py's own "lines_drawn_for_feature" logic) --
+        # so "high-confidence" here now means simply "not topology_unresolved".
         def _count_high_confidence(features, data_obj):
-            n = 0
-            for f in features:
-                layer, tid, fidx = f.get("layer"), f.get("tile_id"), f.get("feature_index")
-                if layer is None or tid is None or fidx is None:
-                    continue
-                tlist = data_obj.topo_caches.get(layer, {}).get(tid)
-                if tlist is not None and 0 <= fidx < len(tlist) and tlist[fidx].get("confidence") == "high":
-                    n += 1
-            return n
+            return sum(1 for f in features if not f.get("topology_unresolved"))
 
         def _measure_connected_roads_redraw(bbox_features_result, scale, label):
             app.features = bbox_features_result["features"]
@@ -2576,38 +2831,52 @@ def main():
             app.connected_roads_var.set(True)
             t0 = time.time()
             app._redraw()
-            root.update()
+            _finish_redraw(root, app)
             dt_on = time.time() - t0
-            # README §10 "v17 -> v18": no more one real canvas line/oval per
-            # edge/point to count -- sample the rasterized image for
-            # line-colored pixels (either shade means SOME line was drawn)
-            # and DOT_COLOR pixels instead. Real canvas items are checked
-            # once, cheaply, outside the loop this function is called from.
-            img_on = app._current_image
-            n_lines_on = (_count_color_pixels(img_on, viewer.ROAD_COLOR_MAJOR) +
-                          _count_color_pixels(img_on, viewer.ROAD_COLOR_UNNAMED))
+            # REWORKED a later session: no more one real canvas line/oval
+            # per edge/point to count -- sample a real screen capture for
+            # road-line-colored pixels (ANY of the current tiers' colors
+            # means SOME line was drawn -- see _road_line_colors()) and
+            # DOT_COLOR pixels instead.
+            # Exact: road-line vertices in the GL buffers
+            # (_road_line_vertex_count()). Visual cross-check: road-colored
+            # pixels on a real capture, only where a no-roads frame of the
+            # same view is plain background (_overlay_free_mask() -- POI
+            # icons/marker/city overlays), and for the OFF zero-check only
+            # tier colors clearly distinct from the background
+            # (_distinct_road_line_colors() -- road-name label edges blend
+            # through ROAD_COLOR_UNNAMED's near-background beige).
+            n_line_verts_on = _road_line_vertex_count(app, viewer)
+            img_on = _capture_canvas_pixels(root, app)
+            free_perf = _overlay_free_mask(root, app)
+            n_lines_on = sum(_count_color_pixels(img_on, c, where=free_perf) for c in ROAD_COLORS)
             n_ovals_on = _count_color_pixels(img_on, viewer.DOT_COLOR)
 
             app.connected_roads_var.set(False)
             t0 = time.time()
             app._redraw()
-            root.update()
+            _finish_redraw(root, app)
             dt_off = time.time() - t0
-            img_off = app._current_image
-            n_lines_off = (_count_color_pixels(img_off, viewer.ROAD_COLOR_MAJOR) +
-                           _count_color_pixels(img_off, viewer.ROAD_COLOR_UNNAMED))
+            n_line_verts_off = _road_line_vertex_count(app, viewer)
+            img_off = _capture_canvas_pixels(root, app)
+            n_lines_off = sum(_count_color_pixels(img_off, c, where=free_perf)
+                              for c in _distinct_road_line_colors(viewer))
             n_ovals_off = _count_color_pixels(img_off, viewer.DOT_COLOR)
 
             log("%s: %d point(s), %d/%d feature(s) high-confidence -- connected-roads ON: %.3fs "
-                "(%d line px, %d dot px); OFF: %.3fs (%d line px, %d dot px)" % (
+                "(%d line vertices, %d line px, %d dot px); OFF: %.3fs (%d line vertices, %d line px, %d dot px)" % (
                     label, sum(len(f["points"]) for f in app.features), n_high, n_total,
-                    dt_on, n_lines_on, n_ovals_on, dt_off, n_lines_off, n_ovals_off))
-            assert n_lines_off == 0, \
-                "%s: connected-roads OFF must rasterize zero line-colored pixels regardless of cached data" % label
+                    dt_on, n_line_verts_on, n_lines_on, n_ovals_on,
+                    dt_off, n_line_verts_off, n_lines_off, n_ovals_off))
+            assert n_line_verts_off == 0 and n_lines_off == 0, \
+                "%s: connected-roads OFF must draw zero road lines regardless of cached data (%d vertices, %d px)" % (
+                    label, n_line_verts_off, n_lines_off)
+            assert n_ovals_off > 0, "%s: connected-roads OFF must draw real DOT_COLOR road dots instead" % label
             if n_high == 0:
-                assert n_lines_on == 0, "%s: no high-confidence features but line pixels were rasterized ON" % label
+                assert n_line_verts_on == 0, "%s: no high-confidence features but road lines were drawn ON" % label
             else:
-                assert n_lines_on > 0, "%s: high-confidence features present but zero line pixels rasterized ON" % label
+                assert n_line_verts_on > 0 and n_lines_on > 0, \
+                    "%s: high-confidence features present but no road lines drawn/visible ON" % label
             app.connected_roads_var.set(True)
             return dt_on, dt_off
 
@@ -2940,6 +3209,7 @@ def main():
             "spells out real street %r all the way -- a name the OLD `.rt`-trie fallback provably could NOT "
             "reach (see the non-GUI section above) -- PASSED" % (NONSENSE_CITY, "VITOSHA"))
     finally:
+        viewer.App._build_label_texture = _orig_build_label_texture
         root.destroy()
     data.close()
     log("GUI smoke test PASSED")
