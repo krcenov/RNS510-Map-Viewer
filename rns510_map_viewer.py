@@ -778,6 +778,22 @@ ROAD_COLOR_UNNAMED = "#d6cfba"   # unmatched/unlabeled connecting-roads LINES, b
 ARTERIAL_COLOR = "#e0a518"        # rank == 2 ("primary")
 SECONDARY_COLOR = "#d9b45a"       # rank == 1 ("secondary") -- a notch
                                    # lighter/less saturated than ARTERIAL_COLOR
+# "Speed limits" mode: road color by the segment's ADAS speed limit (km/h,
+# the both-directions value, else the higher of the two per-direction
+# values). (upper bound inclusive, color, legend label).
+SPEED_LIMIT_BANDS = (
+    (30, "#b05ad8", "≤30"),
+    (50, "#e8473f", "40–50"),
+    (70, "#f28c28", "60–70"),
+    (90, "#e6d23a", "80–90"),
+    (110, "#57c45a", "100–110"),
+    (255, "#3c9ef0", "120+"),
+)
+# Line width per road tier in that mode: motorway, arterial, plain.
+SPEED_LIMIT_WIDTHS = (3.0, 2.2, 1.6)
+# Roads with no speed limit in the data, in that mode (muted, thinner).
+SPEED_UNKNOWN_COLOR = "#56636e"
+SPEED_UNKNOWN_WIDTHS = (2.0, 1.4, 1.0)
 # Real eeu.si `divided` -- drawn as two offset parallel lines (a real
 # dual-carriageway look) instead of one, but ONLY for the already-
 # higher-confidence rank>=3 motorway tier (see is_motorway_tier) -- a
@@ -1138,7 +1154,8 @@ class TileSegments(collections.abc.Sequence):
 
     __slots__ = ("layer", "tile_id", "tile_offset", "tile_declen", "unresolved",
                  "xy", "starts", "left", "right", "seginfo", "road_id", "names",
-                 "highway", "naming", "block", "_segs", "_base_ranges", "__weakref__")
+                 "highway", "speed", "speed_lr", "speed_rl",
+                 "naming", "block", "_segs", "_base_ranges", "__weakref__")
 
     def __init__(self, layer, tile_id, tile_offset, tile_declen, unresolved, arrays=None,
                  names=None, highway=None):
@@ -1161,6 +1178,11 @@ class TileSegments(collections.abc.Sequence):
         m = len(self.left)
         self.names = names if names is not None else np.full(m, None, dtype=object)
         self.highway = highway if highway is not None else np.zeros(m, dtype=bool)
+        # ADAS speed limits, km/h, 0 = none (mcr._adas_speed_limits()).
+        none = np.zeros(m, dtype=np.uint8)
+        self.speed = arrays.get("speed", none)
+        self.speed_lr = arrays.get("speed_lr", none)
+        self.speed_rl = arrays.get("speed_rl", none)
         self.naming = None
         self.block = None
         self._segs = None
@@ -1242,6 +1264,15 @@ _SEG_GETTERS = {
     "tile_declen": lambda t, i: t.tile_declen,
     "topology_unresolved": lambda t, i: t.unresolved,
 }
+
+
+def _speed_limits(feat):
+    """(both, left->right, right->left) ADAS speed limits in km/h for a
+    Segment view (None where not given), or all None for anything else."""
+    if isinstance(feat, Segment):
+        t, i = feat.tile, feat.i
+        return (int(t.speed[i]) or None, int(t.speed_lr[i]) or None, int(t.speed_rl[i]) or None)
+    return (None, None, None)
 
 
 class Segment(collections.abc.MutableMapping):
@@ -1553,7 +1584,11 @@ def _point_info(feat, pt_idx):
     is what actually looks it up against eeu.si -- this module-level
     function has no MapData/self.data to resolve it against)."""
     lon, lat = feat["points"][pt_idx]
+    speed, speed_lr, speed_rl = _speed_limits(feat)
     return {
+        "speed_limit": speed,
+        "speed_limit_lr": speed_lr,
+        "speed_limit_rl": speed_rl,
         "layer": feat.get("layer"),
         "tile_id": feat.get("tile_id"),
         "tile_offset": feat.get("tile_offset"),
@@ -4585,6 +4620,11 @@ class App:
         # graph to compute degree from in the first place). See _redraw().
         self.show_junctions_var = tk.BooleanVar(value=False)
 
+        # "Speed limits" checkbox: color connected roads by their ADAS speed
+        # limit (parcel `adas` section, mp0 only) instead of by road tier.
+        # Unchecked by default; toggling is a plain redraw.
+        self.show_speed_limits_var = tk.BooleanVar(value=False)
+
         # Last-opened-ISO path (this session), read once at startup from
         # VIEWER_CONFIG_PATH -- see that constant's own comment. None if
         # nothing's been opened yet (or the config file is missing/corrupt).
@@ -4859,6 +4899,25 @@ class App:
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
             font=("Segoe UI", 9), highlightthickness=0)
         self.show_junctions_cb.pack(side="left", padx=(10, 0))
+
+        # ---- "Speed limits" checkbox + its color legend (shown only while
+        # checked) ---- see show_speed_limits_var's comment in __init__.
+        self._status_divider(layers_row)
+        self.show_speed_limits_cb = tk.Checkbutton(
+            layers_row, text="Speed limits", variable=self.show_speed_limits_var,
+            onvalue=True, offvalue=False, command=self._on_show_speed_limits_changed,
+            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
+            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
+            font=("Segoe UI", 9), highlightthickness=0)
+        self.show_speed_limits_cb.pack(side="left", padx=(10, 0))
+        self.speed_legend = tk.Frame(layers_row, bg=SEARCH_PANEL_BG)
+        for _, color, label in SPEED_LIMIT_BANDS:
+            tk.Label(self.speed_legend, text=label, bg=color, fg="#111111",
+                     font=("Segoe UI", 8), padx=3).pack(side="left", padx=1)
+        tk.Label(self.speed_legend, text="none", bg=SPEED_UNKNOWN_COLOR, fg="#eeeeee",
+                 font=("Segoe UI", 8), padx=3).pack(side="left", padx=1)
+        tk.Label(self.speed_legend, text="km/h", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG,
+                 font=("Segoe UI", 8)).pack(side="left", padx=(2, 0))
 
         # ---- "Show POIs" checkbox (README §10 "v19 -> v20") ----
         # Real POIs (gas stations, hotels, restaurants, airports, ...)
@@ -6376,7 +6435,8 @@ class App:
         depends on besides the segments themselves. Reads Tk variables, so
         main thread only."""
         return (self.connected_roads_var.get(), self.show_junctions_var.get(),
-                self.data is not None and self.data.si_records is not None)
+                self.data is not None and self.data.si_records is not None,
+                self.show_speed_limits_var.get())
 
     def _warm_render_plans(self, features, plan_key):
         """Build and cache the tile render plans (_tile_block_plan()) for a
@@ -6466,7 +6526,8 @@ class App:
         Segments whose name ranges are anything but one run over the whole
         segment (possible only after nearest-coordinate name matching)
         still go through _feature_render_plan() one at a time."""
-        connected_roads_on, show_junctions, _ = plan_key
+        connected_roads_on, show_junctions = plan_key[0], plan_key[1]
+        show_speed = len(plan_key) > 3 and plan_key[3]
         data = self.data
         m = len(tile)
         st = tile.starts
@@ -6538,7 +6599,26 @@ class App:
             e_b.append(first[sel] + np.broadcast_to(b, (m,))[sel])
 
         lines_drawn = connected_roads_on and data is not None and not tile.unresolved
-        if lines_drawn:
+        if lines_drawn and show_speed:
+            # "Speed limits" mode: every simple segment colored by its ADAS
+            # limit band (width by road tier), or muted if it has none.
+            sp = tile.speed.astype(np.int64)
+            sp = np.where(sp > 0, sp, np.maximum(tile.speed_lr, tile.speed_rl).astype(np.int64))
+            tier = np.where(is_mw, 0, np.where(is_art, 1, 2))
+            band = np.searchsorted(np.array([b[0] for b in SPEED_LIMIT_BANDS]), sp)
+            band = np.where(sp > 0, np.minimum(band, len(SPEED_LIMIT_BANDS) - 1), len(SPEED_LIMIT_BANDS))
+            combo = (band * 3 + tier) * 2 + (is_mw & divided)
+            g = np.empty(m, dtype=np.int64)
+            for c in np.unique(combo[simple]).tolist():
+                b, rest = divmod(c, 6)
+                t, dv = divmod(rest, 2)
+                if b < len(SPEED_LIMIT_BANDS):
+                    style = (SPEED_LIMIT_BANDS[b][1], SPEED_LIMIT_WIDTHS[t])
+                else:
+                    style = (SPEED_UNKNOWN_COLOR, SPEED_UNKNOWN_WIDTHS[t])
+                g[simple & (combo == c)] = kid((_RK_DIVIDED if dv else _RK_EDGES, 0, _rgb_key(*style)))
+            add(simple, 0, g, 0, n - 1)
+        elif lines_drawn:
             mw = simple & is_mw
             if mw.any():
                 gb = np.where(divided, kid((_RK_DIVIDED, 0, _rgb_key(HIGHWAY_BORDER_COLOR, 4.8))),
@@ -6789,8 +6869,10 @@ class App:
         ((kind, target_index, bucket_key), a, b) -- a half-open point/edge
         index range -- and each label is (start, end, name, max_span_m).
         Folded into a cached block plan by _block_plan(); `plan_key` =
-        (connected_roads_on, show_junctions, si_records_loaded)."""
-        connected_roads_on, show_junctions, _ = plan_key
+        (connected_roads_on, show_junctions, si_records_loaded,
+        show_speed_limits); speed-limit coloring is tile-only (see
+        _tile_render_plan()), so the last field is not used here."""
+        connected_roads_on, show_junctions = plan_key[0], plan_key[1]
         n = _feat_len(feat)
         named_ranges = feat.get("named_ranges")
         ranges = named_ranges or [(0, n - 1, None)]
@@ -7512,6 +7594,7 @@ class App:
             info.update(self._seginfo_for_pick(info.get("seginfo_index")))
             self.picked_points.append(info)
             self._append_picked_point_row(info)
+            self._append_speed_limit_row(info)
             nearby_summary = self._append_nearby_streets_row(info["lon"], info["lat"])
             district_summary = self._append_district_names_row(info["layer"], info["tile_id"])
             pron_summary = self._append_pronunciation_row(info["layer"], info["tile_id"])
@@ -7569,6 +7652,7 @@ class App:
                 a["number"], b["number"]))
         self._append_picked_point_row(a)
         self._append_picked_point_row(b)
+        self._append_speed_limit_row(a)
         self._append_district_names_row(a["layer"], a["tile_id"])
         self._append_pronunciation_row(a["layer"], a["tile_id"])
         self._append_seg_zone2_row(a["layer"], a["tile_id"])
@@ -7651,6 +7735,28 @@ class App:
         picked-points panel and scroll to show it."""
         self.points_text.insert("end", self._format_picked_point_row(info))
         self.points_text.see("end")
+
+    @staticmethod
+    def _format_speed_limit(info):
+        """"50 km/h", "90 km/h left->right, 60 km/h right->left", or "" if
+        the picked segment has no ADAS speed limit."""
+        both = info.get("speed_limit")
+        lr, rl = info.get("speed_limit_lr"), info.get("speed_limit_rl")
+        parts = []
+        if both:
+            parts.append("%d km/h" % both)
+        if lr:
+            parts.append("%d km/h left->right" % lr)
+        if rl:
+            parts.append("%d km/h right->left" % rl)
+        return ", ".join(parts)
+
+    def _append_speed_limit_row(self, info):
+        """Panel line with the picked segment's ADAS speed limit, if any."""
+        text = self._format_speed_limit(info)
+        if text:
+            self.points_text.insert("end", "      speed limit (ADAS): %s\n" % text)
+            self.points_text.see("end")
 
     def _append_nearby_streets_row(self, lon, lat):
         """"Nearby streets" feature (eeu.iof/.il, see MapData.
@@ -7939,6 +8045,17 @@ class App:
         """Checkbutton command for "Highlight junctions" (this session):
         a plain redraw, not a force-reload -- see show_junctions_var's own
         comment in __init__ for why no new data ever needs fetching."""
+        if self.data is None or self.center_lon is None:
+            return
+        self._redraw()
+
+    def _on_show_speed_limits_changed(self):
+        """Checkbutton command for "Speed limits": show/hide the legend and
+        redraw (the limits are already decoded with every tile)."""
+        if self.show_speed_limits_var.get():
+            self.speed_legend.pack(side="left", padx=(4, 0), after=self.show_speed_limits_cb)
+        else:
+            self.speed_legend.pack_forget()
         if self.data is None or self.center_lon is None:
             return
         self._redraw()

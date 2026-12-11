@@ -81,6 +81,21 @@ def check_fixture():
     later = [o for o in offs if o > h['shape_list']]
     assert h['shape_size'] == (min(later) if later else len(blob)) - h['shape_list']
 
+    # ADAS (speed limits): 147 records filling the section, one per
+    # segment in ascending order, their per-record speed-limit counts
+    # summing to the adas_speed section's count. Moscow embankment:
+    # 60 km/h (Russia's urban limit), both-direction or per direction.
+    adas = pr.decode_adas(blob)
+    assert len(adas) == 147 == h['adas_cnt']
+    segs_with = [r['seg'] for r in adas]
+    assert segs_with == sorted(set(segs_with)) and segs_with[-1] < EXPECTED['segments']
+    assert sum(r['no_of_speed_limits'] for r in adas) == h['adas_speed_cnt']
+    both = [r['speed'] for r in adas if r['speed']]
+    assert both == [60] * 30, both
+    assert sum(1 for r in adas if r['speed_lr'] == 60) == 56
+    assert sum(1 for r in adas if r['speed_rl'] == 60) == 56
+    assert {r['speed_lr'] for r in adas} | {r['speed_rl'] for r in adas} == {None, 40, 60}
+
     # Every node reference points at a real segment; every segment endpoint
     # points at a real position array (main or exc, per its marker).
     for nd in p['nodes']:

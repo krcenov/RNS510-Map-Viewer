@@ -523,6 +523,64 @@ def decode_long_addr(blob: bytes, table: Sequence[tuple],
 
 
 # ---------------------------------------------------------------------------
+# ADAS (per-segment speed limit / lanes), eeu.mod `adas` record
+# ---------------------------------------------------------------------------
+def _section_bounds(blob: bytes, list_field: str):
+    secs = section_offsets(blob)
+    for i, (name, off, cnt) in enumerate(secs):
+        if name == list_field:
+            return off, cnt, (secs[i + 1][1] if i + 1 < len(secs) else len(blob))
+    return None
+
+
+def decode_adas(blob: bytes) -> list[dict]:
+    """Decode the `adas` section: one variable-length record per segment
+    that has ADAS data, in segment order.
+
+        u16 segIDX
+        u8  content   bit1 speed_restricted, bits2-3 no_of_lanes_present,
+                      bit6 speed_restricted_rl, bit7 speed_restricted_lr
+        u8  speed_restrictions       if bit1     (km/h, both directions)
+        u8  no_of_lanes              if bits2-3
+        u8  no_of_speed_limits       (count of this segment's records in
+                                      the separate adas_speed section)
+        u8  speed_restriction_rl     if bit6     (km/h, right -> left node)
+        u8  speed_restriction_lr     if bit7     (km/h, left -> right node)
+        u8  incity
+
+    Raises ValueError if the records do not fill the section exactly."""
+    sec = _section_bounds(blob, 'adas_list')
+    if sec is None:
+        return []
+    off, cnt, end = sec
+    out = []
+    p = off
+    for _ in range(cnt):
+        seg = blob[p] | (blob[p + 1] << 8)
+        content = blob[p + 2]
+        p += 3
+        speed = lanes = rl = lr = None
+        if content & 0x02:
+            speed = blob[p]; p += 1
+        if (content >> 2) & 3:
+            lanes = blob[p]; p += 1
+        n_limits = blob[p]; p += 1
+        if content & 0x40:
+            rl = blob[p]; p += 1
+        if content & 0x80:
+            lr = blob[p]; p += 1
+        incity = blob[p]; p += 1
+        out.append({'seg': seg, 'content': content, 'speed': speed,
+                    'no_of_lanes': lanes, 'no_of_speed_limits': n_limits,
+                    'speed_rl': rl, 'speed_lr': lr, 'incity': incity})
+    # The section can end 2 bytes early when it is the last one in the blob
+    # (see read_pcl_offs' notes on the wiki).
+    if p != end and not (p + 2 == end == len(blob)):
+        raise ValueError(f'adas: records end at {p}, section ends at {end}')
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Top-level
 # ---------------------------------------------------------------------------
 def parse_parcel(blob: bytes) -> dict:

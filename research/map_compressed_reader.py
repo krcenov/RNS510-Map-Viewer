@@ -6210,6 +6210,30 @@ def build_tile_features_from_parcel(blob, name_lookup=None):
     return features, node_degree, node_coord
 
 
+def _adas_speed_limits(blob, seg_ids):
+    """(3, len(seg_ids)) uint8 km/h speed limits from the parcel's `adas`
+    section (parcel_reader.decode_adas()) for the given segment indices:
+    row 0 both directions, row 1 left->right node, row 2 right->left
+    node; 0 = no limit given. All zero if the tile has no ADAS data or
+    it does not decode."""
+    out = np.zeros((3, len(seg_ids)), dtype=np.uint8)
+    try:
+        recs = _pr.decode_adas(blob)
+    except (ValueError, IndexError):
+        return out
+    if not recs or not len(seg_ids):
+        return out
+    n = int(seg_ids.max()) + 1
+    full = np.zeros((3, n), dtype=np.uint8)
+    for r in recs:
+        s = r["seg"]
+        if s < n:
+            full[0, s] = r["speed"] or 0
+            full[1, s] = r["speed_lr"] or 0
+            full[2, s] = r["speed_rl"] or 0
+    return full[:, seg_ids]
+
+
 def build_tile_arrays_from_parcel(blob):
     """Array form of build_tile_features_from_parcel(): the same segments
     (those with >= 2 points, in the same order) as one dict of numpy
@@ -6219,13 +6243,15 @@ def build_tile_arrays_from_parcel(blob):
     "xy" (N, 2) float64 lon/lat degrees of every kept segment's points,
     concatenated; "starts" (m + 1) int64 offsets into "xy"; and per kept
     segment int64 "left", "right", "seginfo" and "road_id" (-1 = no
-    address-list entry). node_degree/node_coord are the same dicts
+    address-list entry), and uint8 km/h "speed"/"speed_lr"/"speed_rl"
+    (0 = none, see _adas_speed_limits()). node_degree/node_coord are the same dicts
     build_tile_features_from_parcel() returns, in the same key order.
     Names are not resolved here (the caller maps "road_id" itself)."""
     fast = _pf.decode_arrays(blob)
     if fast is not None:
         seginfo, left, right, starts, lon, lat, seg_to_road_id = fast
         n_seg = len(seginfo)
+        seg_ids = np.arange(n_seg, dtype=np.int64)
         road_id = np.full(n_seg, -1, dtype=np.int64)
         if seg_to_road_id:
             segs = np.fromiter(seg_to_road_id.keys(), dtype=np.int64, count=len(seg_to_road_id))
@@ -6240,6 +6266,7 @@ def build_tile_arrays_from_parcel(blob):
             for rec in parsed["addresses"][key]:
                 seg_to_road_id[rec["seg"]] = rec["road_id"]
         n_seg = len(polylines)
+        seg_ids = np.array([p["seg"] for p in polylines], dtype=np.int64)
         road_id = np.array([seg_to_road_id.get(p["seg"], -1) for p in polylines], dtype=np.int64)
         lens = np.array([len(p["points_deg"]) for p in polylines], dtype=np.int64)
         starts = np.zeros(n_seg + 1, dtype=np.int64)
@@ -6270,6 +6297,7 @@ def build_tile_arrays_from_parcel(blob):
         xy[:, 0] = lon[src]
         xy[:, 1] = lat[src]
     left, right = left[keep], right[keep]
+    speed = _adas_speed_limits(blob, seg_ids[keep])
     arrays = {
         "xy": xy,
         "starts": new_starts,
@@ -6277,6 +6305,9 @@ def build_tile_arrays_from_parcel(blob):
         "right": right,
         "seginfo": seginfo[keep],
         "road_id": road_id[keep],
+        "speed": speed[0],
+        "speed_lr": speed[1],
+        "speed_rl": speed[2],
     }
 
     # node_degree/node_coord in build_tile_features_from_parcel()'s own
