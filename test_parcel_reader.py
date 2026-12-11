@@ -142,6 +142,37 @@ def check_fixture():
     return p, polys
 
 
+# Second fixture: tile 114988 (southern Poland, 20.06E 49.69N), with
+# conditional speed limits -- Poland's 60 km/h night limit in built-up
+# areas (base 50, 23:00-05:00).
+FIXTURE_COND = os.path.join(HERE, 'test_data', 'mp0_tile_114988.bin')
+
+
+def check_conditional_fixture():
+    blob = open(FIXTURE_COND, 'rb').read()
+    assert len(blob) == 3516, len(blob)
+    h = pr.read_pcl_offs(blob)
+    adas = pr.decode_adas(blob)
+    speeds = pr.decode_adas_speed(blob)
+    oots = pr.decode_adas_oot(blob)
+    assert len(speeds) == h['adas_speed_cnt'] == sum(r['no_of_speed_limits'] for r in adas)
+    assert len(oots) == h['adas_oot_cnt'] == sum(s['no_of_op_or_time'] for s in speeds)
+    cond = pr.decode_adas_conditions(blob, adas=adas)
+    recs = [c for lst in cond.values() for c in lst]
+    assert len(recs) == 10, len(recs)
+    base = {r['seg']: r['speed'] or max(r['speed_lr'] or 0, r['speed_rl'] or 0) for r in adas}
+    for seg, lst in cond.items():
+        assert base[seg] == 50, (seg, base[seg])
+        for c in lst:
+            assert (c['speed'], c['type'], c['time_zone_id']) == (60, 4, 1), c
+            # postfix: [23:00 +1h] [00:00 +5h] OR, in either order
+            kinds = [t['type'] for t in c['times']]
+            assert kinds == [4, 4, 2], kinds
+            windows = sorted((t['start_hour'], t['duration_hours']) for t in c['times'][:2])
+            assert windows == [(0, 5), (23, 1)], windows
+    print(f'conditional fixture: OK ({len(recs)} conditional limits, 60 km/h 23:00-05:00)')
+
+
 def check_map(path, catalog_offset=None, samples=10):
     cat = pr.read_catalog(path, catalog_offset)
     print(f'{path}: {cat["num_tiles"]} tiles, catalog @ {cat["table_offset"]:#x}')
@@ -175,6 +206,7 @@ def main(argv=None):
     ap.add_argument('--samples', type=int, default=10)
     args = ap.parse_args(argv)
     check_fixture()
+    check_conditional_fixture()
     if args.map:
         check_map(args.map, args.catalog_offset, args.samples)
     return 0

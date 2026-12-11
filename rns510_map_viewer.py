@@ -1154,7 +1154,7 @@ class TileSegments(collections.abc.Sequence):
 
     __slots__ = ("layer", "tile_id", "tile_offset", "tile_declen", "unresolved",
                  "xy", "starts", "left", "right", "seginfo", "road_id", "names",
-                 "highway", "speed", "speed_lr", "speed_rl",
+                 "highway", "speed", "speed_lr", "speed_rl", "speed_conditions",
                  "naming", "block", "_segs", "_base_ranges", "__weakref__")
 
     def __init__(self, layer, tile_id, tile_offset, tile_declen, unresolved, arrays=None,
@@ -1183,6 +1183,8 @@ class TileSegments(collections.abc.Sequence):
         self.speed = arrays.get("speed", none)
         self.speed_lr = arrays.get("speed_lr", none)
         self.speed_rl = arrays.get("speed_rl", none)
+        # Conditional limits: {segment index: [record, ...]} (sparse).
+        self.speed_conditions = arrays.get("speed_conditions", {})
         self.naming = None
         self.block = None
         self._segs = None
@@ -1267,12 +1269,84 @@ _SEG_GETTERS = {
 
 
 def _speed_limits(feat):
-    """(both, left->right, right->left) ADAS speed limits in km/h for a
-    Segment view (None where not given), or all None for anything else."""
+    """(both, left->right, right->left, conditional) ADAS speed limits for
+    a Segment view: km/h ints (None where not given) and the list of
+    conditional-limit records (None if none); all None for anything else."""
     if isinstance(feat, Segment):
         t, i = feat.tile, feat.i
-        return (int(t.speed[i]) or None, int(t.speed_lr[i]) or None, int(t.speed_rl[i]) or None)
-    return (None, None, None)
+        return (int(t.speed[i]) or None, int(t.speed_lr[i]) or None, int(t.speed_rl[i]) or None,
+                t.speed_conditions.get(i))
+    return (None, None, None, None)
+
+
+# Conditional speed limit `type` (adas_speed content bits 0-2). The firmware
+# passes it through uninterpreted; only the two types the data pins down
+# are named (see the wiki's Parcel ADAS page): 4 = time windows (e.g.
+# Poland's 60 km/h at night), 5 = month windows (Finland's winter limits).
+# The others are shown by number; type 7's value is not km/h.
+COND_SPEED_TYPES = {
+    4: "time-dependent",
+    5: "seasonal",
+    7: "type 7, value not km/h",
+}
+_WEEKDAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _format_time_term(t):
+    """One adas_oot operand as text (see parcel_reader.decode_adas_oot())."""
+    parts = []
+    if "start_day" in t and t["type"] == 4:
+        d0, n = t["start_day"], t["duration_days"]
+        if 1 <= d0 <= 7:
+            if n <= 1:
+                parts.append(_WEEKDAYS[d0 - 1])
+            else:
+                parts.append("%s-%s" % (_WEEKDAYS[d0 - 1], _WEEKDAYS[(d0 - 1 + n - 1) % 7]))
+    if "start_hour" in t:
+        sm = t.get("start_minute", 0)
+        sm = 0 if sm == 63 else sm
+        start = t["start_hour"] * 60 + sm
+        end = start + t["duration_hours"] * 60 + t["duration_minutes"]
+        parts.append("%02d:%02d-%02d:%02d" % (start // 60 % 24, start % 60, end // 60 % 24 if end % 1440 else 24,
+                                               end % 60))
+    if t["type"] == 3:
+        m0 = t.get("start_month_or_week", 63)
+        if "duration_weeks" not in t and 1 <= m0 <= 12 and t.get("duration_months"):
+            m1 = (m0 - 1 + t["duration_months"] - 1) % 12
+            parts.append("%s-%s" % (_MONTHS[m0 - 1], _MONTHS[m1]) if t["duration_months"] > 1 else _MONTHS[m0 - 1])
+        elif 1 <= m0 <= 12:
+            parts.append("week-based rule in %s" % _MONTHS[m0 - 1])
+        else:
+            parts.append("date rule")
+    return " ".join(parts) or "time rule %s" % t
+
+
+def _format_times(times):
+    """A conditional limit's postfix time expression (adas_oot type 0 =
+    AND, 2 = OR) as infix text, e.g. "Mon-Fri 07:00-21:00"."""
+    stack = []
+    for t in times:
+        if t["type"] in (0, 2) and len(stack) >= 2:
+            b, a = stack.pop(), stack.pop()
+            if t["type"] == 0:
+                stack.append(("and", "%s %s" % (a[1], b[1])))
+            else:
+                wrap = lambda x: "(%s)" % x[1] if x[0] == "and" and " " in x[1] else x[1]
+                stack.append(("or", "%s or %s" % (wrap(a), wrap(b))))
+        else:
+            stack.append(("term", _format_time_term(t)))
+    return "; ".join(s[1] for s in stack)
+
+
+def _format_speed_condition(c):
+    """One conditional limit as text, e.g. "60 km/h 23:00-24:00 or
+    00:00-05:00 (time-dependent)"."""
+    value = ("value %d" % c["speed"]) if c["type"] == 7 else ("%d km/h" % c["speed"])
+    when = _format_times(c["times"]) if c["times"] else ""
+    direction = {1: " left->right", 2: " right->left"}.get(c["direction"], "")
+    label = COND_SPEED_TYPES.get(c["type"], "type %d" % c["type"])
+    return "%s%s%s (%s)" % (value, direction, " " + when if when else "", label)
 
 
 class Segment(collections.abc.MutableMapping):
@@ -1584,11 +1658,12 @@ def _point_info(feat, pt_idx):
     is what actually looks it up against eeu.si -- this module-level
     function has no MapData/self.data to resolve it against)."""
     lon, lat = feat["points"][pt_idx]
-    speed, speed_lr, speed_rl = _speed_limits(feat)
+    speed, speed_lr, speed_rl, conditions = _speed_limits(feat)
     return {
         "speed_limit": speed,
         "speed_limit_lr": speed_lr,
         "speed_limit_rl": speed_rl,
+        "speed_conditions": conditions,
         "layer": feat.get("layer"),
         "tile_id": feat.get("tile_id"),
         "tile_offset": feat.get("tile_offset"),
@@ -7752,11 +7827,14 @@ class App:
         return ", ".join(parts)
 
     def _append_speed_limit_row(self, info):
-        """Panel line with the picked segment's ADAS speed limit, if any."""
+        """Panel lines with the picked segment's ADAS speed limit and its
+        conditional limits, if any."""
         text = self._format_speed_limit(info)
         if text:
             self.points_text.insert("end", "      speed limit (ADAS): %s\n" % text)
-            self.points_text.see("end")
+        for c in info.get("speed_conditions") or ():
+            self.points_text.insert("end", "      conditional limit: %s\n" % _format_speed_condition(c))
+        self.points_text.see("end")
 
     def _append_nearby_streets_row(self, lon, lat):
         """"Nearby streets" feature (eeu.iof/.il, see MapData.

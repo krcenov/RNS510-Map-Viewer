@@ -573,10 +573,123 @@ def decode_adas(blob: bytes) -> list[dict]:
         out.append({'seg': seg, 'content': content, 'speed': speed,
                     'no_of_lanes': lanes, 'no_of_speed_limits': n_limits,
                     'speed_rl': rl, 'speed_lr': lr, 'incity': incity})
-    # The section can end 2 bytes early when it is the last one in the blob
-    # (see read_pcl_offs' notes on the wiki).
-    if p != end and not (p + 2 == end == len(blob)):
-        raise ValueError(f'adas: records end at {p}, section ends at {end}')
+    _check_section_end('adas', p, end, len(blob))
+    return out
+
+
+def _check_section_end(name: str, p: int, end: int, blob_len: int) -> None:
+    # A section can end 2 bytes before the blob when it is the last one.
+    if p != end and not (p + 2 == end == blob_len):
+        raise ValueError(f'{name}: records end at {p}, section ends at {end}')
+
+
+def decode_adas_speed(blob: bytes) -> list[dict]:
+    """Decode the `adas_speed` section (conditional speed limits). Record i
+    belongs to the adas record whose `no_of_speed_limits` covers it, in
+    order (see decode_adas_conditions()).
+
+        u8  speed            km/h
+        u8  content          bits0-2 type, bit3 is_direction,
+                             bits4-7 no_of_op_or_time (adas_oot records)
+        u8  time_zone_id     if type == 4
+        u8  direction        if is_direction (1 left->right, 2 right->left,
+                             3 both)
+    """
+    sec = _section_bounds(blob, 'adas_speed_list')
+    if sec is None:
+        return []
+    off, cnt, end = sec
+    out = []
+    p = off
+    for _ in range(cnt):
+        speed, content = blob[p], blob[p + 1]
+        p += 2
+        typ = content & 7
+        tz = direction = None
+        if typ == 4:
+            tz = blob[p]; p += 1
+        if content & 0x08:
+            direction = blob[p]; p += 1
+        out.append({'speed': speed, 'type': typ, 'no_of_op_or_time': content >> 4,
+                    'time_zone_id': tz, 'direction': direction})
+    _check_section_end('adas_speed', p, end, len(blob))
+    return out
+
+
+def decode_adas_oot(blob: bytes) -> list[dict]:
+    """Decode the `adas_oot` section (time windows of conditional limits),
+    bit layout as in eeu.mod and DBAL's db_get_next_op_or_time:
+
+        u8  type             bits0-2 type, bits3-7 comp1..comp5 present
+        u16 comp1  if bit3   start_hour:5 duration_hours:5 duration_minutes:6
+        u8  comp2  if bit4   start_day:5 duration_days:3
+        u16 comp3  if bit5   start_minute:6 start_month_or_week:6
+                             duration_months:4
+        u8  comp4  if bit6   duration_years:7 duration_sign:1
+        u16 comp5  if bit7   start_year:7 duration_weeks:6 f_l_count:3
+    """
+    sec = _section_bounds(blob, 'adas_oot_list')
+    if sec is None:
+        return []
+    off, cnt, end = sec
+    out = []
+    p = off
+    for _ in range(cnt):
+        t = blob[p]
+        p += 1
+        r = {'type': t & 7}
+        if t & 0x08:
+            v = blob[p] | (blob[p + 1] << 8); p += 2
+            r.update(start_hour=v & 0x1F, duration_hours=(v >> 5) & 0x1F,
+                     duration_minutes=v >> 10)
+        if t & 0x10:
+            v = blob[p]; p += 1
+            r.update(start_day=v & 0x1F, duration_days=v >> 5)
+        if t & 0x20:
+            v = blob[p] | (blob[p + 1] << 8); p += 2
+            r.update(start_minute=v & 0x3F, start_month_or_week=(v >> 6) & 0x3F,
+                     duration_months=v >> 12)
+        if t & 0x40:
+            v = blob[p]; p += 1
+            r.update(duration_years=v & 0x7F, duration_sign=v >> 7)
+        if t & 0x80:
+            v = blob[p] | (blob[p + 1] << 8); p += 2
+            r.update(start_year=v & 0x7F, duration_weeks=(v >> 7) & 0x3F,
+                     f_l_count=v >> 13)
+        out.append(r)
+    _check_section_end('adas_oot', p, end, len(blob))
+    return out
+
+
+def decode_adas_conditions(blob: bytes, adas: list | None = None) -> dict[int, list[dict]]:
+    """Conditional speed limits per segment: {segIDX: [adas_speed record
+    plus 'times': its adas_oot records, ...]}, chaining adas ->
+    no_of_speed_limits -> adas_speed -> no_of_op_or_time -> adas_oot in
+    section order. Raises ValueError if the counts do not chain up.
+
+    A record's 'times' is a postfix expression: adas_oot type 0 = AND and
+    type 2 = OR of the two previous terms; type 4 = day-of-week range
+    (start_day 1 = Sunday) and/or time-of-day range; type 3 = date range
+    (months, or a week-based rule). Pass `adas` if already decoded."""
+    if adas is None:
+        adas = decode_adas(blob)
+    speeds = decode_adas_speed(blob)
+    oots = decode_adas_oot(blob)
+    out = {}
+    si = oi = 0
+    for rec in adas:
+        k = rec['no_of_speed_limits']
+        if not k:
+            continue
+        lst = []
+        for s in speeds[si:si + k]:
+            n = s['no_of_op_or_time']
+            lst.append(dict(s, times=oots[oi:oi + n]))
+            oi += n
+        si += k
+        out[rec['seg']] = lst
+    if si != len(speeds) or oi != len(oots):
+        raise ValueError(f'adas chain: used {si}/{len(speeds)} speed, {oi}/{len(oots)} oot records')
     return out
 
 

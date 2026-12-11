@@ -164,6 +164,7 @@ brand-new tile at a location with no existing tile.
 """
 
 import collections
+import collections.abc
 import hashlib
 import math
 import os
@@ -6211,18 +6212,26 @@ def build_tile_features_from_parcel(blob, name_lookup=None):
 
 
 def _adas_speed_limits(blob, seg_ids):
-    """(3, len(seg_ids)) uint8 km/h speed limits from the parcel's `adas`
-    section (parcel_reader.decode_adas()) for the given segment indices:
-    row 0 both directions, row 1 left->right node, row 2 right->left
-    node; 0 = no limit given. All zero if the tile has no ADAS data or
-    it does not decode."""
+    """ADAS speed limits for the given segment indices, as
+    (limits, conditions):
+
+    `limits` (3, len(seg_ids)) uint8 km/h from the parcel's `adas` section
+    (parcel_reader.decode_adas()): row 0 both directions, row 1 left->right
+    node, row 2 right->left node; 0 = no limit given.
+
+    `conditions` {position in seg_ids: [conditional limit, ...]} from
+    parcel_reader.decode_adas_conditions() (adas_speed + adas_oot),
+    decoded lazily (_LazyAdasConditions).
+
+    All zero / empty if the tile has no ADAS data or it does not decode
+    (conditions alone are dropped if only they fail to decode)."""
     out = np.zeros((3, len(seg_ids)), dtype=np.uint8)
     try:
         recs = _pr.decode_adas(blob)
     except (ValueError, IndexError):
-        return out
+        return out, {}
     if not recs or not len(seg_ids):
-        return out
+        return out, {}
     n = int(seg_ids.max()) + 1
     full = np.zeros((3, n), dtype=np.uint8)
     for r in recs:
@@ -6231,7 +6240,51 @@ def _adas_speed_limits(blob, seg_ids):
             full[0, s] = r["speed"] or 0
             full[1, s] = r["speed_lr"] or 0
             full[2, s] = r["speed_rl"] or 0
-    return full[:, seg_ids]
+    conditions = {}
+    if any(r["no_of_speed_limits"] for r in recs):
+        conditions = _LazyAdasConditions(blob, seg_ids)
+    return full[:, seg_ids], conditions
+
+
+class _LazyAdasConditions(collections.abc.Mapping):
+    """{position in seg_ids: [conditional limit, ...]}, decoded from the
+    tile on first access (only a picked segment ever needs it, and decoding
+    every loaded tile up front cost ~0.3 s on a dense Warsaw view). Keeps a
+    reference to the decompressed tile until then. Empty if the conditional
+    sections do not decode."""
+
+    __slots__ = ("_blob", "_seg_ids", "_map")
+
+    def __init__(self, blob, seg_ids):
+        self._blob = blob
+        self._seg_ids = seg_ids
+        self._map = None
+
+    def _load(self):
+        if self._map is None:
+            m = {}
+            try:
+                by_seg = _pr.decode_adas_conditions(self._blob)
+            except (ValueError, IndexError):
+                by_seg = {}
+            if by_seg:
+                pos = {int(s): i for i, s in enumerate(self._seg_ids.tolist())}
+                for s, lst in by_seg.items():
+                    i = pos.get(s)
+                    if i is not None:
+                        m[i] = lst
+            self._map = m
+            self._blob = self._seg_ids = None
+        return self._map
+
+    def __getitem__(self, key):
+        return self._load()[key]
+
+    def __iter__(self):
+        return iter(self._load())
+
+    def __len__(self):
+        return len(self._load())
 
 
 def build_tile_arrays_from_parcel(blob):
@@ -6243,8 +6296,9 @@ def build_tile_arrays_from_parcel(blob):
     "xy" (N, 2) float64 lon/lat degrees of every kept segment's points,
     concatenated; "starts" (m + 1) int64 offsets into "xy"; and per kept
     segment int64 "left", "right", "seginfo" and "road_id" (-1 = no
-    address-list entry), and uint8 km/h "speed"/"speed_lr"/"speed_rl"
-    (0 = none, see _adas_speed_limits()). node_degree/node_coord are the same dicts
+    address-list entry), uint8 km/h "speed"/"speed_lr"/"speed_rl"
+    (0 = none) and "speed_conditions" {kept segment index: [conditional
+    limit, ...]} (see _adas_speed_limits()). node_degree/node_coord are the same dicts
     build_tile_features_from_parcel() returns, in the same key order.
     Names are not resolved here (the caller maps "road_id" itself)."""
     fast = _pf.decode_arrays(blob)
@@ -6297,7 +6351,7 @@ def build_tile_arrays_from_parcel(blob):
         xy[:, 0] = lon[src]
         xy[:, 1] = lat[src]
     left, right = left[keep], right[keep]
-    speed = _adas_speed_limits(blob, seg_ids[keep])
+    speed, conditions = _adas_speed_limits(blob, seg_ids[keep])
     arrays = {
         "xy": xy,
         "starts": new_starts,
@@ -6308,6 +6362,7 @@ def build_tile_arrays_from_parcel(blob):
         "speed": speed[0],
         "speed_lr": speed[1],
         "speed_rl": speed[2],
+        "speed_conditions": conditions,
     }
 
     # node_degree/node_coord in build_tile_features_from_parcel()'s own
