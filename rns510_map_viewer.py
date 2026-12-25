@@ -360,6 +360,7 @@ import city_reader as cty
 import road_index_reader as rir
 import ctr_reader as ctrr
 import si_reader as sir
+import feature_reader as fear
 import flat_compressed_reader as fcr
 import iof_reader as iofr
 import poi_db_reader as poidb
@@ -466,6 +467,9 @@ SI_ISO_PATH = "/DB/EEU.SI"
 # Language table (research/abc_reader.py): sign texts tag each variant with
 # an index into it, and its (4, 8) flag pair marks phonetic transcriptions.
 ABC_ISO_PATH = "/DB/EEU.ABC"
+# Background map (research/feature_reader.py): seas, lakes, rivers, forests,
+# parks, built-up areas, islands, borders, railways and their names.
+FEA_ISO_PATH = "/DB/EEUZ.FEA"
 
 # Address-entry keyboard feature (README §10 "v11 -> v12"): eeuz.rt (street
 # name character-trie, research/road_index_reader.py) and eeu.ctr (country
@@ -805,6 +809,42 @@ SPEED_UNKNOWN_WIDTHS = (2.0, 1.4, 1.0)
 FERRY_COLOR = "#1e6fd9"
 FERRY_WIDTH = 1.6
 FERRY_CLASSES = (9, 11)
+
+# "Land & water" mode (eeuz.fea, feature_reader.FEATURE_TYPES): area fills
+# and lines rasterized into one texture under the roads.
+AREA_WATER = "#a8cbe8"
+AREA_FILLS = {  # type -> fill colour
+    125: AREA_WATER, 80: AREA_WATER, 75: AREA_WATER, 90: AREA_WATER, 95: AREA_WATER,
+    110: BG_COLOR,
+    35: "#e8dcbc",
+    10: "#d2e5b2", 12: "#d2e5b2", 14: "#c4dca6",
+    55: "#b5d995", 204: "#bfdea2",
+    150: "#dcd6e4",
+}
+AREA_OTHER_FILL = "#e5dccb"   # unnamed 2xx area types
+# Paint order inside one level: sea, islands, land cover, then inland water.
+AREA_ORDER = {125: 0, 80: 0, 110: 1, 35: 2, 10: 3, 12: 3, 14: 3, 55: 4, 204: 4,
+              150: 5, 90: 7, 95: 7, 75: 8}
+AREA_OTHER_ORDER = 6
+# A style byte >= this marks a feature lying on an island (forest on an
+# island, lake on an island, island in a lake): painted after everything else.
+AREA_ON_ISLAND_STYLE = 70
+AREA_LINES = {  # line type -> (colour, width)
+    90: (AREA_WATER, 2), 95: (AREA_WATER, 1),
+    183: ("#a05fb4", 2),
+    200: ("#8c8c8c", 1),
+    155: ("#9a94a6", 1),
+}
+AREA_SKIP = (11,)             # the plain land layer: the background already is land
+# Area names shown on the map (towns come from eeu.cty instead) and their colours.
+AREA_LABEL_COLORS = {125: "#2f6fa8", 80: "#2f6fa8", 75: "#2f6fa8", 90: "#2f6fa8",
+                     110: "#5b5140", 10: "#3f7a2e", 12: "#3f7a2e", 14: "#3f7a2e",
+                     55: "#3f7a2e", 204: "#3f7a2e", 150: "#5d5470"}
+AREA_LABEL_MIN_PX = 60        # label an area only once it is this wide on screen
+MAX_AREA_LABELS = 40
+AREA_TEX_MARGIN = 0.25        # texture extends this fraction past each screen edge
+FEA_MAX_CELLS = 48            # parcels per view before a coarser fea layer is used
+FEA_PARCEL_CACHE = 3000
 TURN_BAN_COLOR = "#ff2d55"
 TURN_BAN_DOT_SIZE = 7.0
 # "Signposts" mode: a dot where a signed road meets the junction its sign
@@ -2231,6 +2271,9 @@ class MapData:
         self.si_path = None          # rns510_iso.IsoFileRef, set by load() -- no extraction
         self.abc_path = None         # rns510_iso.IsoFileRef to eeu.abc, set by load()
         self._language_table = None  # language_table() cache
+        self.fea_path = None         # rns510_iso.IsoFileRef to eeuz.fea, set by load()
+        self._fea = None             # feature_reader.FeaFile, opened on first use
+        self._fea_cache = {}         # {(layer, ix, iy): [Feature]} in LRU order
         self.si_records = None      # list[si_reader.SegInfo], set by load() -- index == a feature's own "seginfo_index"
         self._si_arrays = None      # si_arrays() cache: (si_records, rank, divided, paved)
 
@@ -2652,6 +2695,10 @@ class MapData:
                 self.abc_path = riso.open_file_ref(iso, ABC_ISO_PATH, self.iso_path)
             except Exception:
                 self.abc_path = None  # sign texts then show their first variant
+            try:
+                self.fea_path = riso.open_file_ref(iso, FEA_ISO_PATH, self.iso_path)
+            except Exception:
+                self.fea_path = None  # no background map
         finally:
             iso.close()
 
@@ -3238,6 +3285,41 @@ class MapData:
                     table = {}
             self._language_table = table
         return self._language_table
+
+    def fea_features(self, lon0, lat0, lon1, lat1, max_cells=FEA_MAX_CELLS):
+        """Background-map features (feature_reader.Feature) for a degree
+        bbox, from the finest eeuz.fea layer that covers it in at most
+        `max_cells` parcels; [] if eeuz.fea is unavailable. Parcels are
+        cached (LRU, FEA_PARCEL_CACHE)."""
+        if self.fea_path is None:
+            return []
+        if self._fea is None:
+            try:
+                self._fea = fear.FeaFile(self.fea_path)
+            except Exception:
+                self.fea_path = None
+                return []
+        fea = self._fea
+        li = fea.layer_for_bbox(lon0, lat0, lon1, lat1, max_cells)
+        r = fea.cell_range(li, lon0, lat0, lon1, lat1)
+        if r is None:
+            return []
+        cache = self._fea_cache
+        out = []
+        for iy in range(r[1], r[3] + 1):
+            for ix in range(r[0], r[2] + 1):
+                key = (li, ix, iy)
+                feats = cache.pop(key, None)
+                if feats is None:
+                    try:
+                        feats = fea.parcel_features(li, ix, iy)
+                    except (ValueError, zlib.error):
+                        feats = []
+                cache[key] = feats
+                out.extend(feats)
+        while len(cache) > FEA_PARCEL_CACHE:
+            cache.pop(next(iter(cache)))
+        return out
 
     def si_drivable_arrays(self):
         """(left->right, right->left) drivable bool arrays by seginfo index,
@@ -4584,6 +4666,22 @@ class MapGLFrame(OpenGLFrame):
         if zoom_ratio != 1.0:
             GL.glScalef(zoom_ratio, zoom_ratio, 1.0)
 
+        # "Land & water" background (App._build_area_layer()), under
+        # everything else: (texture id, x0, y0, width, height) in no-pan space.
+        area = data.get("area_tex")
+        if area is not None:
+            tex_id, x0, y0, aw, ah = area
+            GL.glEnable(GL.GL_TEXTURE_2D)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, tex_id)
+            GL.glColor4f(1, 1, 1, 1)
+            GL.glBegin(GL.GL_QUADS)
+            GL.glTexCoord2f(0, 0); GL.glVertex2f(x0, y0)
+            GL.glTexCoord2f(1, 0); GL.glVertex2f(x0 + aw, y0)
+            GL.glTexCoord2f(1, 1); GL.glVertex2f(x0 + aw, y0 + ah)
+            GL.glTexCoord2f(0, 1); GL.glVertex2f(x0, y0 + ah)
+            GL.glEnd()
+            GL.glDisable(GL.GL_TEXTURE_2D)
+
         GL.glEnableClientState(GL.GL_VERTEX_ARRAY)
         # Buckets draw in plain dict insertion order (Python 3.7+
         # guarantees it) -- App._redraw_process_chunk()'s highway
@@ -4855,6 +4953,7 @@ class App:
         # PhotoImage does). `_gl_font_cache` avoids re-loading the same
         # PIL TrueType font from disk on every single redraw.
         self._label_tex_id = None
+        self._area_tex_id = None    # "Land & water" texture (_build_area_layer())
         self._gl_font_cache = {}
 
         # Click-to-identify picks (README §10 "v6 -> v7"): a running,
@@ -4919,6 +5018,11 @@ class App:
         # "Traffic signs" checkbox: dot the middle of every segment carrying
         # a traffic sign (TRAFFIC_SIGN_COLOR). Unchecked by default.
         self.show_traffic_signs_var = tk.BooleanVar(value=False)
+
+        # "Land & water" checkbox: the eeuz.fea background map (seas, lakes,
+        # rivers, forests, parks, built-up areas, borders, railways) under
+        # the roads, plus water/park/island names. Toggling is a plain redraw.
+        self.show_land_water_var = tk.BooleanVar(value=True)
 
         # Last-opened-ISO path (this session), read once at startup from
         # VIEWER_CONFIG_PATH -- see that constant's own comment. None if
@@ -5251,6 +5355,16 @@ class App:
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
             font=("Segoe UI", 9), highlightthickness=0)
         self.show_traffic_signs_cb.pack(side="left", padx=(10, 0))
+
+        # ---- "Land & water" checkbox ---- see show_land_water_var.
+        self._status_divider(data_row)
+        self.show_land_water_cb = tk.Checkbutton(
+            data_row, text="Land & water", variable=self.show_land_water_var,
+            onvalue=True, offvalue=False, command=self._on_show_turn_bans_changed,
+            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
+            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
+            font=("Segoe UI", 9), highlightthickness=0)
+        self.show_land_water_cb.pack(side="left", padx=(10, 0))
 
         # ---- "Show POIs" checkbox (README §10 "v19 -> v20") ----
         # Real POIs (gas stations, hotels, restaurants, airports, ...)
@@ -6503,6 +6617,62 @@ class App:
             self._gl_font_cache[key] = font
         return font
 
+    def _build_area_layer(self, w, h):
+        """Rasterize the eeuz.fea background map for the current view into
+        one RGBA image. Returns (image, x0, y0, label_candidates) with
+        (x0, y0) the image's top-left in no-pan canvas space and
+        label_candidates [(on-screen width, name, x, y, colour)], or None
+        when there is nothing to draw."""
+        if self.data is None or self.data.fea_path is None:
+            return None
+        mx, my = int(w * AREA_TEX_MARGIN), int(h * AREA_TEX_MARGIN)
+        tw, th = w + 2 * mx, h + 2 * my
+        lon_min, lon_max, lat_min, lat_max = compute_visible_bbox(
+            self.center_lon, self.center_lat, self.scale, self.pan_x, self.pan_y, tw, th)
+        feats = self.data.fea_features(lon_min, lat_min, lon_max, lat_max)
+        if not feats:
+            return None
+        x0, y0 = -self.pan_x - mx, -self.pan_y - my
+        img = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        polys, lines, labels = [], [], []
+        for f in feats:
+            if f.type in AREA_SKIP or len(f.lon) < 2:
+                continue
+            if f.category == fear.CAT_POLY:
+                order = AREA_ORDER.get(f.type, AREA_OTHER_ORDER)
+                polys.append(((f.style >= AREA_ON_ISLAND_STYLE, order), f))
+            elif f.category == fear.CAT_LINE and f.type in AREA_LINES:
+                lines.append(f)
+        polys.sort(key=lambda p: p[0])
+        for _, f in polys:
+            xs, ys = self._to_canvas_nopan_vec(f.lon, f.lat)
+            xs = xs - x0
+            ys = ys - y0
+            if xs.max() < 0 or ys.max() < 0 or xs.min() > tw or ys.min() > th:
+                continue
+            fill = AREA_FILLS.get(f.type, AREA_OTHER_FILL)
+            xl, yl = xs.tolist(), ys.tolist()
+            for a, b in f.parts:
+                if b - a >= 3:
+                    draw.polygon(list(zip(xl[a:b], yl[a:b])), fill=fill)
+            if f.names and f.type in AREA_LABEL_COLORS:
+                width = float(xs.max() - xs.min())
+                if width >= AREA_LABEL_MIN_PX:
+                    if f.label is not None:
+                        lx, ly = self._to_canvas_nopan(*f.label)
+                    else:
+                        lx, ly = float(xs.mean()) + x0, float(ys.mean()) + y0
+                    labels.append((width, f.names[0][1], lx, ly, AREA_LABEL_COLORS[f.type]))
+        for f in lines:
+            xs, ys = self._to_canvas_nopan_vec(f.lon, f.lat)
+            color, width = AREA_LINES[f.type]
+            xl, yl = (xs - x0).tolist(), (ys - y0).tolist()
+            for a, b in f.parts:
+                if b - a >= 2:
+                    draw.line(list(zip(xl[a:b], yl[a:b])), fill=color, width=width)
+        return img, x0, y0, labels
+
     def _build_label_texture(self, w, h, entries, shields=()):
         """Render every text label this redraw needs (road/city/POI names,
         picked-point numbers) onto ONE transparent RGBA image, for upload
@@ -7686,6 +7856,31 @@ class App:
                     label_entries.append((cx + 6, cy, c.name, CITY_LABEL_COLOR, font, "lm"))
                     placed.append((c.name, cx, cy))
 
+        # "Land & water" background map (eeuz.fea): area fills as one texture
+        # under the roads, plus names of the widest on-screen water bodies,
+        # islands, parks and airports -- one label per name per view (an area
+        # split across many parcels repeats its name in every piece).
+        area = None
+        if self.show_land_water_var.get():
+            try:
+                area = self._build_area_layer(w, h)
+            except Exception:
+                area = None
+        if area is not None:
+            area_names = set()
+            area_drawn = 0
+            for _, name, ax, ay, color in sorted(area[3], key=lambda t: -t[0]):
+                if area_drawn >= MAX_AREA_LABELS:
+                    break
+                if name in area_names or not (0 <= ax <= w and 0 <= ay <= h):
+                    continue
+                if not far_enough(name, ax, ay):
+                    continue
+                area_names.add(name)
+                label_entries.append((ax, ay, name, color, self._gl_font(8), "mm"))
+                placed.append((name, ax, ay))
+                area_drawn += 1
+
         # Center/search marker -- orange circle with a directional triangle
         # outline (photos #3/#4's "current position" marker style; the
         # triangle isn't filled here -- see this method's own docstring).
@@ -7808,8 +8003,19 @@ class App:
             GL.glDeleteTextures([old_tex])
         self._label_tex_id = new_tex
 
+        old_area = self._area_tex_id
+        area_quad = None
+        if area is not None:
+            area_img, ax0, ay0, _ = area
+            area_quad = (gl_texture_from_rgba_image(area_img), ax0, ay0,
+                         area_img.width, area_img.height)
+        if old_area is not None:
+            GL.glDeleteTextures([old_area])
+        self._area_tex_id = area_quad[0] if area_quad else None
+
         self.canvas.set_render_data({
             "lines": lines_arr, "dashed_lines": dashed_lines_arr, "dots": dots_arr, "icons": icons,
+            "area_tex": area_quad,
             "label_tex": new_tex, "pan_x": self.pan_x, "pan_y": self.pan_y,
             # The scale these buffers were projected at -- see
             # MapGLFrame.set_zoom_preview()'s own docstring. zoom_ratio

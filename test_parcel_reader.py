@@ -258,6 +258,46 @@ def check_conditional_fixture():
     print(f'conditional fixture: OK ({len(recs)} conditional limits, 60 km/h 23:00-05:00)')
 
 
+# Fourth fixture: an eeuz.fea background-map parcel (layer 0, cell 278/124,
+# central Sofia), decoded with research/feature_reader.py.
+FIXTURE_FEA = os.path.join(HERE, 'test_data', 'fea_parcel_0_278_124.bin')
+
+
+def check_fea_fixture():
+    import collections
+    import feature_reader as fr
+    blob = open(FIXTURE_FEA, 'rb').read()
+    assert len(blob) == 13088, len(blob)
+    feats = fr.decode_parcel(blob)
+    assert len(feats) == 85, len(feats)
+    types = collections.Counter(f[1] for f in feats)
+    assert types[55] == 52 and types[14] == 5 and types[35] == 1, types
+    # First feature: the land polygon, a box filling the whole 16000 x 8000
+    # parcel around its centre.
+    cat, typ, _, _, _, _, pts = feats[0]
+    corners = fr.accumulate(pts).tolist()
+    assert (cat, typ) == (fr.CAT_POLY, 11), (cat, typ)
+    assert corners == [[8000, -4000], [-8000, -4000], [-8000, 4000], [8000, 4000]], corners
+    names = {fr.split_names(f[5])[0][1]: f for f in feats if f[5]}
+    sofia = fr.split_names(names['SOFIA'][5])
+    assert len(sofia) == 10 and (41, 'SZÓFIA') in sofia, sofia
+    # Borisova gradina's label point, relative to the parcel centre
+    # (23.30885E 42.67631N): 23.33763E 42.69039N.
+    att = names['BORISOVA GRADINA'][4]
+    assert names['BORISOVA GRADINA'][1] == 55 and len(att) == 10
+    assert fr.struct.unpack_from('>hh', att, 2) == (2878, 1408)
+    # A (0, 0) delta after the first point splits a chain into pieces; the
+    # delta after it moves to the next piece's start without drawing.
+    import numpy as np
+    chain = np.array([[5, 3], [2, -1], [0, 0], [10, 0], [1, 1], [0, 0], [0, 0], [2, 2]])
+    coords, parts = fr.split_parts(chain)
+    assert coords.tolist() == [[5, 3], [7, 2], [17, 2], [18, 3], [20, 5]], coords
+    assert parts == [(0, 2), (2, 4), (4, 5)], parts
+    rail = [f for f in feats if f[1] == 200][0]
+    assert len(fr.split_parts(rail[6])[1]) > 1
+    print(f'fea fixture: OK ({len(feats)} features, {types[55]} parks)')
+
+
 def check_map(path, catalog_offset=None, samples=10):
     cat = pr.read_catalog(path, catalog_offset)
     print(f'{path}: {cat["num_tiles"]} tiles, catalog @ {cat["table_offset"]:#x}')
@@ -293,6 +333,7 @@ def main(argv=None):
     check_fixture()
     check_conditional_fixture()
     check_traffic_sign_fixture()
+    check_fea_fixture()
     if args.map:
         check_map(args.map, args.catalog_offset, args.samples)
     return 0

@@ -1770,8 +1770,26 @@ def main():
         #     still legitimately cover a dot's center pixel, so a small
         #     non-red remainder is allowed -- but never a road-LINE color.
         assert app.canvas._render_data is not None, "expected _redraw() to produce real render data"
+
+        # --- "Land & water" background (eeuz.fea, on by default): the
+        #     Tirana view (coast at Durres) must get an area texture under
+        #     the roads, with real water in it.
+        assert app.show_land_water_var.get(), "expected 'Land & water' to be checked by default"
+        area_quad = app.canvas._render_data.get("area_tex")
+        assert area_quad is not None, "expected a land/water texture in the Tirana view"
+        cw0, ch0 = app.canvas.winfo_width(), app.canvas.winfo_height()
+        area_img = app._build_area_layer(cw0, ch0)[0]
+        water = np.all(np.asarray(area_img)[..., :3] == np.array(
+            [int(viewer.AREA_WATER[i:i + 2], 16) for i in (1, 3, 5)]), axis=-1).sum()
+        assert water > 0, "expected water pixels in the Tirana-area land/water texture"
+        log("'Land & water' builds a %dx%d area texture near Tirana with %d water pixels -- PASSED"
+            % (area_quad[3], area_quad[4], water))
+
         was_connected_dotcheck = app.connected_roads_var.get()
         was_pois, was_sirius = app.show_pois_var.get(), app.show_sirius_var.get()
+        # Plain-background pixel checks from here on: the background map
+        # must be off (it stays off for the rest of the suite).
+        app.show_land_water_var.set(False)
         app.show_pois_var.set(False)
         app.show_sirius_var.set(False)
         app.connected_roads_var.set(False)
@@ -2150,6 +2168,7 @@ def main():
         app.connected_roads_var.set(True)
         app.show_pois_var.set(was_pois)
         app.show_sirius_var.set(was_sirius)
+        # 'Land & water' stays off: later checks also sample plain background.
 
         # Restore the Tirana-area view state for the click-to-identify tests
         # that follow, which expect app.features/center/scale to still be

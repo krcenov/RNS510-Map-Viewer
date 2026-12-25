@@ -118,13 +118,10 @@ sample, matched directly against this project's own already-cracked
                                         empirically (research/flat_compressed_reader.py,
                                         map_compressed_reader.py).
 
-**Runtime log-message strings independently CONFIRM an already-
-established empirical finding**: `"db_page::update_pnext: element is
-already in the hash"` -- directly confirms `eeuz.fea`'s own directory
-region really is implemented as a HASH TABLE (not a spatial/sequential
-index), exactly matching this project's own hard-won empirical
-conclusion (research/feature_reader.py, README S3.10) -- from the
-ACTUAL SOURCE CODE'S OWN WORDS, not just external inference.
+**Runtime log-message strings**: `"db_page::update_pnext: element is
+already in the hash"` -- a parcel cache's hash, not a file format
+(`eeuz.fea`'s directory turned out to be a plain spatial parcel grid;
+see the wiki page "eeuz-fea-Map-Features").
 `"DBMEMMAN: free_pcl(): ... no element found"` uses `pcl` to mean
 "parcel" here too, consistent with (not contradicting) `eeu.mod`'s own
 schema finding that `pcl_*` fields belong to the tile "parcel" concept,

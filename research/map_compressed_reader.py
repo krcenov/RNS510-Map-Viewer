@@ -130,19 +130,9 @@ different scale/unit? a different key entirely, since FEATURE_COMPRESSED
 may be indexed by feature/road ID rather than spatial tile) -- unresolved,
 left for a future session.
 
-UPDATE (later session): eeuz.fea was investigated in depth -- see
-research/feature_reader.py and README.md section 3.10. Headline finding:
-it is a multi-language named-place gazetteer (cities, seas, islands,
-road-shield labels), NOT a MAP_COMPRESSED-style tile file, despite sharing
-the same 80-byte header template and the same "back-to-back zlib streams"
-payload primitive documented above. Its internal tile/entry schema is
-unrelated to decode_features()'s anchor+delta format (tried directly,
-found nothing), its directory region's field-level semantics are still
-uncracked (though its record framing is now known -- a uniform grid of
-977,308 fixed 12-byte records + an 8-byte trailer), and no per-record
-coordinate field was found. feature_reader.py's enumerate_entries() +
-scan_names() give a validated, if brute-force, way to enumerate and
-name-based-geolocate its content instead.
+UPDATE: eeuz.fea is a different format (per-layer parcel grids of
+background-map features) -- read it with research/feature_reader.py; see
+the wiki page "eeuz-fea-Map-Features".
 
 The region BEFORE this flat table (byte 80 up to table_start) is a SEPARATE,
 still-undecoded structure of variable-length records, ~14-16 bytes/tile on
