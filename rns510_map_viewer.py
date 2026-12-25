@@ -361,6 +361,7 @@ import road_index_reader as rir
 import ctr_reader as ctrr
 import si_reader as sir
 import feature_reader as fear
+import tmc_reader as tmcr
 import flat_compressed_reader as fcr
 import iof_reader as iofr
 import poi_db_reader as poidb
@@ -470,6 +471,10 @@ ABC_ISO_PATH = "/DB/EEU.ABC"
 # Background map (research/feature_reader.py): seas, lakes, rivers, forests,
 # parks, built-up areas, islands, borders, railways and their names.
 FEA_ISO_PATH = "/DB/EEUZ.FEA"
+# TMC traffic locations (research/tmc_reader.py): each location's segment
+# chains start at an eeuz.mp0 segment, so a picked mp0 road shows the
+# ALERT-C locations that start on it.
+TMC_ISO_PATH = "/DB/EEU.TMC"
 
 # Address-entry keyboard feature (README §10 "v11 -> v12"): eeuz.rt (street
 # name character-trie, research/road_index_reader.py) and eeu.ctr (country
@@ -1891,6 +1896,7 @@ def _point_info(feat, pt_idx):
         "lanes": _lane_lines(feat.tile, feat.i) if isinstance(feat, Segment) else None,
         "end_levels": feat.tile.end_levels(feat.i) if isinstance(feat, Segment) else None,
         "time_restrictions": feat.tile.time_restrictions.get(feat.i) if isinstance(feat, Segment) else None,
+        "seg_index": feat.i if isinstance(feat, Segment) else None,
         "layer": feat.get("layer"),
         "tile_id": feat.get("tile_id"),
         "tile_offset": feat.get("tile_offset"),
@@ -2294,6 +2300,8 @@ class MapData:
         self.fea_path = None         # rns510_iso.IsoFileRef to eeuz.fea, set by load()
         self._fea = None             # feature_reader.FeaFile, opened on first use
         self._fea_cache = {}         # {(layer, ix, iy): [Feature]} in LRU order
+        self.tmc_path = None         # rns510_iso.IsoFileRef to eeu.tmc, set by load()
+        self._tmc = None             # tmc_reader.TmcFile, opened on first use
         self.si_records = None      # list[si_reader.SegInfo], set by load() -- index == a feature's own "seginfo_index"
         self._si_arrays = None      # si_arrays() cache: (si_records, rank, divided, paved)
 
@@ -2719,6 +2727,10 @@ class MapData:
                 self.fea_path = riso.open_file_ref(iso, FEA_ISO_PATH, self.iso_path)
             except Exception:
                 self.fea_path = None  # no background map
+            try:
+                self.tmc_path = riso.open_file_ref(iso, TMC_ISO_PATH, self.iso_path)
+            except Exception:
+                self.tmc_path = None  # no TMC locations in the panel
         finally:
             iso.close()
 
@@ -3318,6 +3330,21 @@ class MapData:
                 self.fea_path = None
                 return None
         return self._fea
+
+    def tmc_locations_at(self, tile_id, seg):
+        """[(table code, location number, "p"/"n")] of the TMC locations
+        whose segment chains start at eeuz.mp0 segment (tile_id, seg);
+        [] if eeu.tmc is unavailable. The file (25 MB) and its index are
+        loaded on first use (~0.5 s)."""
+        if self.tmc_path is None:
+            return []
+        if self._tmc is None:
+            try:
+                self._tmc = tmcr.TmcFile(self.tmc_path)
+            except Exception:
+                self.tmc_path = None
+                return []
+        return self._tmc.locations_at(tile_id, seg)
 
     def fea_areas_at(self, lon, lat):
         """Descriptions ("park BORISOVA GRADINA", "built-up area SOFIA", ...)
@@ -8309,6 +8336,7 @@ class App:
             self._append_lane_rows(info)
             self._append_time_restriction_rows(info)
             self._append_area_row(info["lon"], info["lat"])
+            self._append_tmc_row(info)
             pron_summary = self._append_pronunciation_row(info["layer"], info["tile_id"])
             zone2_summary = self._append_seg_zone2_row(info["layer"], info["tile_id"])
             zone3a_summary = self._append_seg_zone3a_row(info["layer"], info["tile_id"])
@@ -8374,6 +8402,8 @@ class App:
         self._append_lane_rows(a)
         self._append_time_restriction_rows(a)
         self._append_area_row(a["lon"], a["lat"])
+        self._append_tmc_row(a)
+        self._append_tmc_row(b)
         self._append_pronunciation_row(a["layer"], a["tile_id"])
         self._append_seg_zone2_row(a["layer"], a["tile_id"])
         self._append_seg_zone3a_row(a["layer"], a["tile_id"])
@@ -8562,6 +8592,22 @@ class App:
             when = _format_times(r["times"]) if r["times"] else "-"
             return "%s %s (traffic type %d)" % (what, when, r["traffic_type"])
         return "restriction class %d, time info #%d" % (r["restclass"], r["time_info_id"])
+
+    def _append_tmc_row(self, info):
+        """Panel line with the TMC (ALERT-C) locations whose segment chains
+        start on the picked mp0 segment, e.g. "TMC location: D01 12345
+        (positive direction)"."""
+        if self.data is None or info.get("layer") != "mp0" or info.get("seg_index") is None:
+            return
+        locs = self.data.tmc_locations_at(info["tile_id"], info["seg_index"])
+        if not locs:
+            return
+        words = {"p": "positive", "n": "negative"}
+        text = "; ".join("%s %d (%s direction)" % (code, num, words[d]) for code, num, d in locs[:6])
+        if len(locs) > 6:
+            text += "; (+%d more)" % (len(locs) - 6)
+        self.points_text.insert("end", "      TMC location starts here: %s\n" % text)
+        self.points_text.see("end")
 
     def _append_area_row(self, lon, lat):
         """Panel line naming the eeuz.fea areas (park, lake, built-up area,

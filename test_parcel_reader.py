@@ -314,6 +314,27 @@ def check_fea_fixture():
     print(f'fea fixture: OK ({len(feats)} features, {types[55]} parks)')
 
 
+def check_tmc_records():
+    """eeu.tmc location records (research/tmc_reader.py), using real bytes
+    of table 117 locations 7001 and 7003 from the reference disc."""
+    import tmc_reader as tr
+    p = tr.decode_location(bytes.fromhex('01f541441505008a09'))
+    assert (p['total_chains'], p['internal_chains']) == (1, 0)
+    c = p['chains'][0]
+    # vseg_id = mp0 tile << 12 | segment; side is bit 31 of the same u32
+    assert (c['vseg_id'], c['tile'], c['seg'], c['side']) == (356794869, 87108, 501, 0), c
+    assert c['no_of_segments'] == 5
+    assert (c['start_exception_arm'], c['start_exception_valid']) == (2, True)
+    assert (c['end_exception_arm'], c['end_exception_valid']) == (0, True)
+    assert p['exploration_points'] == [(1, 1)]
+    n = tr.decode_location(bytes.fromhex('012f1146954300a9121212111212'))
+    c = n['chains'][0]
+    assert (c['tile'], c['seg'], c['side'], c['no_of_segments']) == (87137, 303, 1, 67), c
+    assert n['exploration_points'] == [(2, 2)] * 3 + [(1, 2)] + [(2, 2)] * 2
+    assert tr.decode_location(b'') is None
+    print('tmc records: OK (vseg_id -> mp0 tile/segment, exception arms, exploration points)')
+
+
 def check_map(path, catalog_offset=None, samples=10):
     cat = pr.read_catalog(path, catalog_offset)
     print(f'{path}: {cat["num_tiles"]} tiles, catalog @ {cat["table_offset"]:#x}')
@@ -350,6 +371,7 @@ def main(argv=None):
     check_conditional_fixture()
     check_traffic_sign_fixture()
     check_fea_fixture()
+    check_tmc_records()
     if args.map:
         check_map(args.map, args.catalog_offset, args.samples)
     return 0
