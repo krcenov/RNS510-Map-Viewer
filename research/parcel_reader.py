@@ -77,7 +77,7 @@ Variable-length records, decoded exactly as `db_upack_segment_data`:
     if bit2: restr_left (u8), restr_right (u8)
     if bit0: left_node  (u16 LE)
     if bit1: right_node (u16 LE)
-    3 bytes: length (u24 LE)
+    3 bytes: length (u24 LE, in feet: / FEET_PER_METRE for metres)
     1 byte: tail, always 0x00 on the reference disc
 
 `hasShape` is the segment's ORDINAL (`seg_index < shape_count`), not a
@@ -153,6 +153,10 @@ LAYER_CATALOGS = {
 }
 
 TABLE_ENTRY = struct.Struct('<IHH')  # offset, decompressed_len, compressed_len
+
+# Segment `length` is in feet (matches the polyline length x 3.2808 on all
+# layers).
+FEET_PER_METRE = 3.28084
 
 
 def u32(x: int) -> int:

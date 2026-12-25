@@ -203,6 +203,10 @@ class RoadGraph:
                     return t2, nid, k
         return None
 
+    def segment(self, tile, seg):
+        """The parcel_reader segment record of mp0 segment (tile, seg)."""
+        return self._tile(tile)[2][seg]
+
     def segment_end_nodes(self, tile, seg):
         """{"left": (tile, node) or None, "right": ...}: the junction node at
         each end of mp0 segment (tile, seg). A border end resolves to its

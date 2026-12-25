@@ -3400,8 +3400,9 @@ class MapData:
         return self._tmc_graph
 
     def junction_roads(self, tile_id, seg):
-        """{"left": [names], "right": [names]}: the eeu.il road names at the
-        junction node of each end of mp0 segment (tile_id, seg) (eeu.il
+        """{"left": [names], "right": [names], "length_m": float}: the eeu.il
+        road names at the junction node of each end of mp0 segment
+        (tile_id, seg), and the segment's stored length (feet on disc) (eeu.il
         entries are tied to junctions by vnodeID = tile << 12 | node). None
         until mp0's tile boxes and the road-name search data are loaded.
         Runs on a worker thread (App._append_junction_row())."""
@@ -3411,7 +3412,7 @@ class MapData:
                 return None
             if self._il is None:
                 self._il = ilr.IntersectionList(self.search_project.il_path)
-            out = {}
+            out = {"length_m": graph.segment(tile_id, seg)["length"] / pr.FEET_PER_METRE}
             for side, node in graph.segment_end_nodes(tile_id, seg).items():
                 names = []
                 if node is not None:
@@ -8713,6 +8714,8 @@ class App:
         def done(result, error):
             if error is not None or not result:
                 return
+            if result.get("length_m") is not None:
+                self.points_text.insert("end", "      length (point #%s): %.0f m\n" % (number, result["length_m"]))
             parts = []
             for side in ("left", "right"):
                 names = [n for n in result.get(side) or () if n != own]
