@@ -794,6 +794,10 @@ SPEED_LIMIT_WIDTHS = (3.0, 2.2, 1.6)
 # Roads with no speed limit in the data, in that mode (muted, thinner).
 SPEED_UNKNOWN_COLOR = "#56636e"
 SPEED_UNKNOWN_WIDTHS = (2.0, 1.4, 1.0)
+# "Turn restrictions" mode: a dot on every junction with at least one
+# banned turn other than a U-turn (parcel restr bytes + turn_res section).
+TURN_BAN_COLOR = "#ff2d55"
+TURN_BAN_DOT_SIZE = 7.0
 # Real eeu.si `divided` -- drawn as two offset parallel lines (a real
 # dual-carriageway look) instead of one, but ONLY for the already-
 # higher-confidence rank>=3 motorway tier (see is_motorway_tier) -- a
@@ -1155,6 +1159,7 @@ class TileSegments(collections.abc.Sequence):
     __slots__ = ("layer", "tile_id", "tile_offset", "tile_declen", "unresolved",
                  "xy", "starts", "left", "right", "seginfo", "road_id", "names",
                  "highway", "speed", "speed_lr", "speed_rl", "speed_conditions",
+                 "ban_from", "ban_to", "ban_side", "ban_multi", "ban_paths",
                  "naming", "block", "_segs", "_base_ranges", "__weakref__")
 
     def __init__(self, layer, tile_id, tile_offset, tile_declen, unresolved, arrays=None,
@@ -1185,6 +1190,15 @@ class TileSegments(collections.abc.Sequence):
         self.speed_rl = arrays.get("speed_rl", none)
         # Conditional limits: {segment index: [record, ...]} (sparse).
         self.speed_conditions = arrays.get("speed_conditions", {})
+        # Banned turns (mcr._kept_turn_bans()): from/to segment, junction end
+        # (of 'to' for simple bans, of 'from' for multi), multi flag, and
+        # the segment paths of the multi ones.
+        empty = np.zeros(0, dtype=np.int64)
+        self.ban_from = arrays.get("ban_from", empty)
+        self.ban_to = arrays.get("ban_to", empty)
+        self.ban_side = arrays.get("ban_side", empty)
+        self.ban_multi = arrays.get("ban_multi", empty)
+        self.ban_paths = arrays.get("ban_paths", [])
         self.naming = None
         self.block = None
         self._segs = None
@@ -1193,6 +1207,37 @@ class TileSegments(collections.abc.Sequence):
     @property
     def tiles(self):
         return (self,)
+
+    def ban_points(self):
+        """Point index (into xy) of each banned turn's junction."""
+        seg = np.where(self.ban_multi == 1, self.ban_from, self.ban_to)
+        st = self.starts
+        return np.where(self.ban_side == 1, st[seg + 1] - 1, st[seg])
+
+    def seg_name(self, i):
+        """Segment i's road name (first named run), or None."""
+        return _name_at_point(self.ranges(i), 0)
+
+    def turn_bans_for(self, i):
+        """Banned turns involving segment i, as short text lines."""
+        out = []
+        label = lambda j: self.seg_name(j) or "segment %d" % j
+        end = lambda side: "left" if side == 0 else "right"
+        paths = iter(self.ban_paths)
+        for f, t, side, multi in zip(self.ban_from.tolist(), self.ban_to.tolist(),
+                                     self.ban_side.tolist(), self.ban_multi.tolist()):
+            if multi:
+                path = next(paths)
+                if i in path:
+                    out.append("no manoeuvre %s" % " -> ".join(label(j) for j in path))
+                continue
+            if f == t == i:
+                out.append("no U-turn at the %s end" % end(side))
+            elif t == i:
+                out.append("no turn onto this road (%s end) from %s" % (end(side), label(f)))
+            elif f == i:
+                out.append("no turn from this road onto %s" % label(t))
+        return out
 
     def __len__(self):
         return len(self.starts) - 1
@@ -1664,6 +1709,7 @@ def _point_info(feat, pt_idx):
         "speed_limit_lr": speed_lr,
         "speed_limit_rl": speed_rl,
         "speed_conditions": conditions,
+        "turn_bans": feat.tile.turn_bans_for(feat.i) if isinstance(feat, Segment) else None,
         "layer": feat.get("layer"),
         "tile_id": feat.get("tile_id"),
         "tile_offset": feat.get("tile_offset"),
@@ -3036,8 +3082,20 @@ class MapData:
             rank = np.fromiter((r.rank for r in recs), dtype=np.int64, count=len(recs))
             divided = np.fromiter((bool(r.divided) for r in recs), dtype=bool, count=len(recs))
             paved = np.fromiter((bool(r.paved) for r in recs), dtype=bool, count=len(recs))
-            cached = self._si_arrays = (recs, rank, divided, paved)
-        return cached[1:]
+            # Direction of travel allowed (eeu.si drivables): drivable_upper
+            # = left node -> right node, driveable_lower = right -> left
+            # (from the turn-ban check, see the wiki's turn-restriction page).
+            l2r = np.fromiter((bool(r.drivable_upper) for r in recs), dtype=bool, count=len(recs))
+            r2l = np.fromiter((bool(r.driveable_lower) for r in recs), dtype=bool, count=len(recs))
+            cached = self._si_arrays = (recs, rank, divided, paved, l2r, r2l)
+        return cached[1:4]
+
+    def si_drivable_arrays(self):
+        """(left->right, right->left) drivable bool arrays by seginfo index,
+        or None until eeu.si is loaded (see si_arrays())."""
+        if self.si_arrays() is None:
+            return None
+        return self._si_arrays[4:6]
 
     def decode_tile(self, layer, tile_id, want_adjacency=False, want_seg_predict=False):
         """Decompress one tile and decode it with the REAL segment/node
@@ -4700,6 +4758,11 @@ class App:
         # Unchecked by default; toggling is a plain redraw.
         self.show_speed_limits_var = tk.BooleanVar(value=False)
 
+        # "Turn restrictions" checkbox: dot every junction that has a banned
+        # turn other than a U-turn (TURN_BAN_COLOR). Unchecked by default;
+        # toggling is a plain redraw.
+        self.show_turn_bans_var = tk.BooleanVar(value=False)
+
         # Last-opened-ISO path (this session), read once at startup from
         # VIEWER_CONFIG_PATH -- see that constant's own comment. None if
         # nothing's been opened yet (or the config file is missing/corrupt).
@@ -4993,6 +5056,16 @@ class App:
                  font=("Segoe UI", 8), padx=3).pack(side="left", padx=1)
         tk.Label(self.speed_legend, text="km/h", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG,
                  font=("Segoe UI", 8)).pack(side="left", padx=(2, 0))
+
+        # ---- "Turn restrictions" checkbox ---- see show_turn_bans_var.
+        self._status_divider(layers_row)
+        self.show_turn_bans_cb = tk.Checkbutton(
+            layers_row, text="Turn restrictions", variable=self.show_turn_bans_var,
+            onvalue=True, offvalue=False, command=self._on_show_turn_bans_changed,
+            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
+            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
+            font=("Segoe UI", 9), highlightthickness=0)
+        self.show_turn_bans_cb.pack(side="left", padx=(10, 0))
 
         # ---- "Show POIs" checkbox (README §10 "v19 -> v20") ----
         # Real POIs (gas stations, hotels, restaurants, airports, ...)
@@ -6511,7 +6584,7 @@ class App:
         main thread only."""
         return (self.connected_roads_var.get(), self.show_junctions_var.get(),
                 self.data is not None and self.data.si_records is not None,
-                self.show_speed_limits_var.get())
+                self.show_speed_limits_var.get(), self.show_turn_bans_var.get())
 
     def _warm_render_plans(self, features, plan_key):
         """Build and cache the tile render plans (_tile_block_plan()) for a
@@ -6603,6 +6676,7 @@ class App:
         still go through _feature_render_plan() one at a time."""
         connected_roads_on, show_junctions = plan_key[0], plan_key[1]
         show_speed = len(plan_key) > 3 and plan_key[3]
+        show_turn_bans = len(plan_key) > 4 and plan_key[4]
         data = self.data
         m = len(tile)
         st = tile.starts
@@ -6743,6 +6817,31 @@ class App:
                 for slot, nodes, a in ((3, tile.left, 0), (4, tile.right, n - 1)):
                     deg = degree(nodes)
                     add(simple & (deg >= 3), slot, np.where(deg >= 5, g_major, g_minor), a, a + 1)
+
+        # "Turn restrictions": one dot per junction with a non-U-turn ban,
+        # ordered with the segment whose end is that junction. A simple ban
+        # into a one-way street against its direction only repeats the
+        # one-way rule, so it is not marked.
+        if show_turn_bans and not tile.unresolved and len(tile.ban_from):
+            real = tile.ban_from != tile.ban_to
+            drv = data.si_drivable_arrays() if data is not None else None
+            if drv is not None and len(drv[0]):
+                l2r_all, r2l_all = drv
+                sidx = tile.seginfo[tile.ban_to]
+                ok = (sidx >= 0) & (sidx < len(l2r_all))
+                safe = np.where(ok, sidx, 0)
+                # entering 'to' at its left end = travelling left -> right
+                can_enter = np.where(tile.ban_side == 0, l2r_all[safe], r2l_all[safe])
+                real &= (tile.ban_multi == 1) | ~ok | can_enter
+            if real.any():
+                pts = tile.ban_points()[real]
+                owner = np.where(tile.ban_multi == 1, tile.ban_from, tile.ban_to)[real]
+                pts, first_k = np.unique(pts, return_index=True)
+                gid = kid((_RK_DOTS, 2, _rgb_key(TURN_BAN_COLOR, TURN_BAN_DOT_SIZE)))
+                e_order.append(owner[first_k] * S + 6)
+                e_gid.append(np.full(len(pts), gid, dtype=np.int64))
+                e_a.append(pts)
+                e_b.append(pts + 1)
 
         # Labels of simple segments: one per named segment.
         l_order = [seg[simple & named] * S]
@@ -7827,13 +7926,18 @@ class App:
         return ", ".join(parts)
 
     def _append_speed_limit_row(self, info):
-        """Panel lines with the picked segment's ADAS speed limit and its
-        conditional limits, if any."""
+        """Panel lines with the picked segment's ADAS speed limit, its
+        conditional limits and its turn restrictions, if any."""
         text = self._format_speed_limit(info)
         if text:
             self.points_text.insert("end", "      speed limit (ADAS): %s\n" % text)
         for c in info.get("speed_conditions") or ():
             self.points_text.insert("end", "      conditional limit: %s\n" % _format_speed_condition(c))
+        bans = info.get("turn_bans") or ()
+        for line in bans[:10]:
+            self.points_text.insert("end", "      turn restriction: %s\n" % line)
+        if len(bans) > 10:
+            self.points_text.insert("end", "      turn restriction: (+%d more)\n" % (len(bans) - 10))
         self.points_text.see("end")
 
     def _append_nearby_streets_row(self, lon, lat):
@@ -8134,6 +8238,13 @@ class App:
             self.speed_legend.pack(side="left", padx=(4, 0), after=self.show_speed_limits_cb)
         else:
             self.speed_legend.pack_forget()
+        if self.data is None or self.center_lon is None:
+            return
+        self._redraw()
+
+    def _on_show_turn_bans_changed(self):
+        """Checkbutton command for "Turn restrictions": a plain redraw (the
+        bans are decoded with every tile)."""
         if self.data is None or self.center_lon is None:
             return
         self._redraw()

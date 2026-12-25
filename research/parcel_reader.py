@@ -265,6 +265,26 @@ def section_offsets(blob: bytes) -> list[tuple[str, int, int]]:
                   key=lambda s: s[1])
 
 
+def section_count(blob: bytes, list_field: str) -> int:
+    """The count (or size) field that follows `list_field` in the header,
+    read directly (cheap check before decoding a section)."""
+    i = _PCL_IDX[list_field] + 1
+    return struct.unpack_from('<H', blob, 2 * i)[0]
+
+
+def section_sizes(blob: bytes, table: Sequence[tuple], indices: Sequence[int]) -> list[int]:
+    """_section_size() for several entries at once (one header scan)."""
+    if len(blob) < PCL_OFFS_SIZE:
+        return [_section_size(blob, table, i) for i in indices]
+    offs = sorted({o for _, o, _ in section_offsets(blob)})
+    out = []
+    for i in indices:
+        off = table[i][0]
+        later = [o for o in offs if o > off]
+        out.append((later[0] if later else len(blob)) - off)
+    return out
+
+
 def _section_size(blob: bytes, table: Sequence[tuple], index: int) -> int:
     """Section end = nearest larger offset among ALL non-empty sections of
     the full header (not just entries 0..16: on mg layers turn restrictions
@@ -690,6 +710,94 @@ def decode_adas_conditions(blob: bytes, adas: list | None = None) -> dict[int, l
         out[rec['seg']] = lst
     if si != len(speeds) or oi != len(oots):
         raise ValueError(f'adas chain: used {si}/{len(speeds)} speed, {oi}/{len(oots)} oot records')
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Turn restrictions
+# ---------------------------------------------------------------------------
+def decode_turn_res(blob: bytes) -> list[dict]:
+    """Decode the `turn_res` section (multi-segment turn restrictions): one
+    little-endian u32 per record, bitfields per eeu.mod:
+
+        bits 0-11  seg_idx    from-segment
+        bit  12    direction  (meaning not established; kept raw)
+        bits 13-15 count      number of arms - 1
+        bits 16-30 arm_no_0..arm_no_4, 3 bits each
+        bit  31    hand       end of the from-segment at the first
+                              junction: 0 left node, 1 right node
+
+    `arms` lists count + 1 slot indices: arms[0] is a slot of the junction
+    at the from-segment's `hand` end, arms[k] a slot of the junction at the
+    far end of the segment reached by arms[k-1] (DBAL check_pos()). The
+    manoeuvre the record describes is banned."""
+    sec = _section_bounds(blob, 'turn_res_list')
+    if sec is None:
+        return []
+    off, cnt, end = sec
+    out = []
+    for k in range(cnt):
+        v = struct.unpack_from('<I', blob, off + 4 * k)[0]
+        n = ((v >> 13) & 7) + 1
+        out.append({'seg': v & 0xFFF, 'direction': (v >> 12) & 1, 'hand': v >> 31,
+                    'arms': [(v >> (16 + 3 * j)) & 7 for j in range(min(n, 5))]})
+    _check_section_end('turn_res', off + 4 * cnt, end, len(blob))
+    return out
+
+
+def banned_turns(parsed: dict, blob: bytes | None = None) -> list[dict]:
+    """Banned manoeuvres of a parsed parcel, as segment paths:
+    [{'kind': 'simple'|'multi', 'segs': [from, to, ...], 'node': first
+    junction node id, 'side': 0|1}]. U-turns (to == from) are included
+    with 'uturn': True. 'side' is the end (0 left, 1 right) at the first
+    junction of the 'to' segment for simple bans, of the 'from' segment
+    for multi ones.
+
+    simple: a segment's restr_left/restr_right byte, bit j set = entering
+    this segment at that end from the junction's slot j is banned (DBAL
+    db_succ_restricted()). multi: decode_turn_res() records (needs `blob`),
+    followed through the junction slot lists. Ends whose node is in another
+    parcel (marker bit set) cannot be resolved locally and are skipped."""
+    segs = parsed['segments']
+    refs = {nd['node']: nd['refs'] for nd in parsed['nodes']}
+    out = []
+    for s in segs:
+        if not s['has_restr']:
+            continue
+        for side, mask in (('left', s['restr_left']), ('right', s['restr_right'])):
+            if not mask or s['marker'] & (1 if side == 'left' else 2):
+                continue
+            node = s[side + '_node']
+            r = refs.get(node, [])
+            for j, (from_seg, _) in enumerate(r):
+                if mask >> j & 1:
+                    out.append({'kind': 'simple', 'segs': [from_seg, s['seg']], 'node': node,
+                                'side': 0 if side == 'left' else 1,
+                                'uturn': from_seg == s['seg']})
+    if blob is not None:
+        for rec in decode_turn_res(blob):
+            if rec['seg'] >= len(segs):
+                continue
+            s = segs[rec['seg']]
+            side = 'right' if rec['hand'] else 'left'
+            if s['marker'] & (2 if rec['hand'] else 1):
+                continue
+            node = first = s[side + '_node']
+            path = [rec['seg']]
+            for a in rec['arms']:
+                r = refs.get(node)
+                if r is None or a >= len(r):
+                    path = None
+                    break
+                nxt, nside = r[a]
+                path.append(nxt)
+                far = 'right' if nside == 'left' else 'left'
+                if segs[nxt]['marker'] & (2 if far == 'right' else 1):
+                    break  # leaves the parcel
+                node = segs[nxt][far + '_node']
+            if path:
+                out.append({'kind': 'multi', 'segs': path, 'node': first,
+                            'side': rec['hand'], 'uturn': path[1] == path[0]})
     return out
 
 

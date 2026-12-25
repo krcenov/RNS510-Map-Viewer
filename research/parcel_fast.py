@@ -85,13 +85,20 @@ def _positions(b, off, size, count, out_lon, out_lat):
 def _kernel(b, pos_off, pos_size, pos_cnt, exc_off, exc_size, exc_cnt,
             seg_off, seg_size, seg_cnt, nodes_off, nodes_size,
             shp_off, shp_cnt):
-    """Returns (ok, seginfo, left, right, starts, pt_lon, pt_lat).
+    """Returns (ok, seginfo, left, right, starts, pt_lon, pt_lat, marker,
+    ban_from, ban_to, ban_side, ns_start, ns_count, slot_seg, slot_side).
 
     `starts` has seg_cnt + 1 entries; segment i's polyline is
-    pt_lon/pt_lat[starts[i]:starts[i+1]] in 1/100000 degree."""
+    pt_lon/pt_lat[starts[i]:starts[i+1]] in 1/100000 degree.
+
+    ban_* are the simple turn bans of parcel_reader.banned_turns(): from
+    segment ban_from[k] into ban_to[k] at its ban_side[k] end (0 left,
+    1 right), same order. ns_start/ns_count index node id -> its slots in
+    slot_seg/slot_side (side 0 left, 1 right; ns_start -1 = no record)."""
     blen = b.shape[0]
     empty_i = np.zeros(0, np.int64)
-    fail = (False, empty_i, empty_i, empty_i, empty_i, empty_i, empty_i)
+    fail = (False, empty_i, empty_i, empty_i, empty_i, empty_i, empty_i, empty_i,
+            empty_i, empty_i, empty_i, empty_i, empty_i, empty_i, empty_i)
     if pos_cnt < 0 or exc_cnt < 0 or seg_cnt < 0 or shp_cnt < 0:
         return fail
 
@@ -110,6 +117,8 @@ def _kernel(b, pos_off, pos_size, pos_cnt, exc_off, exc_size, exc_cnt,
     marker = np.empty(seg_cnt, np.int64)
     left = np.empty(seg_cnt, np.int64)
     right = np.empty(seg_cnt, np.int64)
+    restr_l = np.zeros(seg_cnt, np.int64)
+    restr_r = np.zeros(seg_cnt, np.int64)
     end = seg_off + seg_size
     pos = seg_off
     if pos < 0:
@@ -129,6 +138,8 @@ def _kernel(b, pos_off, pos_size, pos_cnt, exc_off, exc_size, exc_cnt,
         if b0 & 4:
             if pos + 2 > end or pos + 2 > blen:
                 return fail
+            restr_l[s] = b[pos]
+            restr_r[s] = b[pos + 1]
             pos += 2
         lft = 0
         rgt = 0
@@ -160,8 +171,15 @@ def _kernel(b, pos_off, pos_size, pos_cnt, exc_off, exc_size, exc_cnt,
     # -- nodes (parcel_reader.assign_nodes) ---------------------------
     end = nodes_off + nodes_size
     pos = nodes_off
-    if pos < 0:
+    if pos < 0 or nodes_size < 0:
         return fail
+    # A node record takes >= 10 bytes and advances the id by <= 1 per 10.
+    max_nodes = nodes_size // 10 + 2
+    ns_start = np.full(max_nodes, -1, np.int64)
+    ns_count = np.zeros(max_nodes, np.int64)
+    slot_seg = np.empty(nodes_size // 2 + 1, np.int64)
+    slot_side = np.empty(nodes_size // 2 + 1, np.int64)
+    n_slots = 0
     node_id = 0
     while pos < end:
         if pos >= blen:
@@ -184,18 +202,54 @@ def _kernel(b, pos_off, pos_size, pos_cnt, exc_off, exc_size, exc_cnt,
             nslots = count
             step = 10
             delta = 1
+        if node_id >= max_nodes:
+            return fail
+        ns_start[node_id] = n_slots
+        ns_count[node_id] = nslots
         for i in range(nslots):
             sidx = _u16(b, base + 2 * i) & 0x0FFF
             if sidx >= seg_cnt:
                 return fail
-            if (hands >> i) & 1:
+            side = (hands >> i) & 1
+            if side:
                 right[sidx] = node_id
             else:
                 left[sidx] = node_id
+            slot_seg[n_slots] = sidx
+            slot_side[n_slots] = side
+            n_slots += 1
         node_id += delta
         pos += step
     if pos != end:
         return fail
+
+    # -- simple turn bans (parcel_reader.banned_turns, 'simple' part) --
+    n_ban = 0
+    for s in range(seg_cnt):
+        for side in range(2):
+            mask = restr_l[s] if side == 0 else restr_r[s]
+            if mask and not (marker[s] >> side) & 1:
+                node = left[s] if side == 0 else right[s]
+                if node < max_nodes and ns_start[node] >= 0:
+                    for j in range(ns_count[node]):
+                        if (mask >> j) & 1:
+                            n_ban += 1
+    ban_from = np.empty(n_ban, np.int64)
+    ban_to = np.empty(n_ban, np.int64)
+    ban_side = np.empty(n_ban, np.int64)
+    k = 0
+    for s in range(seg_cnt):
+        for side in range(2):
+            mask = restr_l[s] if side == 0 else restr_r[s]
+            if mask and not (marker[s] >> side) & 1:
+                node = left[s] if side == 0 else right[s]
+                if node < max_nodes and ns_start[node] >= 0:
+                    for j in range(ns_count[node]):
+                        if (mask >> j) & 1:
+                            ban_from[k] = slot_seg[ns_start[node] + j]
+                            ban_to[k] = s
+                            ban_side[k] = side
+                            k += 1
 
     # -- shapes (parcel_reader.decode_shapes): validate every bound ---
     sh_a = np.zeros(shp_cnt, np.int64)
@@ -263,7 +317,62 @@ def _kernel(b, pos_off, pos_size, pos_cnt, exc_off, exc_size, exc_cnt,
                 return fail
             pt_lon[q] = p_lon[ri]
             pt_lat[q] = p_lat[ri]
-    return (True, seginfo, left, right, starts, pt_lon, pt_lat)
+    return (True, seginfo, left, right, starts, pt_lon, pt_lat, marker,
+            ban_from, ban_to, ban_side, ns_start, ns_count, slot_seg[:n_slots], slot_side[:n_slots])
+
+
+def _turn_bans(blob, ker):
+    """(from, to, node_side_point, kind, path) arrays for every banned
+    manoeuvre, in parcel_reader.banned_turns() order: the kernel's simple
+    bans, then the decode_turn_res() records followed through the node slot
+    lists. Returned as a dict of int64 arrays plus `paths` (list of segment
+    paths for the 'multi' entries); see decode_arrays()."""
+    (_, _, left, right, _, _, _, marker,
+     ban_from, ban_to, ban_side, ns_start, ns_count, slot_seg, slot_side) = ker
+    seg_cnt = len(left)
+    if not _pr.section_count(blob, "turn_res_list"):
+        return {"from": ban_from, "to": ban_to, "side": ban_side,
+                "multi": np.zeros(len(ban_from), np.int64), "paths": []}
+    mult_from, mult_to, mult_side, paths = [], [], [], []
+    try:
+        recs = _pr.decode_turn_res(blob)
+    except (ValueError, IndexError):
+        recs = []
+    for rec in recs:
+        s = rec["seg"]
+        if s >= seg_cnt:
+            continue
+        hand = rec["hand"]
+        if (int(marker[s]) >> hand) & 1:
+            continue
+        node = int(right[s] if hand else left[s])
+        path = [s]
+        ok = True
+        for a in rec["arms"]:
+            if node >= len(ns_start) or ns_start[node] < 0 or a >= ns_count[node]:
+                ok = False
+                break
+            q = int(ns_start[node]) + a
+            nxt, nside = int(slot_seg[q]), int(slot_side[q])
+            path.append(nxt)
+            far = 1 - nside
+            if (int(marker[nxt]) >> far) & 1:
+                break  # leaves the parcel
+            node = int(right[nxt] if far else left[nxt])
+        if ok:
+            mult_from.append(s)
+            mult_to.append(path[1])
+            mult_side.append(hand)
+            paths.append(path)
+    n_simple = len(ban_from)
+    return {
+        "from": np.concatenate([ban_from, np.array(mult_from, np.int64)]),
+        "to": np.concatenate([ban_to, np.array(mult_to, np.int64)]),
+        # simple: the 'to' segment's end; multi: the 'from' segment's end
+        "side": np.concatenate([ban_side, np.array(mult_side, np.int64)]),
+        "multi": np.concatenate([np.zeros(n_simple, np.int64), np.ones(len(paths), np.int64)]),
+        "paths": paths,
+    }
 
 
 # Packed little-endian address records: only (seg, road_id) are needed.
@@ -301,9 +410,10 @@ def decode_arrays(blob):
     """Fast equivalent of parse_parcel() + build_polylines(), as arrays.
     Returns None if Numba is unavailable or the parcel needs the reference
     decoder; otherwise a tuple
-    (seginfo, left, right, starts, lon_deg, lat_deg, seg_to_road_id):
+    (seginfo, left, right, starts, lon_deg, lat_deg, seg_to_road_id, bans):
     int64 per-segment arrays, `starts` (n_seg + 1) offsets into the
-    float64 point arrays, and the {seg: road_id} dict."""
+    float64 point arrays, the {seg: road_id} dict, and the banned turns
+    (_turn_bans(); same set and order as parcel_reader.banned_turns())."""
     if not HAVE_NUMBA:
         return None
     hdr = _pr.read_header(blob)  # raises exactly like the reference path
@@ -314,17 +424,20 @@ def decode_arrays(blob):
     nodes_off, _ = hdr["nodes"]
     shp_off, shp_cnt = hdr["shapes"]
     b = np.frombuffer(blob, dtype=np.uint8)
-    ok, seginfo, left, right, starts, pt_lon, pt_lat = _kernel(
+    pos_size, exc_size, seg_size, nodes_size = _pr.section_sizes(
+        blob, t, (_pr.TAB_POSITIONS, _pr.TAB_EXC_POSITIONS, _pr.TAB_SEGMENTS, _pr.TAB_NODES))
+    ker = _kernel(
         b,
-        pos_off, _pr._section_size(blob, t, _pr.TAB_POSITIONS), pos_cnt,
-        exc_off, _pr._section_size(blob, t, _pr.TAB_EXC_POSITIONS), exc_cnt,
-        seg_off, _pr._section_size(blob, t, _pr.TAB_SEGMENTS), seg_cnt,
-        nodes_off, _pr._section_size(blob, t, _pr.TAB_NODES),
+        pos_off, pos_size, pos_cnt,
+        exc_off, exc_size, exc_cnt,
+        seg_off, seg_size, seg_cnt,
+        nodes_off, nodes_size,
         shp_off, shp_cnt)
+    ok, seginfo, left, right, starts, pt_lon, pt_lat = ker[:7]
     if not ok:
         return None
     return (seginfo, left, right, starts[:seg_cnt + 1], pt_lon / 1e5, pt_lat / 1e5,
-            _seg_to_road_id(blob, t))
+            _seg_to_road_id(blob, t), _turn_bans(blob, ker))
 
 
 def decode_polylines(blob):
@@ -349,7 +462,7 @@ def decode_polylines(blob):
         exc_off, _pr._section_size(blob, t, _pr.TAB_EXC_POSITIONS), exc_cnt,
         seg_off, _pr._section_size(blob, t, _pr.TAB_SEGMENTS), seg_cnt,
         nodes_off, _pr._section_size(blob, t, _pr.TAB_NODES),
-        shp_off, shp_cnt)
+        shp_off, shp_cnt)[:7]
     if not ok:
         return None
     lons = (pt_lon / 1e5).tolist()

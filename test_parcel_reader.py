@@ -96,6 +96,22 @@ def check_fixture():
     assert sum(1 for r in adas if r['speed_rl'] == 60) == 56
     assert {r['speed_lr'] for r in adas} | {r['speed_rl'] for r in adas} == {None, 40, 60}
 
+    # Turn restrictions: two multi-segment records (turn_res), mirror images
+    # of each other through the short connector segment 128, plus the
+    # segment records' restr_left/restr_right bitmasks (simple bans).
+    tr = pr.decode_turn_res(blob)
+    assert tr == [{'seg': 134, 'direction': 1, 'hand': 1, 'arms': [1, 3]},
+                  {'seg': 306, 'direction': 0, 'hand': 1, 'arms': [0, 3]}], tr
+    bans = pr.banned_turns(p, blob)
+    multi = [b['segs'] for b in bans if b['kind'] == 'multi']
+    assert multi == [[134, 128, 306], [306, 128, 134]], multi
+    simple = [b for b in bans if b['kind'] == 'simple']
+    assert len(simple) == 466 and sum(b['uturn'] for b in simple) == 195, len(simple)
+    refs = {nd['node']: nd['refs'] for nd in p['nodes']}
+    for b in simple:  # every ban is between two roads that really meet there
+        assert b['segs'][0] in [s for s, _ in refs[b['node']]], b
+        assert b['segs'][1] in [s for s, _ in refs[b['node']]], b
+
     # Every node reference points at a real segment; every segment endpoint
     # points at a real position array (main or exc, per its marker).
     for nd in p['nodes']:

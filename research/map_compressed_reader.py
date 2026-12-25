@@ -6246,6 +6246,51 @@ def _adas_speed_limits(blob, seg_ids):
     return full[:, seg_ids], conditions
 
 
+def _kept_turn_bans(bans, kept_seg_ids):
+    """Banned turns (parcel_fast._turn_bans() / parcel_reader.banned_turns()
+    form) re-indexed to kept segment positions, as arrays:
+    "ban_from"/"ban_to" (kept index), "ban_side" (0 left, 1 right: end of
+    the 'to' segment for a simple ban, of the 'from' segment for a multi
+    one, i.e. the junction), "ban_multi" (0/1) and "ban_paths" (kept-index
+    segment paths of the multi entries, in order). Entries touching a
+    dropped segment are dropped."""
+    multi = np.asarray(bans["multi"], dtype=np.int64)
+    n = len(kept_seg_ids)
+    if n and int(kept_seg_ids[-1]) == n - 1 and bool((np.diff(kept_seg_ids) == 1).all()):
+        # Every segment kept (the normal case): indices are unchanged.
+        f = np.asarray(bans["from"], dtype=np.int64)
+        t = np.asarray(bans["to"], dtype=np.int64)
+        ok = (f >= 0) & (f < n) & (t >= 0) & (t < n)
+        paths = [list(p) for p in bans["paths"]]
+        if ok.all() and all(min(p) >= 0 and max(p) < n for p in paths):
+            return {"ban_from": f, "ban_to": t, "ban_side": np.asarray(bans["side"], dtype=np.int64),
+                    "ban_multi": multi, "ban_paths": paths}
+        # otherwise: the general remap below drops the out-of-range entries
+    pos = np.full(int(kept_seg_ids.max()) + 1 if len(kept_seg_ids) else 0, -1, dtype=np.int64)
+    pos[kept_seg_ids] = np.arange(len(kept_seg_ids))
+
+    def remap(a):
+        a = np.asarray(a, dtype=np.int64)
+        ok = (a >= 0) & (a < len(pos))
+        out = np.full(len(a), -1, dtype=np.int64)
+        out[ok] = pos[a[ok]]
+        return out
+
+    f, t = remap(bans["from"]), remap(bans["to"])
+    paths = []
+    keep_path = np.ones(len(f), dtype=bool)
+    mi = np.flatnonzero(multi)
+    for k, path in zip(mi.tolist(), bans["paths"]):
+        p = remap(path)
+        if (p < 0).any():
+            keep_path[k] = False
+        else:
+            paths.append(p.tolist())
+    ok = (f >= 0) & (t >= 0) & keep_path
+    return {"ban_from": f[ok], "ban_to": t[ok], "ban_side": np.asarray(bans["side"], dtype=np.int64)[ok],
+            "ban_multi": multi[ok], "ban_paths": paths}
+
+
 class _LazyAdasConditions(collections.abc.Mapping):
     """{position in seg_ids: [conditional limit, ...]}, decoded from the
     tile on first access (only a picked segment ever needs it, and decoding
@@ -6303,7 +6348,7 @@ def build_tile_arrays_from_parcel(blob):
     Names are not resolved here (the caller maps "road_id" itself)."""
     fast = _pf.decode_arrays(blob)
     if fast is not None:
-        seginfo, left, right, starts, lon, lat, seg_to_road_id = fast
+        seginfo, left, right, starts, lon, lat, seg_to_road_id, bans = fast
         n_seg = len(seginfo)
         seg_ids = np.arange(n_seg, dtype=np.int64)
         road_id = np.full(n_seg, -1, dtype=np.int64)
@@ -6315,6 +6360,17 @@ def build_tile_arrays_from_parcel(blob):
     else:
         parsed = _pr.parse_parcel(blob)
         polylines = _pr.build_polylines(parsed)
+        try:
+            ref = _pr.banned_turns(parsed, blob)
+        except (ValueError, IndexError):  # turn_res unreadable: simple bans only
+            ref = _pr.banned_turns(parsed)
+        bans = {
+            "from": np.array([b["segs"][0] for b in ref], dtype=np.int64),
+            "to": np.array([b["segs"][1] for b in ref], dtype=np.int64),
+            "side": np.array([b["side"] for b in ref], dtype=np.int64),
+            "multi": np.array([b["kind"] == "multi" for b in ref], dtype=np.int64),
+            "paths": [b["segs"] for b in ref if b["kind"] == "multi"],
+        }
         seg_to_road_id = {}
         for key in ("abs", "short", "long"):
             for rec in parsed["addresses"][key]:
@@ -6364,6 +6420,7 @@ def build_tile_arrays_from_parcel(blob):
         "speed_rl": speed[2],
         "speed_conditions": conditions,
     }
+    arrays.update(_kept_turn_bans(bans, seg_ids[keep]))
 
     # node_degree/node_coord in build_tile_features_from_parcel()'s own
     # insertion order: left then right endpoint of each segment in turn.
