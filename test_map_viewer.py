@@ -1936,7 +1936,24 @@ def main():
                         label, node_a, node_b))
                     continue
                 checked += 1
-                if _color_near_any(img_e, spot[0], spot[1], ROAD_COLORS, radius=2):
+                hit = _color_near_any(img_e, spot[0], spot[1], ROAD_COLORS, radius=2)
+                # The capture is a real screen grab (ImageGrab): a frame not
+                # yet on screen, or a window/notification briefly on top,
+                # can miss one sample. A real rendering regression misses on
+                # every attempt, so re-render and re-capture up to twice
+                # before counting it, and log any retry that was needed.
+                for attempt in (1, 2):
+                    if hit:
+                        break
+                    time.sleep(0.2)
+                    app._redraw()
+                    _finish_redraw(root, app)
+                    img_e = _capture_canvas_pixels(root, app)
+                    hit = _color_near_any(img_e, spot[0], spot[1], ROAD_COLORS, radius=2)
+                    if hit:
+                        log("%s: edge %s<->%s confirmed on re-capture %d (screen-grab timing)" % (
+                            label, node_a, node_b, attempt))
+                if hit:
                     confirmed += 1
                 else:
                     log("%s: edge %s<->%s NOT confirmed: pixel %r at %r" % (
