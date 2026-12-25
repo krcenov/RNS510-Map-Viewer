@@ -808,7 +808,9 @@ SIGNPOST_COLOR = "#16c79a"
 SIGNPOST_DOT_SIZE = 6.0
 # "Traffic signs" mode: a dot at the middle of each segment carrying a
 # traffic sign (the record does not store a position along the segment).
-TRAFFIC_SIGN_COLOR = "#ffb300"
+# Vivid magenta: amber vanished on the gold roads, and near-black looked
+# like the dark place-name squares.
+TRAFFIC_SIGN_COLOR = "#d500f9"
 TRAFFIC_SIGN_DOT_SIZE = 6.0
 # signType names, only where the data pins them down (see the wiki's
 # Parcel Traffic Signs page): every overtaking-zone record points at a
