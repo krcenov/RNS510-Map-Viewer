@@ -351,6 +351,32 @@ def check_iof_records():
     print('iof records: OK (15-bit count, type bit)')
 
 
+def check_il_entries():
+    """eeu.il entries (research/il_reader.py): roadID, vnodeID = mp0
+    tile << 12 | node, 3 zero bytes, NUL-terminated name. Uses the real
+    vnodeID of the Hristo Botev / Aleksandar Stamboliyski junction in
+    Sofia (tile 88146, node 216)."""
+    import struct
+    import tempfile
+    import il_reader as il
+    vnode = 88146 << 12 | 216
+    body = b''.join(struct.pack('<II', road, v) + b'\0\0\0' + name + b'\0' for road, v, name in (
+        (1001, vnode, b'BULEVARD HRISTO BOTEV'),
+        (1002, 88146 << 12 | 208, b'ULITSA POZITANO'),
+        (1003, vnode, b'BULEVARD ALEKSANDAR STAMBOLIYSKI')))
+    with tempfile.NamedTemporaryFile(suffix='.il', delete=False) as f:
+        f.write(b'\0' * il.HEADER_SIZE + body)
+    try:
+        lst = il.IntersectionList(f.name)
+        assert len(lst) == 3 and lst.road.tolist() == [1001, 1002, 1003]
+        at = [(road, name) for _, road, name in lst.entries_at(88146, 216)]
+        assert at == [(1001, 'BULEVARD HRISTO BOTEV'), (1003, 'BULEVARD ALEKSANDAR STAMBOLIYSKI')], at
+        assert lst.entries_at(88146, 217) == []
+    finally:
+        os.unlink(f.name)
+    print('il entries: OK (vnodeID -> mp0 junction)')
+
+
 def check_map(path, catalog_offset=None, samples=10):
     cat = pr.read_catalog(path, catalog_offset)
     print(f'{path}: {cat["num_tiles"]} tiles, catalog @ {cat["table_offset"]:#x}')
@@ -389,6 +415,7 @@ def main(argv=None):
     check_fea_fixture()
     check_tmc_records()
     check_iof_records()
+    check_il_entries()
     if args.map:
         check_map(args.map, args.catalog_offset, args.samples)
     return 0

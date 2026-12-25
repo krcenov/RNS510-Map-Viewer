@@ -203,6 +203,21 @@ class RoadGraph:
                     return t2, nid, k
         return None
 
+    def segment_end_nodes(self, tile, seg):
+        """{"left": (tile, node) or None, "right": ...}: the junction node at
+        each end of mp0 segment (tile, seg). A border end resolves to its
+        node in the neighbouring tile."""
+        ends = self._tile(tile)[1]
+        out = {}
+        for side in ("left", "right"):
+            nid = ends.get((seg, side))
+            if nid is not None:
+                out[side] = (tile, nid)
+            else:
+                nxt = self._cross(tile, seg, side)
+                out[side] = (nxt[0], nxt[1]) if nxt else None
+        return out
+
     def walk(self, chain, decisions, used=0):
         """(path, used, status): the chain's [(tile, seg), ...] in travel
         order, the number of decisions consumed so far, and "ok" or the

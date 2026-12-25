@@ -363,6 +363,7 @@ import ctr_reader as ctrr
 import si_reader as sir
 import feature_reader as fear
 import tmc_reader as tmcr
+import il_reader as ilr
 import flat_compressed_reader as fcr
 import iof_reader as iofr
 import poi_db_reader as poidb
@@ -2304,6 +2305,7 @@ class MapData:
         self.tmc_path = None         # rns510_iso.IsoFileRef to eeu.tmc, set by load()
         self._tmc = None             # tmc_reader.TmcFile, opened on first use
         self._tmc_graph = None       # tmc_reader.RoadGraph over eeuz.mp0, built on first use
+        self._il = None              # il_reader.IntersectionList, loaded on first use
         self._tmc_lock = threading.Lock()  # lookups run on a worker thread (App._append_tmc_row())
         self.si_records = None      # list[si_reader.SegInfo], set by load() -- index == a feature's own "seginfo_index"
         self._si_arrays = None      # si_arrays() cache: (si_records, rank, divided, paved)
@@ -3368,12 +3370,24 @@ class MapData:
         tmc = self._tmc_file()
         if tmc is None:
             return [], False
-        bboxes = self.bbox_indexes.get(HEAVY_LAYER)
-        directory = self.directories.get(HEAVY_LAYER)
-        path = self.layer_paths.get(HEAVY_LAYER)
-        if not bboxes or not directory or path is None:
+        graph = self._mp0_graph()
+        if graph is None:
             return tmc.locations_at(tile_id, seg), False
+        try:
+            return tmc.locations_covering(tile_id, seg, graph, graph.tiles_near(tile_id)), True
+        except Exception:
+            return tmc.locations_at(tile_id, seg), False
+
+    def _mp0_graph(self):
+        """Shared tmc_reader.RoadGraph over eeuz.mp0 (node tables of decoded
+        tiles, cached), or None until mp0's directory and tile boxes are
+        loaded. Used for TMC chain walking and junction names."""
         if self._tmc_graph is None:
+            bboxes = self.bbox_indexes.get(HEAVY_LAYER)
+            directory = self.directories.get(HEAVY_LAYER)
+            path = self.layer_paths.get(HEAVY_LAYER)
+            if not bboxes or not directory or path is None:
+                return None
             entries = directory["entries"]
 
             def load(t):
@@ -3383,11 +3397,29 @@ class MapData:
                     return zlib.decompress(f.read(complen))
 
             self._tmc_graph = tmcr.RoadGraph(load, bboxes)
-        graph = self._tmc_graph
-        try:
-            return tmc.locations_covering(tile_id, seg, graph, graph.tiles_near(tile_id)), True
-        except Exception:
-            return tmc.locations_at(tile_id, seg), False
+        return self._tmc_graph
+
+    def junction_roads(self, tile_id, seg):
+        """{"left": [names], "right": [names]}: the eeu.il road names at the
+        junction node of each end of mp0 segment (tile_id, seg) (eeu.il
+        entries are tied to junctions by vnodeID = tile << 12 | node). None
+        until mp0's tile boxes and the road-name search data are loaded.
+        Runs on a worker thread (App._append_junction_row())."""
+        with self._tmc_lock:
+            graph = self._mp0_graph()
+            if graph is None or self.search_project is None:
+                return None
+            if self._il is None:
+                self._il = ilr.IntersectionList(self.search_project.il_path)
+            out = {}
+            for side, node in graph.segment_end_nodes(tile_id, seg).items():
+                names = []
+                if node is not None:
+                    for _, _, name in self._il.entries_at(*node):
+                        if name and name not in names:
+                            names.append(name)
+                out[side] = names
+            return out
 
     def fea_areas_at(self, lon, lat):
         """Descriptions ("park BORISOVA GRADINA", "built-up area SOFIA", ...)
@@ -8380,6 +8412,7 @@ class App:
             self._append_time_restriction_rows(info)
             self._append_area_row(info["lon"], info["lat"])
             self._append_tmc_row(info)
+            self._append_junction_row(info)
             pron_summary = self._append_pronunciation_row(info["layer"], info["tile_id"])
             zone2_summary = self._append_seg_zone2_row(info["layer"], info["tile_id"])
             zone3a_summary = self._append_seg_zone3a_row(info["layer"], info["tile_id"])
@@ -8447,6 +8480,7 @@ class App:
         self._append_area_row(a["lon"], a["lat"])
         self._append_tmc_row(a)
         self._append_tmc_row(b)
+        self._append_junction_row(a)
         self._append_pronunciation_row(a["layer"], a["tile_id"])
         self._append_seg_zone2_row(a["layer"], a["tile_id"])
         self._append_seg_zone3a_row(a["layer"], a["tile_id"])
@@ -8660,6 +8694,33 @@ class App:
             label = "TMC location" if walked else "TMC location starts here"
             self.points_text.insert("end", "      %s (point #%s): %s\n" % (label, number, text))
             self.points_text.see("end")
+
+        BackgroundTask(self.root, lookup, lambda msg: None, done).start()
+
+    def _append_junction_row(self, info):
+        """Panel line naming the roads met at each end of the picked mp0
+        segment (eeu.il entries at the end junctions), e.g. "junctions: left
+        end: VITOSHA; right end: PATRIARH EVTIMIY". Looked up on a worker
+        thread; the clicked road's own name is left out."""
+        if self.data is None or info.get("layer") != HEAVY_LAYER or info.get("seg_index") is None:
+            return
+        data, tile_id, seg, number = self.data, info["tile_id"], info["seg_index"], info.get("number")
+        own = info.get("name")
+
+        def lookup(progress=None):
+            return data.junction_roads(tile_id, seg)
+
+        def done(result, error):
+            if error is not None or not result:
+                return
+            parts = []
+            for side in ("left", "right"):
+                names = [n for n in result.get(side) or () if n != own]
+                if names:
+                    parts.append("%s end: %s" % (side, " / ".join(names[:5])))
+            if parts:
+                self.points_text.insert("end", "      junctions (point #%s): %s\n" % (number, "; ".join(parts)))
+                self.points_text.see("end")
 
         BackgroundTask(self.root, lookup, lambda msg: None, done).start()
 
