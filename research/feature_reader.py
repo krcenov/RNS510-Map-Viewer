@@ -27,7 +27,8 @@ NULL_POINT = -0x8000       # int16 "no point" marker (labelPoint/centrePoint)
 # FeatureDataHeader.category -- selects the attribute layout.
 CAT_LINE, CAT_POLY, CAT_POINT, CAT_ROAD, CAT_LABEL = 1, 2, 4, 8, 16
 
-# FeatureDataHeader.type, named from the features' own names/geography.
+# FeatureDataHeader.type, named from the features' own names/geography and
+# (unnamed 2xx areas) the POI categories that fall inside them.
 FEATURE_TYPES = {
     10: "national/nature park",
     11: "land",
@@ -47,7 +48,16 @@ FEATURE_TYPES = {
     190: "road",
     195: "road number",
     200: "railway",
+    201: "hospital",
+    202: "parking area",
+    203: "parking garage",
     204: "golf course",
+    206: "shopping centre",
+    207: "commercial/industrial area",
+    208: "university/school",
+    210: "sports complex",
+    211: "cemetery",
+    214: "beach",
 }
 
 FeaLayer = collections.namedtuple(
@@ -148,6 +158,24 @@ def split_parts(points):
     return c[keep], parts
 
 
+def polygon_contains(feat, lon, lat):
+    """True if the degree point lies inside any piece of a polygon Feature
+    (even-odd rule per piece)."""
+    for a, b in feat.parts:
+        if b - a < 3:
+            continue
+        x, y = feat.lon[a:b], feat.lat[a:b]
+        if not (x.min() <= lon <= x.max() and y.min() <= lat <= y.max()):
+            continue
+        xj, yj = np.roll(x, 1), np.roll(y, 1)
+        cross = (y > lat) != (yj > lat)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            xint = x + (lat - y) * (xj - x) / (yj - y)
+        if np.count_nonzero(cross & (lon < xint)) % 2:
+            return True
+    return False
+
+
 class FeaFile:
     """Random access to eeuz.fea's per-layer parcel grids. `path` may be a
     filesystem path or an rns510_iso.IsoFileRef."""
@@ -228,6 +256,15 @@ class FeaFile:
             out.append(Feature(cat, typ, style, scale_flags, priority, dimension,
                                split_names(names), lon, lat, parts, label))
         return out
+
+    def areas_at(self, lon, lat, li=0):
+        """Polygon features of layer `li` containing the degree point, in
+        file order."""
+        r = self.cell_range(li, lon, lat, lon, lat)
+        if r is None:
+            return []
+        return [f for f in self.parcel_features(li, r[0], r[1])
+                if f.category == CAT_POLY and polygon_contains(f, lon, lat)]
 
     def features_in_bbox(self, li, lon0, lat0, lon1, lat1):
         """Every feature of every parcel the degree bbox touches."""

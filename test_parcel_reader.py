@@ -295,6 +295,15 @@ def check_fea_fixture():
     assert parts == [(0, 2), (2, 4), (4, 5)], parts
     rail = [f for f in feats if f[1] == 200][0]
     assert len(fr.split_parts(rail[6])[1]) > 1
+    # Point-in-area: Borisova gradina in degrees (layer 0 cell centre
+    # 2330885/4267631, 1 local unit = 1e-5 degree) contains its own middle,
+    # not a point 1 km west of it.
+    coords, parts = fr.split_parts(names['BORISOVA GRADINA'][6])
+    lon = (2330885 + coords[:, 0]) * 1e-5
+    lat = (4267631 + coords[:, 1]) * 1e-5
+    park = fr.Feature(fr.CAT_POLY, 55, 0, 0, 0, 0, [], lon, lat, parts, None)
+    assert fr.polygon_contains(park, 23.343, 42.684)
+    assert not fr.polygon_contains(park, 23.330, 42.684)
     print(f'fea fixture: OK ({len(feats)} features, {types[55]} parks)')
 
 

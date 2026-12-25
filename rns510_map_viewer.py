@@ -820,8 +820,16 @@ AREA_FILLS = {  # type -> fill colour
     10: "#d2e5b2", 12: "#d2e5b2", 14: "#c4dca6",
     55: "#b5d995", 204: "#bfdea2",
     150: "#dcd6e4",
+    201: "#ecd3d3",               # hospital
+    202: "#e0dce4", 203: "#d6d0de",  # parking area / garage
+    206: "#ead7c8",               # shopping centre
+    207: "#e2d6d2",               # commercial / industrial area
+    208: "#ebdfc0",               # university / school
+    210: "#c8e2b4",               # sports complex
+    211: "#c6d2bf",               # cemetery
+    214: "#f2e2a4",               # beach
 }
-AREA_OTHER_FILL = "#e5dccb"   # unnamed 2xx area types
+AREA_OTHER_FILL = "#e5dccb"   # any other area type
 # Paint order inside one level: sea, islands, land cover, then inland water.
 AREA_ORDER = {125: 0, 80: 0, 110: 1, 35: 2, 10: 3, 12: 3, 14: 3, 55: 4, 204: 4,
               150: 5, 90: 7, 95: 7, 75: 8}
@@ -3286,20 +3294,49 @@ class MapData:
             self._language_table = table
         return self._language_table
 
-    def fea_features(self, lon0, lat0, lon1, lat1, max_cells=FEA_MAX_CELLS):
-        """Background-map features (feature_reader.Feature) for a degree
-        bbox, from the finest eeuz.fea layer that covers it in at most
-        `max_cells` parcels; [] if eeuz.fea is unavailable. Parcels are
-        cached (LRU, FEA_PARCEL_CACHE)."""
+    def _fea_file(self):
+        """The opened feature_reader.FeaFile, or None if eeuz.fea is
+        unavailable (opened on first use)."""
         if self.fea_path is None:
-            return []
+            return None
         if self._fea is None:
             try:
                 self._fea = fear.FeaFile(self.fea_path)
             except Exception:
                 self.fea_path = None
-                return []
-        fea = self._fea
+                return None
+        return self._fea
+
+    def fea_areas_at(self, lon, lat):
+        """Descriptions ("park BORISOVA GRADINA", "built-up area SOFIA", ...)
+        of the eeuz.fea areas under a point, topmost first; the plain land
+        layer is left out."""
+        fea = self._fea_file()
+        if fea is None:
+            return []
+        try:
+            feats = fea.areas_at(lon, lat)
+        except (ValueError, zlib.error):
+            return []
+        feats = [f for f in feats if f.type not in AREA_SKIP]
+        feats.sort(key=lambda f: (f.style >= AREA_ON_ISLAND_STYLE,
+                                  AREA_ORDER.get(f.type, AREA_OTHER_ORDER)), reverse=True)
+        out = []
+        for f in feats:
+            kind = fear.FEATURE_TYPES.get(f.type, "area type %d" % f.type)
+            text = "%s %s" % (kind, f.names[0][1]) if f.names else kind
+            if text not in out:
+                out.append(text)
+        return out
+
+    def fea_features(self, lon0, lat0, lon1, lat1, max_cells=FEA_MAX_CELLS):
+        """Background-map features (feature_reader.Feature) for a degree
+        bbox, from the finest eeuz.fea layer that covers it in at most
+        `max_cells` parcels; [] if eeuz.fea is unavailable. Parcels are
+        cached (LRU, FEA_PARCEL_CACHE)."""
+        fea = self._fea_file()
+        if fea is None:
+            return []
         li = fea.layer_for_bbox(lon0, lat0, lon1, lat1, max_cells)
         r = fea.cell_range(li, lon0, lat0, lon1, lat1)
         if r is None:
@@ -8207,6 +8244,7 @@ class App:
             self._append_traffic_sign_rows(info)
             self._append_lane_rows(info)
             self._append_time_restriction_rows(info)
+            self._append_area_row(info["lon"], info["lat"])
             pron_summary = self._append_pronunciation_row(info["layer"], info["tile_id"])
             zone2_summary = self._append_seg_zone2_row(info["layer"], info["tile_id"])
             zone3a_summary = self._append_seg_zone3a_row(info["layer"], info["tile_id"])
@@ -8230,6 +8268,10 @@ class App:
                 self._add_edge_pick(*edge)
                 return
 
+        areas = self.data.fea_areas_at(click_lon, click_lat) if self.show_land_water_var.get() else []
+        if areas:
+            self._set_status("Area at (%.6f, %.6f): %s." % (click_lon, click_lat, "; ".join(areas)))
+            return
         self._set_status(
             "No rendered point or road segment within %dpx of that click -- try clicking closer to a dot "
             "or a connected-roads line." % int(POINT_PICK_RADIUS_PX))
@@ -8267,6 +8309,7 @@ class App:
         self._append_traffic_sign_rows(a)
         self._append_lane_rows(a)
         self._append_time_restriction_rows(a)
+        self._append_area_row(a["lon"], a["lat"])
         self._append_pronunciation_row(a["layer"], a["tile_id"])
         self._append_seg_zone2_row(a["layer"], a["tile_id"])
         self._append_seg_zone3a_row(a["layer"], a["tile_id"])
@@ -8455,6 +8498,16 @@ class App:
             when = _format_times(r["times"]) if r["times"] else "-"
             return "%s %s (traffic type %d)" % (what, when, r["traffic_type"])
         return "restriction class %d, time info #%d" % (r["restclass"], r["time_info_id"])
+
+    def _append_area_row(self, lon, lat):
+        """Panel line naming the eeuz.fea areas (park, lake, built-up area,
+        ...) the picked point lies in, when "Land & water" is on."""
+        if self.data is None or not self.show_land_water_var.get():
+            return
+        areas = self.data.fea_areas_at(lon, lat)
+        if areas:
+            self.points_text.insert("end", "      in area: %s\n" % "; ".join(areas))
+            self.points_text.see("end")
 
     def _append_time_restriction_rows(self, info):
         """Panel lines with the picked segment's time-dependent access
