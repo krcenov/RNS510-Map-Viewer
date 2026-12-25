@@ -800,6 +800,11 @@ SPEED_UNKNOWN_COLOR = "#56636e"
 SPEED_UNKNOWN_WIDTHS = (2.0, 1.4, 1.0)
 # "Turn restrictions" mode: a dot on every junction with at least one
 # banned turn other than a U-turn (parcel restr bytes + turn_res section).
+# Ferry routes (eeu.si class 9 FERRY / 11 RAIL_FERRY, si_reader.ROAD_CLASSES):
+# dashed blue instead of a road line straight across the water.
+FERRY_COLOR = "#1e6fd9"
+FERRY_WIDTH = 1.6
+FERRY_CLASSES = (9, 11)
 TURN_BAN_COLOR = "#ff2d55"
 TURN_BAN_DOT_SIZE = 7.0
 # "Signposts" mode: a dot where a signed road meets the junction its sign
@@ -3209,8 +3214,16 @@ class MapData:
             # (from the turn-ban check, see the wiki's turn-restriction page).
             l2r = np.fromiter((bool(r.drivable_upper) for r in recs), dtype=bool, count=len(recs))
             r2l = np.fromiter((bool(r.driveable_lower) for r in recs), dtype=bool, count=len(recs))
-            cached = self._si_arrays = (recs, rank, divided, paved, l2r, r2l)
+            klass = np.fromiter((r.klass for r in recs), dtype=np.int64, count=len(recs))
+            cached = self._si_arrays = (recs, rank, divided, paved, l2r, r2l, klass)
         return cached[1:4]
+
+    def si_class_array(self):
+        """eeu.si `class` (sir.ROAD_CLASSES) by seginfo index, or None until
+        eeu.si is loaded (see si_arrays())."""
+        if self.si_arrays() is None:
+            return None
+        return self._si_arrays[6]
 
     def language_table(self):
         """{language index: (code, is_phonetic)} from eeu.abc, or {} if it
@@ -6943,7 +6956,16 @@ class App:
                 g[simple & (combo == c)] = kid((_RK_DIVIDED if dv else _RK_EDGES, 0, _rgb_key(*style)))
             add(simple, 0, g, 0, n - 1)
         elif lines_drawn:
-            mw = simple & is_mw
+            # Ferry routes: dashed blue, not styled as a road.
+            klass_all = data.si_class_array() if data is not None else None
+            ferry = np.zeros(m, dtype=bool)
+            if klass_all is not None and len(klass_all):
+                ksafe = np.where(si_ok, tile.seginfo, 0)
+                ferry = simple & si_ok & np.isin(klass_all[ksafe], FERRY_CLASSES)
+                if ferry.any():
+                    add(ferry, 0, kid((_RK_EDGES, 1, _rgb_key(FERRY_COLOR, FERRY_WIDTH))), 0, n - 1)
+            road = simple & ~ferry
+            mw = road & is_mw
             if mw.any():
                 gb = np.where(divided, kid((_RK_DIVIDED, 0, _rgb_key(HIGHWAY_BORDER_COLOR, 4.8))),
                               kid((_RK_EDGES, 0, _rgb_key(HIGHWAY_BORDER_COLOR, 4.8))))
@@ -6951,12 +6973,12 @@ class App:
                               kid((_RK_EDGES, 0, _rgb_key(HIGHWAY_COLOR, 2.2))))
                 add(mw, 0, gb, 0, n - 1)
                 add(mw, 1, gf, 0, n - 1)
-            art = simple & ~is_mw & is_art
+            art = road & ~is_mw & is_art
             if art.any():
                 g = np.where(rank >= 2, kid((_RK_EDGES, 0, _rgb_key(ARTERIAL_COLOR, 2.0))),
                              kid((_RK_EDGES, 0, _rgb_key(SECONDARY_COLOR, 1.6))))
                 add(art, 0, g, 0, n - 1)
-            plain = simple & ~is_mw & ~is_art
+            plain = road & ~is_mw & ~is_art
             if plain.any():
                 g = np.empty(m, dtype=np.int64)
                 for t in (0, 1):
@@ -8137,8 +8159,13 @@ class App:
         return ", ".join(parts)
 
     def _append_speed_limit_row(self, info):
-        """Panel lines with the picked segment's ADAS speed limit, its
-        conditional limits and its turn restrictions, if any."""
+        """Panel lines with the picked segment's road class (eeu.si class,
+        named by si_reader.ROAD_CLASSES), ADAS speed limit, conditional
+        limits and turn restrictions, if any."""
+        klass = info.get("si_class")
+        if klass is not None:
+            self.points_text.insert("end", "      road class: %s (eeu.si class %d)\n" % (
+                sir.ROAD_CLASSES.get(klass, "unnamed").lower().replace("_", " "), klass))
         text = self._format_speed_limit(info)
         if text:
             self.points_text.insert("end", "      speed limit (ADAS): %s\n" % text)

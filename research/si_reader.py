@@ -305,6 +305,17 @@ SegInfo = namedtuple("SegInfo", [
 ])
 
 
+# `class` values, named by the head unit's own RoadClass enum (firmware
+# 1500 A_HDD.frg, vdo/nav/api/shared/types/db/RoadClass; ids read from its
+# <clinit>). 12 occurs on the disc but is that enum's NUM_ROAD_CLASSES
+# sentinel, so it has no name there.
+ROAD_CLASSES = {
+    0: "FREEWAY", 1: "EXPRESSWAY", 2: "ARTERY", 3: "STREET", 4: "FRONTAGE",
+    5: "RAMP", 6: "CONNECTOR", 7: "MISC", 8: "ACCESS", 9: "FERRY",
+    10: "WALKWAY", 11: "RAIL_FERRY",
+}
+
+
 def read_si(path):
     """Decode the whole eeu.si file. Returns a list of `SegInfo`
     namedtuples, one per record, in file order and in eeu.mod's own
