@@ -3766,9 +3766,9 @@ class MapData:
 
     def _ensure_iof_anchor_index(self):
         """Lazily build the small in-memory index of eeu.iof "anchor"
-        records (research/iof_reader.py -- CRACKED: an anchor's `zero4`
-        field is an absolute byte offset into eeu.il, `vb` a count of
-        consecutive eeu.il entries to read from there, together one road's
+        records (research/iof_reader.py -- an anchor's `offset` field is
+        an absolute byte offset into eeu.il, its 15-bit `count` the number
+        of consecutive eeu.il entries to read from there, together one road's
         own "nearby street names" list; only ~0.36% of eeu.rd's 8.8M
         records are anchors). Cheap and one-time: `read_iof_records()`
         vectorizes the whole 52.8MB eeu.iof file with numpy (a few hundred
@@ -3820,7 +3820,7 @@ class MapData:
         distance_m = math.sqrt(float(d2[best_pos])) * rdn.METERS_PER_DEG_LAT
 
         rec = self._iof_records[rd_index]
-        offset, count = int(rec["zero4"]), int(rec["vb"])
+        offset, count = int(rec["offset"]), int(rec["count_and_type"]) & 0x7FFF
         if offset == 0 or count == 0:
             return None  # defensive -- should not happen for a real anchor
 

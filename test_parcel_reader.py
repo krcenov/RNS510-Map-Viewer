@@ -337,6 +337,20 @@ def check_tmc_records():
     print('tmc records: OK (vseg_id -> mp0 tile/segment, exception arms, exploration points)')
 
 
+def check_iof_records():
+    """eeu.iof countAndType (research/iof_reader.py): count = bits 0-14,
+    type = bit 15 of one u16 -- the "0x80" common case is type 1."""
+    import numpy as np
+    import iof_reader as ir
+    raw = bytes.fromhex('000000000580') + bytes.fromhex('a0b10b002c01')
+    recs = np.frombuffer(raw, dtype=ir._IOF_DTYPE)
+    assert ir.record_count(recs).tolist() == [5, 300]
+    assert ir.record_type(recs).tolist() == [1, 0]
+    assert ir.anchor_indices(recs).tolist() == [1]
+    assert int(recs['offset'][1]) == 0x000BB1A0
+    print('iof records: OK (15-bit count, type bit)')
+
+
 def check_map(path, catalog_offset=None, samples=10):
     cat = pr.read_catalog(path, catalog_offset)
     print(f'{path}: {cat["num_tiles"]} tiles, catalog @ {cat["table_offset"]:#x}')
@@ -374,6 +388,7 @@ def main(argv=None):
     check_traffic_sign_fixture()
     check_fea_fixture()
     check_tmc_records()
+    check_iof_records()
     if args.map:
         check_map(args.map, args.catalog_offset, args.samples)
     return 0
