@@ -5112,7 +5112,7 @@ class App:
         # fold-in and jump/search already use, so the visible layers update
         # right away without needing a pan/zoom first.
         layers_row = tk.Frame(search_panel, bg=SEARCH_PANEL_BG)
-        layers_row.pack(fill="x", padx=10, pady=(0, 8))
+        layers_row.pack(fill="x", padx=10, pady=(0, 2))
         tk.Label(layers_row, text="Show layers:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
                  font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
         self._layer_checkbuttons = {}
@@ -5164,17 +5164,25 @@ class App:
             font=("Segoe UI", 9), highlightthickness=0)
         self.show_junctions_cb.pack(side="left", padx=(10, 0))
 
+        # ---- Second row: decoded parcel map data (speed limits, turn
+        # restrictions, signposts, traffic signs). Kept off the "Show
+        # layers" row, which at the default 1150 px window had no room left
+        # (the last checkboxes were cut off, worse with the speed legend).
+        data_row = tk.Frame(search_panel, bg=SEARCH_PANEL_BG)
+        data_row.pack(fill="x", padx=10, pady=(0, 4))
+        tk.Label(data_row, text="Map data:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
+                 font=("Segoe UI", 9)).pack(side="left", padx=(0, 0))
+
         # ---- "Speed limits" checkbox + its color legend (shown only while
         # checked) ---- see show_speed_limits_var's comment in __init__.
-        self._status_divider(layers_row)
         self.show_speed_limits_cb = tk.Checkbutton(
-            layers_row, text="Speed limits", variable=self.show_speed_limits_var,
+            data_row, text="Speed limits", variable=self.show_speed_limits_var,
             onvalue=True, offvalue=False, command=self._on_show_speed_limits_changed,
             bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
             font=("Segoe UI", 9), highlightthickness=0)
         self.show_speed_limits_cb.pack(side="left", padx=(10, 0))
-        self.speed_legend = tk.Frame(layers_row, bg=SEARCH_PANEL_BG)
+        self.speed_legend = tk.Frame(data_row, bg=SEARCH_PANEL_BG)
         for _, color, label in SPEED_LIMIT_BANDS:
             tk.Label(self.speed_legend, text=label, bg=color, fg="#111111",
                      font=("Segoe UI", 8), padx=3).pack(side="left", padx=1)
@@ -5184,9 +5192,9 @@ class App:
                  font=("Segoe UI", 8)).pack(side="left", padx=(2, 0))
 
         # ---- "Turn restrictions" checkbox ---- see show_turn_bans_var.
-        self._status_divider(layers_row)
+        self._status_divider(data_row)
         self.show_turn_bans_cb = tk.Checkbutton(
-            layers_row, text="Turn restrictions", variable=self.show_turn_bans_var,
+            data_row, text="Turn restrictions", variable=self.show_turn_bans_var,
             onvalue=True, offvalue=False, command=self._on_show_turn_bans_changed,
             bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
@@ -5194,9 +5202,9 @@ class App:
         self.show_turn_bans_cb.pack(side="left", padx=(10, 0))
 
         # ---- "Signposts" checkbox ---- see show_signposts_var.
-        self._status_divider(layers_row)
+        self._status_divider(data_row)
         self.show_signposts_cb = tk.Checkbutton(
-            layers_row, text="Signposts", variable=self.show_signposts_var,
+            data_row, text="Signposts", variable=self.show_signposts_var,
             onvalue=True, offvalue=False, command=self._on_show_turn_bans_changed,
             bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
@@ -5204,9 +5212,9 @@ class App:
         self.show_signposts_cb.pack(side="left", padx=(10, 0))
 
         # ---- "Traffic signs" checkbox ---- see show_traffic_signs_var.
-        self._status_divider(layers_row)
+        self._status_divider(data_row)
         self.show_traffic_signs_cb = tk.Checkbutton(
-            layers_row, text="Traffic signs", variable=self.show_traffic_signs_var,
+            data_row, text="Traffic signs", variable=self.show_traffic_signs_var,
             onvalue=True, offvalue=False, command=self._on_show_turn_bans_changed,
             bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
