@@ -948,6 +948,18 @@ ROAD_LABEL_COLOR = "#3a2f18"
 SHIELD_BG_COLOR = (248, 247, 243, 235)
 SHIELD_BORDER_COLOR = (40, 50, 65, 255)
 SHIELD_TEXT_COLOR = (20, 24, 32, 255)
+# eeuz.fea road-number labels DO carry a confirmed route class
+# (feature_reader.ROUTE_CLASSES): E-roads get the green European badge,
+# motorways a blue one; other classes keep the plain badge above.
+# {route class: (background, border, text)}.
+ROUTE_SHIELD_STYLES = {
+    1: ((22, 128, 61, 240), (255, 255, 255, 255), (255, 255, 255, 255)),
+    2: ((38, 86, 170, 240), (255, 255, 255, 255), (255, 255, 255, 255)),
+}
+# Road-number labels from eeuz.fea, best first: by route class (E-road,
+# motorway, ...), then importance group. Shown on top of eeu.rd's shields.
+MAX_FEA_SHIELDS = 30
+FEA_SHIELD_MIN_GAP_PX = 48
 CITY_DOT_COLOR = "#20304a"       # dark navy square markers (photo #4 style, adapted to light bg)
 CITY_LABEL_COLOR = "#141c28"
 MARKER_FILL = "#e8821b"          # orange current-position marker (photos #3/#4)
@@ -6710,6 +6722,30 @@ class App:
                     draw.line(list(zip(xl[a:b], yl[a:b])), fill=color, width=width)
         return img, x0, y0, labels
 
+    def _fea_shield_candidates(self, w, h):
+        """Road-number label candidates from eeuz.fea for the visible view:
+        [(sort key, code, x, y, route class)] in no-pan canvas space, best
+        first (route class, then importance group, then file order)."""
+        if self.data is None or self.data.fea_path is None:
+            return []
+        vb = self._visible_bbox()
+        if vb is None:
+            return []
+        lon_min, lon_max, lat_min, lat_max = vb
+        out = []
+        for f in self.data.fea_features(lon_min, lat_min, lon_max, lat_max):
+            info = fear.route_label_info(f)
+            if info is None or not f.names:
+                continue
+            cls, group, _ = info
+            code = f.names[0][1]
+            xs, ys = self._to_canvas_nopan_vec(f.lon, f.lat)
+            for x, y in zip(xs.tolist(), ys.tolist()):
+                if 10 <= x <= w - 10 and 10 <= y <= h - 10:
+                    out.append(((cls, -group, len(out)), code, x, y, cls))
+        out.sort(key=lambda c: c[0])
+        return out
+
     def _build_label_texture(self, w, h, entries, shields=()):
         """Render every text label this redraw needs (road/city/POI names,
         picked-point numbers) onto ONE transparent RGBA image, for upload
@@ -6742,13 +6778,18 @@ class App:
         draw = ImageDraw.Draw(img)
         if shields:
             shield_font = self._gl_font(8, bold=True)
-            for x, y, text in shields:
+            for shield in shields:
+                # (x, y, text) or (x, y, text, route_class) -- see
+                # ROUTE_SHIELD_STYLES.
+                x, y, text = shield[:3]
+                bg, border, fg = ROUTE_SHIELD_STYLES.get(
+                    shield[3] if len(shield) > 3 else None,
+                    (SHIELD_BG_COLOR, SHIELD_BORDER_COLOR, SHIELD_TEXT_COLOR))
                 tw = draw.textlength(text, font=shield_font)
                 pad_x, pad_y = 4, 3
                 box = (x - tw / 2 - pad_x, y - pad_y - 6, x + tw / 2 + pad_x, y + pad_y + 6)
-                draw.rounded_rectangle(
-                    box, radius=3, fill=SHIELD_BG_COLOR, outline=SHIELD_BORDER_COLOR, width=1)
-                draw.text((x, y), text, fill=SHIELD_TEXT_COLOR, font=shield_font, anchor="mm")
+                draw.rounded_rectangle(box, radius=3, fill=bg, outline=border, width=1)
+                draw.text((x, y), text, fill=fg, font=shield_font, anchor="mm")
         for x, y, text, fill_hex, font, anchor in entries:
             draw.text((x, y), text, fill=fill_hex, font=font, anchor=anchor)
         return img
@@ -7850,6 +7891,29 @@ class App:
                         continue
                     shield_placed.append((code, mx, my))
                     shields.append((mx, my, code))
+
+        # Road-number labels from eeuz.fea (type 195): every point is a
+        # candidate position. Best class first; one per name within
+        # ROUTE_SHIELD_DEDUP_PX, never closer than FEA_SHIELD_MIN_GAP_PX to
+        # another shield, on top of the eeu.rd shields above.
+        try:
+            fea_cands = self._fea_shield_candidates(w, h)
+        except Exception:
+            fea_cands = []
+        fea_added = 0
+        for _, code, sx, sy, cls in fea_cands:
+            if fea_added >= MAX_FEA_SHIELDS:
+                break
+            clash = False
+            for s in shields:
+                d2 = (s[0] - sx) ** 2 + (s[1] - sy) ** 2
+                if d2 < FEA_SHIELD_MIN_GAP_PX ** 2 or (s[2] == code and d2 < ROUTE_SHIELD_DEDUP_PX ** 2):
+                    clash = True
+                    break
+            if clash:
+                continue
+            shields.append((sx, sy, code, cls))
+            fea_added += 1
 
         # POI name labels (README §10 "v19 -> v20"/"v20 -> v21") -- only up
         # to MAX_POI_LABELS of them regardless of how many markers were

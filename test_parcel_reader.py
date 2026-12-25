@@ -301,9 +301,16 @@ def check_fea_fixture():
     coords, parts = fr.split_parts(names['BORISOVA GRADINA'][6])
     lon = (2330885 + coords[:, 0]) * 1e-5
     lat = (4267631 + coords[:, 1]) * 1e-5
-    park = fr.Feature(fr.CAT_POLY, 55, 0, 0, 0, 0, [], lon, lat, parts, None)
+    park = fr.Feature(fr.CAT_POLY, 55, 0, 0, 0, 0, [], lon, lat, parts, None, b'')
     assert fr.polygon_contains(park, 23.343, 42.684)
     assert not fr.polygon_contains(park, 23.330, 42.684)
+    # Road-number label attributes: label_type 137 = motorway (class 2),
+    # importance group 4; byte 3 = eeu.ctr country 19 (Bulgaria).
+    lbl = fr.Feature(fr.CAT_LABEL, 195, 0, 0, 137, 0, [(13, 'A1')], lon[:1], lat[:1],
+                     [(0, 1)], None, bytes([137, 0, 0, 19]))
+    assert fr.route_label_info(lbl) == (2, 4, 19), fr.route_label_info(lbl)
+    assert fr.ROUTE_CLASSES[2] == 'motorway'
+    assert fr.route_label_info(park) is None
     print(f'fea fixture: OK ({len(feats)} features, {types[55]} parks)')
 
 

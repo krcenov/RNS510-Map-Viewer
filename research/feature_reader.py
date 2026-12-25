@@ -65,11 +65,27 @@ FeaLayer = collections.namedtuple(
                 "norm_x norm_y fea_type scales dir_offset")
 
 Feature = collections.namedtuple(
-    "Feature", "category type style scale_flags priority dimension names lon lat parts label")
+    "Feature", "category type style scale_flags priority dimension names lon lat parts label attr")
 Feature.__doc__ = """One decoded feature. `lon`/`lat` are float64 degree arrays
 (one entry per point), `parts` the [(start, stop), ...] index ranges of its
 separate pieces (each a polygon ring or polyline), `label` a (lon, lat)
-tuple or None, `names` a list of (language_index, text)."""
+tuple or None, `names` a list of (language_index, text), `attr` the raw
+attribute bytes."""
+
+# Road-number labels (category 16, type 195): attr = [label_type,
+# rank (bits 0-1), 0, vcountryID (eeu.ctr index)]; label_type bits 2-4 are
+# the route class below, bits 5-7 an importance group (1-4, higher shows
+# on coarser layers). Their points are candidate label positions.
+ROUTE_CLASSES = {1: "E-road", 2: "motorway", 3: "national", 4: "regional", 5: "local"}
+
+
+def route_label_info(feat):
+    """(route_class, importance_group, country_index) of a road-number
+    label Feature, or None for any other feature."""
+    if feat.category != CAT_LABEL or len(feat.attr) < 4:
+        return None
+    t = feat.attr[0]
+    return (t >> 2) & 7, t >> 5, feat.attr[3]
 
 
 def _read(path, offset, length):
@@ -254,7 +270,7 @@ class FeaFile:
                 if x != NULL_POINT and y != NULL_POINT:
                     label = to_deg(x, y)
             out.append(Feature(cat, typ, style, scale_flags, priority, dimension,
-                               split_names(names), lon, lat, parts, label))
+                               split_names(names), lon, lat, parts, label, bytes(att)))
         return out
 
     def areas_at(self, lon, lat, li=0):
