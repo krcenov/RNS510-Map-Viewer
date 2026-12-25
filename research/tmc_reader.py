@@ -117,6 +117,138 @@ def decode_location(blob):
             "chains": chains, "exploration_points": points}
 
 
+def location_decisions(loc):
+    """The junction decisions of a decode_location() result, in order: each
+    exploration-point byte holds two (arm0, then arm1); a trailing 0 pads an
+    odd count. Consumed chain after chain."""
+    return [a for pt in loc["exploration_points"] for a in pt]
+
+
+class RoadGraph:
+    """eeuz.mp0 node graph for walking segment chains. `load_blob(tile)`
+    returns a tile's decompressed parcel; `tile_bboxes` is {tile: (lon_min,
+    lon_max, lat_min, lat_max)} in degrees (used to find the neighbouring
+    tile when a chain crosses a tile border).
+
+    Walking rule: leave the start segment by its right end when `side` is
+    0, by its left end when 1. At a node with two arms continue on the other
+    one; at a node with three or more take the next decision, which is the
+    node slot (0-based) to leave by. A segment crossing a tile border is
+    stored in both tiles: its border end's coordinate is a real node of
+    the neighbouring tile, where the walk continues."""
+
+    def __init__(self, load_blob, tile_bboxes, cache_size=2048):
+        import parcel_reader as pr
+        self._pr = pr
+        self._load = load_blob
+        self._cache = collections.OrderedDict()
+        self._cache_size = cache_size
+        ids = sorted(tile_bboxes)
+        self._ids = np.array(ids, np.int64)
+        self._bb = np.array([tile_bboxes[i] for i in ids], float).reshape(-1, 4)
+
+    def tiles_near(self, tile, margin=0.002):
+        """Tile ids whose box overlaps tile `tile`'s box grown by `margin`
+        degrees (the tile itself included)."""
+        k = int(np.searchsorted(self._ids, tile))
+        if k >= len(self._ids) or self._ids[k] != tile:
+            return [int(tile)]
+        x0, x1, y0, y1 = self._bb[k]
+        bb = self._bb
+        sel = ((bb[:, 0] <= x1 + margin) & (bb[:, 1] >= x0 - margin) &
+               (bb[:, 2] <= y1 + margin) & (bb[:, 3] >= y0 - margin))
+        return self._ids[sel].tolist()
+
+    def _tile(self, t):
+        hit = self._cache.get(t)
+        if hit is not None:
+            self._cache.move_to_end(t)
+            return hit
+        pr = self._pr
+        p = pr.parse_parcel(self._load(t))
+        nodes = {nd["node"]: nd["refs"] for nd in p["nodes"]}
+        ends = {(s, sd): nid for nid, refs in nodes.items() for s, sd in refs}
+        pos = {}
+        for i, q in enumerate(p["positions"]):
+            pos.setdefault(tuple(q), i)
+        hit = (nodes, ends, p["segments"], p["positions"], p["exc_positions"], pos)
+        self._cache[t] = hit
+        if len(self._cache) > self._cache_size:
+            self._cache.popitem(last=False)
+        return hit
+
+    def _end_xy(self, t, seg, side):
+        _, _, segs, positions, exc, _ = self._tile(t)
+        return tuple(self._pr.node_coord(segs[seg], side, positions, exc))
+
+    def _cross(self, t, seg, side):
+        """(tile, node, arriving slot) where a segment leaving tile `t` by
+        its border end continues, or None."""
+        xy = self._end_xy(t, seg, side)
+        back = self._end_xy(t, seg, "left" if side == "right" else "right")
+        lon, lat, tol = xy[0] * 1e-5, xy[1] * 1e-5, 0.002
+        bb = self._bb
+        near = self._ids[(bb[:, 0] - tol <= lon) & (lon <= bb[:, 1] + tol) &
+                         (bb[:, 2] - tol <= lat) & (lat <= bb[:, 3] + tol)]
+        for t2 in near.tolist():
+            if t2 == t:
+                continue
+            nodes, _, segs, positions, exc, pos = self._tile(t2)
+            nid = pos.get(xy)
+            if nid is None or nid not in nodes:
+                continue
+            for k, (s2, sd2) in enumerate(nodes[nid]):
+                other = "left" if sd2 == "right" else "right"
+                if tuple(self._pr.node_coord(segs[s2], other, positions, exc)) == back:
+                    return t2, nid, k
+        return None
+
+    def walk(self, chain, decisions, used=0):
+        """(path, used, status): the chain's [(tile, seg), ...] in travel
+        order, the number of decisions consumed so far, and "ok" or the
+        reason the walk stopped early ("nocross", "deadend", "needpoint",
+        "badchoice")."""
+        t, cur = chain["tile"], chain["seg"]
+        leave = "right" if chain["side"] == 0 else "left"
+        path = [(t, cur)]
+        while len(path) < chain["no_of_segments"]:
+            nodes, ends = self._tile(t)[:2]
+            nid = ends.get((cur, leave))
+            if nid is None:
+                nxt = self._cross(t, cur, leave)
+                if nxt is None:
+                    return path, used, "nocross"
+                t, nid, entry = nxt
+                refs = self._tile(t)[0][nid]
+            else:
+                refs = nodes[nid]
+                entry = refs.index((cur, leave))
+            if len(refs) < 2:
+                return path, used, "deadend"
+            if len(refs) == 2:
+                ex = 1 - entry
+            else:
+                if used >= len(decisions):
+                    return path, used, "needpoint"
+                ex = decisions[used]
+                used += 1
+                if ex >= len(refs) or ex == entry:
+                    return path, used, "badchoice"
+            cur, sd = refs[ex]
+            leave = "right" if sd == "left" else "left"
+            path.append((t, cur))
+        return path, used, "ok"
+
+    def location_paths(self, loc):
+        """[(path, status)] for every chain of a decode_location() result."""
+        decisions = location_decisions(loc)
+        out, used = [], 0
+        for chain in loc["chains"]:
+            path, used, status = self.walk(chain, decisions, used)
+            out.append((path, status))
+        return out
+
+
 def chain_count(chain_bytes):
     """total_no_of_chains of a non-empty location record (byte 0, low nibble)."""
     return chain_bytes[0] & 0x0F
@@ -176,6 +308,34 @@ class TmcFile:
         order = np.argsort(keys, kind="stable")
         self._index = (keys[order], np.concatenate(tabs)[order],
                        np.concatenate(locs).astype(np.int32)[order], np.concatenate(dirs)[order])
+
+    def chains_starting_in(self, tiles):
+        """[(table index, location index, "p"/"n")] of every chain starting
+        in one of `tiles` (each location/direction once)."""
+        if self._index is None:
+            self._build_index()
+        keys, tabs, locs, dirs = self._index
+        out = set()
+        for t in tiles:
+            a, b = np.searchsorted(keys, [int(t) << VSEG_SEG_BITS, (int(t) + 1) << VSEG_SEG_BITS])
+            out.update(zip(tabs[a:b].tolist(), locs[a:b].tolist(), dirs[a:b].tolist()))
+        return [(ti, li, "pn"[d]) for ti, li, d in sorted(out)]
+
+    def locations_covering(self, tile, seg, graph, search_tiles):
+        """[(table code, location number, "p"/"n")] of the locations whose
+        walked chains (RoadGraph `graph`) include mp0 segment (tile, seg).
+        Only chains starting in `search_tiles` are walked."""
+        out = []
+        for ti, li, d in self.chains_starting_in(search_tiles):
+            loc = self.location(ti, li)
+            rec = loc[d]
+            if rec is None:
+                continue
+            for path, _ in graph.location_paths(rec):
+                if (tile, seg) in path:
+                    out.append((loc["table"], loc["number"], d))
+                    break
+        return out
 
     def locations_at(self, tile, seg):
         """[(table code, location number, "p"/"n")] of the chains starting

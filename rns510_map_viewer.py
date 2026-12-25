@@ -338,6 +338,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import tkinter as tk
 import zlib
@@ -2302,6 +2303,8 @@ class MapData:
         self._fea_cache = {}         # {(layer, ix, iy): [Feature]} in LRU order
         self.tmc_path = None         # rns510_iso.IsoFileRef to eeu.tmc, set by load()
         self._tmc = None             # tmc_reader.TmcFile, opened on first use
+        self._tmc_graph = None       # tmc_reader.RoadGraph over eeuz.mp0, built on first use
+        self._tmc_lock = threading.Lock()  # lookups run on a worker thread (App._append_tmc_row())
         self.si_records = None      # list[si_reader.SegInfo], set by load() -- index == a feature's own "seginfo_index"
         self._si_arrays = None      # si_arrays() cache: (si_records, rank, divided, paved)
 
@@ -3331,20 +3334,60 @@ class MapData:
                 return None
         return self._fea
 
-    def tmc_locations_at(self, tile_id, seg):
-        """[(table code, location number, "p"/"n")] of the TMC locations
-        whose segment chains start at eeuz.mp0 segment (tile_id, seg);
-        [] if eeu.tmc is unavailable. The file (25 MB) and its index are
-        loaded on first use (~0.5 s)."""
+    def _tmc_file(self):
+        """The opened tmc_reader.TmcFile, or None if eeu.tmc is unavailable."""
         if self.tmc_path is None:
-            return []
+            return None
         if self._tmc is None:
             try:
                 self._tmc = tmcr.TmcFile(self.tmc_path)
             except Exception:
                 self.tmc_path = None
-                return []
-        return self._tmc.locations_at(tile_id, seg)
+                return None
+        return self._tmc
+
+    def tmc_locations_at(self, tile_id, seg):
+        """[(table code, location number, "p"/"n")] of the TMC locations
+        whose segment chains start at eeuz.mp0 segment (tile_id, seg);
+        [] if eeu.tmc is unavailable. The file (25 MB) and its index are
+        loaded on first use (~0.5 s)."""
+        tmc = self._tmc_file()
+        return tmc.locations_at(tile_id, seg) if tmc is not None else []
+
+    def tmc_locations_covering(self, tile_id, seg):
+        """(locations, walked): the TMC locations whose segment chains pass
+        through eeuz.mp0 segment (tile_id, seg), found by walking every
+        chain that starts in that tile or a touching one
+        (tmc_reader.RoadGraph, ~0.2-0.9 s cold). Falls back to chain
+        starts only (walked False) until mp0's directory and tile boxes
+        are loaded."""
+        with self._tmc_lock:
+            return self._tmc_locations_covering(tile_id, seg)
+
+    def _tmc_locations_covering(self, tile_id, seg):
+        tmc = self._tmc_file()
+        if tmc is None:
+            return [], False
+        bboxes = self.bbox_indexes.get(HEAVY_LAYER)
+        directory = self.directories.get(HEAVY_LAYER)
+        path = self.layer_paths.get(HEAVY_LAYER)
+        if not bboxes or not directory or path is None:
+            return tmc.locations_at(tile_id, seg), False
+        if self._tmc_graph is None:
+            entries = directory["entries"]
+
+            def load(t):
+                offset, _, complen = entries[t]
+                with mcr._open(path) as f:
+                    f.seek(offset)
+                    return zlib.decompress(f.read(complen))
+
+            self._tmc_graph = tmcr.RoadGraph(load, bboxes)
+        graph = self._tmc_graph
+        try:
+            return tmc.locations_covering(tile_id, seg, graph, graph.tiles_near(tile_id)), True
+        except Exception:
+            return tmc.locations_at(tile_id, seg), False
 
     def fea_areas_at(self, lon, lat):
         """Descriptions ("park BORISOVA GRADINA", "built-up area SOFIA", ...)
@@ -8594,20 +8637,31 @@ class App:
         return "restriction class %d, time info #%d" % (r["restclass"], r["time_info_id"])
 
     def _append_tmc_row(self, info):
-        """Panel line with the TMC (ALERT-C) locations whose segment chains
-        start on the picked mp0 segment, e.g. "TMC location: D01 12345
-        (positive direction)"."""
-        if self.data is None or info.get("layer") != "mp0" or info.get("seg_index") is None:
+        """Panel line with the TMC (ALERT-C) locations covering the picked
+        mp0 segment, e.g. "TMC location: 801 3686 (positive direction)"."""
+        if self.data is None or info.get("layer") != HEAVY_LAYER or info.get("seg_index") is None:
             return
-        locs = self.data.tmc_locations_at(info["tile_id"], info["seg_index"])
-        if not locs:
-            return
-        words = {"p": "positive", "n": "negative"}
-        text = "; ".join("%s %d (%s direction)" % (code, num, words[d]) for code, num, d in locs[:6])
-        if len(locs) > 6:
-            text += "; (+%d more)" % (len(locs) - 6)
-        self.points_text.insert("end", "      TMC location starts here: %s\n" % text)
-        self.points_text.see("end")
+        data, tile_id, seg, number = self.data, info["tile_id"], info["seg_index"], info.get("number")
+
+        # Walking the chains takes up to ~1 s on a cold tile cache, so it
+        # runs on a worker thread; the line lands when it finishes, tagged
+        # with its pick number.
+        def lookup(progress=None):
+            return data.tmc_locations_covering(tile_id, seg)
+
+        def done(result, error):
+            if error is not None or not result or not result[0]:
+                return
+            locs, walked = result
+            words = {"p": "positive", "n": "negative"}
+            text = "; ".join("%s %d (%s direction)" % (code, num, words[d]) for code, num, d in locs[:6])
+            if len(locs) > 6:
+                text += "; (+%d more)" % (len(locs) - 6)
+            label = "TMC location" if walked else "TMC location starts here"
+            self.points_text.insert("end", "      %s (point #%s): %s\n" % (label, number, text))
+            self.points_text.see("end")
+
+        BackgroundTask(self.root, lookup, lambda msg: None, done).start()
 
     def _append_area_row(self, lon, lat):
         """Panel line naming the eeuz.fea areas (park, lake, built-up area,

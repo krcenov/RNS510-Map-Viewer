@@ -332,6 +332,8 @@ def check_tmc_records():
     assert (c['tile'], c['seg'], c['side'], c['no_of_segments']) == (87137, 303, 1, 67), c
     assert n['exploration_points'] == [(2, 2)] * 3 + [(1, 2)] + [(2, 2)] * 2
     assert tr.decode_location(b'') is None
+    # Junction decisions: two per exploration-point byte, arm0 then arm1.
+    assert tr.location_decisions(n) == [2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2]
     print('tmc records: OK (vseg_id -> mp0 tile/segment, exception arms, exploration points)')
 
 
