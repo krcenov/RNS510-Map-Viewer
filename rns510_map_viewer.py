@@ -806,6 +806,23 @@ TURN_BAN_DOT_SIZE = 7.0
 # points at (the segment end in the sign's travel direction).
 SIGNPOST_COLOR = "#16c79a"
 SIGNPOST_DOT_SIZE = 6.0
+# "Traffic signs" mode: a dot at the middle of each segment carrying a
+# traffic sign (the record does not store a position along the segment).
+TRAFFIC_SIGN_COLOR = "#ffb300"
+TRAFFIC_SIGN_DOT_SIZE = 6.0
+# signType names, only where the data pins them down (see the wiki's
+# Parcel Traffic Signs page): every overtaking-zone record points at a
+# type 0 or 3 sign; 15/16 sit before roads bending left/right (74%/75%);
+# 17/18 split the same way more weakly and carry lengths ("1KM").
+TRAFFIC_SIGN_TYPES = {
+    0: "no overtaking",
+    3: "no overtaking (variant)",
+    15: "curve to the left",
+    16: "curve to the right",
+    17: "winding road, starting left (likely)",
+    18: "winding road, starting right (likely)",
+}
+TRAFFIC_SIGN_CATEGORIES = {1: "regulatory", 3: "warning"}
 # Real eeu.si `divided` -- drawn as two offset parallel lines (a real
 # dual-carriageway look) instead of one, but ONLY for the already-
 # higher-confidence rank>=3 motorway tier (see is_motorway_tier) -- a
@@ -1168,6 +1185,7 @@ class TileSegments(collections.abc.Sequence):
                  "xy", "starts", "left", "right", "seginfo", "road_id", "names",
                  "highway", "speed", "speed_lr", "speed_rl", "speed_conditions",
                  "ban_from", "ban_to", "ban_side", "ban_multi", "ban_paths", "signposts",
+                 "traffic_signs",
                  "naming", "block", "_segs", "_base_ranges", "__weakref__")
 
     def __init__(self, layer, tile_id, tile_offset, tile_declen, unresolved, arrays=None,
@@ -1209,6 +1227,8 @@ class TileSegments(collections.abc.Sequence):
         self.ban_paths = arrays.get("ban_paths", [])
         # Signposts: {segment index: [record, ...]} (lazy, mcr._signposts()).
         self.signposts = arrays.get("signposts", {})
+        # Traffic signs: {segment index: [record, ...]} (lazy, mcr._traffic_signs()).
+        self.traffic_signs = arrays.get("traffic_signs", {})
         self.naming = None
         self.block = None
         self._segs = None
@@ -1721,6 +1741,7 @@ def _point_info(feat, pt_idx):
         "speed_conditions": conditions,
         "turn_bans": feat.tile.turn_bans_for(feat.i) if isinstance(feat, Segment) else None,
         "signposts": feat.tile.signposts.get(feat.i) if isinstance(feat, Segment) else None,
+        "traffic_signs": feat.tile.traffic_signs.get(feat.i) if isinstance(feat, Segment) else None,
         "layer": feat.get("layer"),
         "tile_id": feat.get("tile_id"),
         "tile_offset": feat.get("tile_offset"),
@@ -4798,6 +4819,10 @@ class App:
         # (SIGNPOST_COLOR). Unchecked by default; toggling is a plain redraw.
         self.show_signposts_var = tk.BooleanVar(value=False)
 
+        # "Traffic signs" checkbox: dot the middle of every segment carrying
+        # a traffic sign (TRAFFIC_SIGN_COLOR). Unchecked by default.
+        self.show_traffic_signs_var = tk.BooleanVar(value=False)
+
         # Last-opened-ISO path (this session), read once at startup from
         # VIEWER_CONFIG_PATH -- see that constant's own comment. None if
         # nothing's been opened yet (or the config file is missing/corrupt).
@@ -5111,6 +5136,16 @@ class App:
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
             font=("Segoe UI", 9), highlightthickness=0)
         self.show_signposts_cb.pack(side="left", padx=(10, 0))
+
+        # ---- "Traffic signs" checkbox ---- see show_traffic_signs_var.
+        self._status_divider(layers_row)
+        self.show_traffic_signs_cb = tk.Checkbutton(
+            layers_row, text="Traffic signs", variable=self.show_traffic_signs_var,
+            onvalue=True, offvalue=False, command=self._on_show_turn_bans_changed,
+            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
+            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
+            font=("Segoe UI", 9), highlightthickness=0)
+        self.show_traffic_signs_cb.pack(side="left", padx=(10, 0))
 
         # ---- "Show POIs" checkbox (README §10 "v19 -> v20") ----
         # Real POIs (gas stations, hotels, restaurants, airports, ...)
@@ -6630,7 +6665,7 @@ class App:
         return (self.connected_roads_var.get(), self.show_junctions_var.get(),
                 self.data is not None and self.data.si_records is not None,
                 self.show_speed_limits_var.get(), self.show_turn_bans_var.get(),
-                self.show_signposts_var.get())
+                self.show_signposts_var.get(), self.show_traffic_signs_var.get())
 
     def _warm_render_plans(self, features, plan_key):
         """Build and cache the tile render plans (_tile_block_plan()) for a
@@ -6724,6 +6759,7 @@ class App:
         show_speed = len(plan_key) > 3 and plan_key[3]
         show_turn_bans = len(plan_key) > 4 and plan_key[4]
         show_signposts = len(plan_key) > 5 and plan_key[5]
+        show_traffic_signs = len(plan_key) > 6 and plan_key[6]
         data = self.data
         m = len(tile)
         st = tile.starts
@@ -6907,6 +6943,18 @@ class App:
                 e_gid.append(np.full(len(arr), gid, dtype=np.int64))
                 e_a.append(arr[:, 1])
                 e_b.append(arr[:, 1] + 1)
+
+        # "Traffic signs": a dot at the middle point of each signed segment.
+        if show_traffic_signs and not tile.unresolved and tile.traffic_signs:
+            ts = np.array(sorted(tile.traffic_signs.keys()), dtype=np.int64)
+            ts = ts[(ts >= 0) & (ts < m)]
+            if len(ts):
+                pts = first[ts] + n[ts] // 2
+                gid = kid((_RK_DOTS, 2, _rgb_key(TRAFFIC_SIGN_COLOR, TRAFFIC_SIGN_DOT_SIZE)))
+                e_order.append(ts * S + 8)
+                e_gid.append(np.full(len(ts), gid, dtype=np.int64))
+                e_a.append(pts)
+                e_b.append(pts + 1)
 
         # Labels of simple segments: one per named segment.
         l_order = [seg[simple & named] * S]
@@ -7836,6 +7884,7 @@ class App:
             self._append_speed_limit_row(info)
             nearby_summary = self._append_nearby_streets_row(info["lon"], info["lat"])
             district_summary = self._append_signpost_rows(info)
+            self._append_traffic_sign_rows(info)
             pron_summary = self._append_pronunciation_row(info["layer"], info["tile_id"])
             zone2_summary = self._append_seg_zone2_row(info["layer"], info["tile_id"])
             zone3a_summary = self._append_seg_zone3a_row(info["layer"], info["tile_id"])
@@ -7893,6 +7942,7 @@ class App:
         self._append_picked_point_row(b)
         self._append_speed_limit_row(a)
         self._append_signpost_rows(a)
+        self._append_traffic_sign_rows(a)
         self._append_pronunciation_row(a["layer"], a["tile_id"])
         self._append_seg_zone2_row(a["layer"], a["tile_id"])
         self._append_seg_zone3a_row(a["layer"], a["tile_id"])
@@ -8047,6 +8097,34 @@ class App:
         extra = ", exit %s" % sign["exit"] if sign["exit"] else ""
         direction = "left->right" if sign["level"] == 1 else "right->left"
         return "%s: %s (%s%s)" % (direction, " / ".join(names) or "-", kind, extra)
+
+    @staticmethod
+    def _format_traffic_sign(sign):
+        """One traffic sign as text, e.g. "left->right: curve to the right,
+        in 100M(ITA)" or "right->left: warning type 14"."""
+        name = TRAFFIC_SIGN_TYPES.get(sign["type"])
+        if name is None:
+            name = "%s type %d" % (TRAFFIC_SIGN_CATEGORIES.get(sign["category"], "category %d" % sign["category"]),
+                                   sign["type"])
+        parts = [name]
+        if sign.get("duration_text"):
+            parts.append("for %s" % sign["duration_text"])
+        if sign.get("prewarning_text"):
+            parts.append("in %s" % sign["prewarning_text"])
+        if sign.get("vehicles"):
+            parts.append("vehicles %d" % sign["vehicles"])
+        direction = {1: "left->right", 2: "right->left"}.get(sign.get("direction"), "both")
+        return "%s: %s" % (direction, ", ".join(parts))
+
+    def _append_traffic_sign_rows(self, info):
+        """Panel lines with the picked segment's traffic signs."""
+        signs = info.get("traffic_signs") or ()
+        for s in signs[:8]:
+            self.points_text.insert("end", "      traffic sign: %s\n" % self._format_traffic_sign(s))
+        if len(signs) > 8:
+            self.points_text.insert("end", "      traffic sign: (+%d more)\n" % (len(signs) - 8))
+        if signs:
+            self.points_text.see("end")
 
     def _append_signpost_rows(self, info):
         """Panel lines with the picked segment's signposts (the parcel's

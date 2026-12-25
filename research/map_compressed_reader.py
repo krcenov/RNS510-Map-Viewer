@@ -6253,6 +6253,25 @@ def _signposts_by_seg(section, cnt):
     return out
 
 
+def _traffic_signs_by_seg(section, cnt):
+    out = {}
+    for r in _pr._traffic_sign_records(section, cnt, True)[0]:
+        out.setdefault(r["seg"], []).append(r)
+    return out
+
+
+def _traffic_signs(blob, seg_ids):
+    """{position in seg_ids: [traffic sign, ...]} from the parcel's
+    `traffic_sign` section (parcel_reader.decode_traffic_signs()), decoded
+    lazily from a copy of just that section; {} if the tile has none."""
+    sec = _pr._section_bounds(blob, "traffic_sign_list")
+    if not sec or not sec[1] or not len(seg_ids):
+        return {}
+    off, cnt, end = sec
+    section = blob[off:end]
+    return _LazySegmentMap(lambda: _traffic_signs_by_seg(section, cnt), seg_ids)
+
+
 def _signposts(blob, seg_ids):
     """{position in seg_ids: [signpost, ...]} from the parcel's `attr`
     section (parcel_reader.decode_signposts_section()), decoded lazily
@@ -6363,7 +6382,8 @@ def build_tile_arrays_from_parcel(blob):
     (0 = none) and "speed_conditions" {kept segment index: [conditional
     limit, ...]} (see _adas_speed_limits()), the banned turns
     ("ban_*", _kept_turn_bans()) and "signposts" {kept segment index:
-    [signpost, ...]} (_signposts(), lazy). node_degree/node_coord are the same dicts
+    [signpost, ...]} (_signposts(), lazy) and "traffic_signs" likewise
+    (_traffic_signs(), lazy). node_degree/node_coord are the same dicts
     build_tile_features_from_parcel() returns, in the same key order.
     Names are not resolved here (the caller maps "road_id" itself)."""
     fast = _pf.decode_arrays(blob)
@@ -6442,6 +6462,7 @@ def build_tile_arrays_from_parcel(blob):
     }
     arrays.update(_kept_turn_bans(bans, seg_ids[keep]))
     arrays["signposts"] = _signposts(blob, seg_ids[keep])
+    arrays["traffic_signs"] = _traffic_signs(blob, seg_ids[keep])
 
     # node_degree/node_coord in build_tile_features_from_parcel()'s own
     # insertion order: left then right endpoint of each segment in turn.

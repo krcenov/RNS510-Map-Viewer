@@ -175,6 +175,36 @@ def check_fixture():
 FIXTURE_COND = os.path.join(HERE, 'test_data', 'mp0_tile_114988.bin')
 
 
+# Third fixture: tile 99549 (central Turkey, 36.41E 39.37N), with traffic
+# signs (curves, winding road, no overtaking) and overtaking zones.
+FIXTURE_SIGNS = os.path.join(HERE, 'test_data', 'mp0_tile_99549.bin')
+
+
+def check_traffic_sign_fixture():
+    blob = open(FIXTURE_SIGNS, 'rb').read()
+    assert len(blob) == 2554, len(blob)
+    h = pr.read_pcl_offs(blob)
+    signs = pr.decode_traffic_signs(blob)
+    assert len(signs) == h['traffic_sign_cnt'] == 18, len(signs)
+    assert all(s['seg'] < h['seg_cnt'] and s['direction'] in (1, 2) for s in signs)
+    types = [s['type'] for s in signs]
+    assert types == [1, 12, 15, 15, 17, 0, 1, 1, 18, 19, 18, 0, 0, 1, 15, 0, 16, 0], types
+    # category follows the type group: overtaking signs 1, warnings 3
+    assert all(s['category'] == (1 if s['type'] in (0, 1) else 3) for s in signs)
+    assert signs[1]['prewarning_text'] == '200M(TUR)' and signs[1]['duration_text'] is None
+    texts = sum(len(s[k]) + 1 for s in signs for k in ('duration_text', 'prewarning_text') if s[k])
+    assert texts == h['traffic_sign_total_text_length'], texts
+    # Every overtaking record points at a "no overtaking" (type 0) sign in
+    # traffic_sign followed by traffic_sign_exc (here one exc sign, index 18).
+    exc = pr.decode_traffic_signs_exc(blob)
+    assert len(exc) == h['traffic_sign_exc_cnt'] == 1 and exc[0]['type'] == 0, exc
+    ov = pr.decode_overtaking(blob)
+    assert len(ov) == h['overtaking_cnt'] == 15, len(ov)
+    allsigns = signs + exc
+    assert all(allsigns[o['sign_index']]['type'] == 0 for o in ov), ov
+    print(f'traffic sign fixture: OK ({len(signs)} signs, {len(ov)} overtaking zone records)')
+
+
 def check_conditional_fixture():
     blob = open(FIXTURE_COND, 'rb').read()
     assert len(blob) == 3516, len(blob)
@@ -234,6 +264,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     check_fixture()
     check_conditional_fixture()
+    check_traffic_sign_fixture()
     if args.map:
         check_map(args.map, args.catalog_offset, args.samples)
     return 0

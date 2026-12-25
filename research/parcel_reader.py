@@ -788,6 +788,91 @@ def split_sign_text(text: str) -> list[list[tuple[int, str]]]:
 
 
 # ---------------------------------------------------------------------------
+# Traffic signs and overtaking zones
+# ---------------------------------------------------------------------------
+def _traffic_sign_records(data: bytes, cnt: int, with_seg: bool, start: int = 0):
+    """Shared record walk for traffic_sign (with_seg) / traffic_sign_exc."""
+    out = []
+    p = start
+    for _ in range(cnt):
+        rec = {}
+        if with_seg:
+            v = data[p] | (data[p + 1] << 8)
+            p += 2
+            rec['seg'] = v & 0xFFF
+            rec['direction'] = (v >> 12) & 3
+        a, b = data[p], data[p + 1]
+        p += 2
+        rec.update(vehicles=a & 0x3F, category=a >> 6, type=b & 0x1F,
+                   duration_text=None, prewarning_text=None)
+        for key, flag in (('duration_text', b & 0x20), ('prewarning_text', b & 0x40)):
+            if flag:
+                z = data.index(b'\0', p)
+                rec[key] = data[p:z].decode('latin-1')
+                p = z + 1
+        out.append(rec)
+    return out, p
+
+
+def decode_traffic_signs(blob: bytes) -> list[dict]:
+    """Decode the `traffic_sign` section (eeu.mod field names):
+
+        u16 segIDXAndDirection  bits0-11 segIDX, bits12-13 direction
+                                (1 left->right, 2 right->left)
+        u8  vehiclesAndCategory bits0-5 applicableVehicles, bits6-7 category
+        u8  signTypeAndTexts    bits0-4 signType, bit5 durationText present,
+                                bit6 preWarningText present
+        [durationText NUL]      e.g. '2KM(GER)'  (extent of the sign)
+        [preWarningText NUL]    e.g. '200M(GER)' (distance ahead)
+
+    Raises ValueError if the records do not fill the section exactly."""
+    sec = _section_bounds(blob, 'traffic_sign_list')
+    if sec is None:
+        return []
+    off, cnt, end = sec
+    try:
+        out, p = _traffic_sign_records(blob, cnt, True, off)
+    except (IndexError, ValueError) as e:
+        raise ValueError(f'traffic_sign: overruns the section ({e})')
+    _check_section_end('traffic_sign', p, end, len(blob))
+    return out
+
+
+def decode_traffic_signs_exc(blob: bytes) -> list[dict]:
+    """Decode the `traffic_sign_exc` section: the same records without the
+    segment field. Overtaking zones index into traffic_sign followed by
+    these (decode_overtaking())."""
+    sec = _section_bounds(blob, 'traffic_sign_exc_list')
+    if sec is None:
+        return []
+    off, cnt, end = sec
+    try:
+        out, p = _traffic_sign_records(blob, cnt, False, off)
+    except (IndexError, ValueError) as e:
+        raise ValueError(f'traffic_sign_exc: overruns the section ({e})')
+    _check_section_end('traffic_sign_exc', p, end, len(blob))
+    return out
+
+
+def decode_overtaking(blob: bytes) -> list[dict]:
+    """Decode the `overtaking` section: 3-byte LE bitfields
+    (DBOvertakingBitfield) -- bits0-11 segIDX, bit12 sideUpper, bit13
+    isFirstSegment, bits14-23 trafficSignIdx (index into
+    decode_traffic_signs() + decode_traffic_signs_exc())."""
+    sec = _section_bounds(blob, 'overtaking_list')
+    if sec is None:
+        return []
+    off, cnt, end = sec
+    out = []
+    for k in range(cnt):
+        o = off + 3 * k
+        v = blob[o] | (blob[o + 1] << 8) | (blob[o + 2] << 16)
+        out.append({'seg': v & 0xFFF, 'side_upper': (v >> 12) & 1,
+                    'first': (v >> 13) & 1, 'sign_index': v >> 14})
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Turn restrictions
 # ---------------------------------------------------------------------------
 def decode_turn_res(blob: bytes) -> list[dict]:
