@@ -6272,6 +6272,47 @@ def _traffic_signs(blob, seg_ids):
     return _LazySegmentMap(lambda: _traffic_signs_by_seg(section, cnt), seg_ids)
 
 
+def _lanes_by_seg(secs, nodes):
+    """{segment: {"lanes": [...], "connections": [...]}} with each
+    connection's arms resolved to {"arm", "arm2", "exit_seg"} via the
+    junction's slot list (exit_seg None at a junction in another parcel)."""
+    lanes, conns = _pr.decode_lanes_from(secs)
+    slots = _pr.node_slots(nodes[0]) if nodes else {}
+    out = {s: {"lanes": v, "connections": []} for s, v in lanes.items()}
+    for c in conns:
+        seg, side = c["seg"], "right" if c["hand"] else "left"
+        node = nodes[1][seg][1 if c["hand"] else 0] if nodes and seg < len(nodes[1]) else None
+        external = bool(nodes and seg < len(nodes[1]) and nodes[1][seg][2] & (2 if c["hand"] else 1))
+        r = [] if external or node is None else slots.get(node, [])
+        arms = [{"arm": a1, "arm2": a2, "exit_seg": r[a1 - 1][0] if 1 <= a1 <= len(r) else None}
+                for a1, a2 in c["arms"]]
+        out.setdefault(seg, {"lanes": [], "connections": []})["connections"].append(
+            dict(c, end=side, arms=arms))
+    return out
+
+
+def _lanes(blob, seg_ids, left, right, marker):
+    """{position in seg_ids: {"lanes", "connections"}} from the parcel's
+    five lane sections (parcel_reader.decode_lanes_from()), decoded lazily
+    from copies of just those sections plus the nodes section; {} if the
+    tile has no lanes. left/right/marker are per raw segment index."""
+    secs = _pr.lane_sections(blob)
+    if not secs or not len(seg_ids):
+        return {}
+    hdr = _pr.read_header(blob)
+    n_off, _ = hdr["nodes"]
+    n_size = _pr._section_size(blob, hdr["table"], _pr.TAB_NODES)
+    node_bytes = blob[n_off:n_off + n_size] if marker is not None else None
+
+    def decode():
+        nodes = None
+        if node_bytes is not None:
+            nodes = (node_bytes, list(zip(left.tolist(), right.tolist(), marker.tolist())))
+        return _lanes_by_seg(secs, nodes)
+
+    return _LazySegmentMap(decode, seg_ids)
+
+
 def _signposts(blob, seg_ids):
     """{position in seg_ids: [signpost, ...]} from the parcel's `attr`
     section (parcel_reader.decode_signposts_section()), decoded lazily
@@ -6383,7 +6424,7 @@ def build_tile_arrays_from_parcel(blob):
     limit, ...]} (see _adas_speed_limits()), the banned turns
     ("ban_*", _kept_turn_bans()) and "signposts" {kept segment index:
     [signpost, ...]} (_signposts(), lazy) and "traffic_signs" likewise
-    (_traffic_signs(), lazy). node_degree/node_coord are the same dicts
+    (_traffic_signs(), lazy) and "lanes" (_lanes(), lazy). node_degree/node_coord are the same dicts
     build_tile_features_from_parcel() returns, in the same key order.
     Names are not resolved here (the caller maps "road_id" itself)."""
     fast = _pf.decode_arrays(blob)
@@ -6410,6 +6451,7 @@ def build_tile_arrays_from_parcel(blob):
             "side": np.array([b["side"] for b in ref], dtype=np.int64),
             "multi": np.array([b["kind"] == "multi" for b in ref], dtype=np.int64),
             "paths": [b["segs"] for b in ref if b["kind"] == "multi"],
+            "marker": np.array([s["marker"] for s in parsed["segments"]], dtype=np.int64),
         }
         seg_to_road_id = {}
         for key in ("abs", "short", "long"):
@@ -6446,6 +6488,15 @@ def build_tile_arrays_from_parcel(blob):
         xy = np.empty((total, 2), dtype=np.float64)
         xy[:, 0] = lon[src]
         xy[:, 1] = lat[src]
+    lanes = {}
+    if len(seg_ids) and _pr.section_count(blob, "lane_offs_list"):
+        # per raw segment index (seg_ids give each polyline's raw index)
+        raw_n = int(seg_ids.max()) + 1
+        raw_left = np.zeros(raw_n, dtype=np.int64); raw_left[seg_ids] = left
+        raw_right = np.zeros(raw_n, dtype=np.int64); raw_right[seg_ids] = right
+        marker = bans.get("marker")
+        lanes = _lanes(blob, seg_ids[keep], raw_left, raw_right,
+                       marker if marker is not None and len(marker) >= raw_n else None)
     left, right = left[keep], right[keep]
     speed, conditions = _adas_speed_limits(blob, seg_ids[keep])
     arrays = {
@@ -6463,6 +6514,7 @@ def build_tile_arrays_from_parcel(blob):
     arrays.update(_kept_turn_bans(bans, seg_ids[keep]))
     arrays["signposts"] = _signposts(blob, seg_ids[keep])
     arrays["traffic_signs"] = _traffic_signs(blob, seg_ids[keep])
+    arrays["lanes"] = lanes
 
     # node_degree/node_coord in build_tile_features_from_parcel()'s own
     # insertion order: left then right endpoint of each segment in turn.

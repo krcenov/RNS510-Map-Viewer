@@ -332,7 +332,7 @@ def _turn_bans(blob, ker):
     seg_cnt = len(left)
     if not _pr.section_count(blob, "turn_res_list"):
         return {"from": ban_from, "to": ban_to, "side": ban_side,
-                "multi": np.zeros(len(ban_from), np.int64), "paths": []}
+                "multi": np.zeros(len(ban_from), np.int64), "paths": [], "marker": marker}
     mult_from, mult_to, mult_side, paths = [], [], [], []
     try:
         recs = _pr.decode_turn_res(blob)
@@ -372,6 +372,7 @@ def _turn_bans(blob, ker):
         "side": np.concatenate([ban_side, np.array(mult_side, np.int64)]),
         "multi": np.concatenate([np.zeros(n_simple, np.int64), np.ones(len(paths), np.int64)]),
         "paths": paths,
+        "marker": marker,   # per segment: bit0/bit1 = left/right end in another parcel
     }
 
 

@@ -873,6 +873,113 @@ def decode_overtaking(blob: bytes) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Lanes
+# ---------------------------------------------------------------------------
+LANE_SECTIONS = ('lane_offs_list', 'lane_list', 'lane_conn_list', 'lane_pair_list', 'lane_arm_list')
+# Arrow bits, clockwise from straight on (bits 0, 1, 2, 6, 7 checked against
+# turn angles; 3-5 are rare). 0xFF = no arrow marked.
+LANE_ARROWS = ('straight', 'slight right', 'right', 'sharp right', 'u-turn',
+               'sharp left', 'left', 'slight left')
+LANE_NO_ARROW = 0xFF
+
+
+def lane_sections(blob: bytes):
+    """{name: (bytes, count)} for the five lane sections, or None if the
+    parcel has no lane_offs records."""
+    if len(blob) < PCL_OFFS_SIZE or not section_count(blob, 'lane_offs_list'):
+        return None
+    secs = section_offsets(blob)  # one header scan for all five
+    bounds = {}
+    for i, (name, off, cnt) in enumerate(secs):
+        bounds[name] = (off, cnt, secs[i + 1][1] if i + 1 < len(secs) else len(blob))
+    out = {}
+    for name in LANE_SECTIONS:
+        b = bounds.get(name)
+        out[name] = (blob[b[0]:b[2]], b[1]) if b else (b'', 0)
+    return out if out['lane_offs_list'][1] else None
+
+
+def decode_lanes_from(secs: dict) -> tuple[dict, list]:
+    """Decode lane_sections() output into (lanes_by_seg, connections).
+
+    lane_offs: u16 segIDX, u16 offset -- a BYTE offset into `lane`; a
+               segment's lanes run to the next record's offset.
+    lane (3-byte LE bitfield): bits0-2 direction_of_traffic_flow (2 = left
+               node -> right node, 3 = right -> left), bits3-5
+               lane_divider_type, bits6-7 exit_entrance_lane, bits8-17
+               arrow_direction (LANE_ARROWS bits), bits18-21 lane_use_2.
+    lane_conn (7 bytes): 3-byte LE bitfield (bits0-11 seg_idx, bit12 hand
+               = junction end: 0 left, 1 right, bits13-17 turn_direction),
+               u16 pair_offset, u16 arm_offset -- index ranges into
+               lane_pair / lane_arm, running to the next record's offsets.
+    lane_pair (1 byte): lane_from (low nibble), lane_to (high), 1-based.
+    lane_arm (1 byte): arm1 (low nibble) = 1-based slot of the exit road
+               at that junction, arm2 (high), 15 = none.
+
+    Raises ValueError on inconsistent offsets."""
+    offs_b, n_offs = secs['lane_offs_list']
+    lane_b, n_lane = secs['lane_list']
+    conn_b, n_conn = secs['lane_conn_list']
+    pair_b, n_pair = secs['lane_pair_list']
+    arm_b, n_arm = secs['lane_arm_list']
+    offs = [struct.unpack_from('<HH', offs_b, 4 * k) for k in range(n_offs)]
+    lanes = {}
+    for k, (seg, off) in enumerate(offs):
+        nxt = offs[k + 1][1] if k + 1 < n_offs else 3 * n_lane
+        if nxt <= off or (nxt - off) % 3 or nxt > 3 * n_lane:
+            raise ValueError(f'lane_offs: bad span {off}..{nxt} for segment {seg}')
+        out = []
+        for p in range(off, nxt, 3):
+            v = lane_b[p] | (lane_b[p + 1] << 8) | (lane_b[p + 2] << 16)
+            out.append({'flow': v & 7, 'divider': (v >> 3) & 7, 'exit_entrance': (v >> 6) & 3,
+                        'arrows': (v >> 8) & 0x3FF, 'use': (v >> 18) & 0xF})
+        lanes[seg] = out
+    conns = []
+    for k in range(n_conn):
+        o = 7 * k
+        d = conn_b[o] | (conn_b[o + 1] << 8) | (conn_b[o + 2] << 16)
+        po, ao = struct.unpack_from('<HH', conn_b, o + 3)
+        pe = struct.unpack_from('<H', conn_b, o + 10)[0] if k + 1 < n_conn else n_pair
+        ae = struct.unpack_from('<H', conn_b, o + 12)[0] if k + 1 < n_conn else n_arm
+        if pe < po or ae < ao or pe > n_pair or ae > n_arm:
+            raise ValueError(f'lane_conn {k}: bad pair/arm range')
+        conns.append({'seg': d & 0xFFF, 'hand': (d >> 12) & 1, 'turn_direction': (d >> 13) & 0x1F,
+                      'pairs': [(pair_b[q] & 15, pair_b[q] >> 4) for q in range(po, pe)],
+                      'arms': [(arm_b[q] & 15, arm_b[q] >> 4) for q in range(ao, ae)]})
+    return lanes, conns
+
+
+def node_slots(data: bytes) -> dict[int, list[tuple[int, str]]]:
+    """{node id: [(segment, 'left'|'right'), ...]} from the bytes of a
+    `nodes` section alone (assign_nodes()' walk, without segments). Used to
+    resolve lane-connection and turn-ban arm numbers to roads."""
+    out = {}
+    pos = 0
+    node_id = 0
+    end = len(data)
+    while pos + 10 <= end:
+        info0 = data[pos]
+        count = info0 & 0x0F
+        if count > 4:
+            if pos + 20 > end:
+                break
+            hands, base, step, delta = data[pos + 1], pos + 4, 20, 2
+        else:
+            hands, base, step, delta = info0 >> 4, pos + 2, 10, 1
+        out[node_id] = [(struct.unpack_from('<H', data, base + 2 * i)[0] & 0x0FFF,
+                         'right' if (hands >> i) & 1 else 'left') for i in range(min(count, 8))]
+        node_id += delta
+        pos += step
+    return out
+
+
+def decode_lanes(blob: bytes) -> tuple[dict, list]:
+    """decode_lanes_from() for a whole parcel ({} / [] if it has no lanes)."""
+    secs = lane_sections(blob)
+    return decode_lanes_from(secs) if secs else ({}, [])
+
+
+# ---------------------------------------------------------------------------
 # Turn restrictions
 # ---------------------------------------------------------------------------
 def decode_turn_res(blob: bytes) -> list[dict]:

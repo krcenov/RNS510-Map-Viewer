@@ -1185,7 +1185,7 @@ class TileSegments(collections.abc.Sequence):
                  "xy", "starts", "left", "right", "seginfo", "road_id", "names",
                  "highway", "speed", "speed_lr", "speed_rl", "speed_conditions",
                  "ban_from", "ban_to", "ban_side", "ban_multi", "ban_paths", "signposts",
-                 "traffic_signs",
+                 "traffic_signs", "lanes",
                  "naming", "block", "_segs", "_base_ranges", "__weakref__")
 
     def __init__(self, layer, tile_id, tile_offset, tile_declen, unresolved, arrays=None,
@@ -1229,6 +1229,8 @@ class TileSegments(collections.abc.Sequence):
         self.signposts = arrays.get("signposts", {})
         # Traffic signs: {segment index: [record, ...]} (lazy, mcr._traffic_signs()).
         self.traffic_signs = arrays.get("traffic_signs", {})
+        # Lanes: {segment index: {"lanes", "connections"}} (lazy, mcr._lanes()).
+        self.lanes = arrays.get("lanes", {})
         self.naming = None
         self.block = None
         self._segs = None
@@ -1341,6 +1343,43 @@ _SEG_GETTERS = {
     "tile_declen": lambda t, i: t.tile_declen,
     "topology_unresolved": lambda t, i: t.unresolved,
 }
+
+
+def _lane_arrows(mask):
+    """A lane's arrow bitmask as text: "straight+right", "-" if none."""
+    if mask == pr.LANE_NO_ARROW:
+        return "-"
+    names = [pr.LANE_ARROWS[b] for b in range(8) if mask >> b & 1]
+    names += ["bit%d" % b for b in (8, 9) if mask >> b & 1]
+    return "+".join(names) or "?"
+
+
+def _lane_lines(tile, i):
+    """Text lines describing segment i's lanes and lane connections, from
+    the parcel lane sections (empty list if it has none)."""
+    rec = tile.lanes.get(i) if tile.lanes else None
+    if not rec:
+        return []
+    lines = []
+    by_flow = {}
+    for lane in rec["lanes"]:
+        by_flow.setdefault(lane["flow"], []).append(lane)
+    for flow, lanes in sorted(by_flow.items()):
+        direction = {2: "left->right", 3: "right->left"}.get(flow, "flow %d" % flow)
+        lines.append("lanes %s: %s" % (direction, " ".join("[%s]" % _lane_arrows(l["arrows"]) for l in lanes)))
+    for c in rec["connections"]:
+        targets = []
+        for a in c["arms"]:
+            j = a["exit_seg"]
+            if j is not None and 0 <= j < len(tile):
+                targets.append(tile.seg_name(j) or "segment %d" % j)
+            elif a["arm"] != 15:
+                targets.append("arm %d" % a["arm"])
+        lanes_used = sorted({f for f, _ in c["pairs"]})
+        lines.append("at the %s end: lane%s %s -> %s" % (
+            c["end"], "s" if len(lanes_used) != 1 else "", ",".join(map(str, lanes_used)) or "-",
+            " -> ".join(targets) or "?"))
+    return lines
 
 
 def _speed_limits(feat):
@@ -1742,6 +1781,7 @@ def _point_info(feat, pt_idx):
         "turn_bans": feat.tile.turn_bans_for(feat.i) if isinstance(feat, Segment) else None,
         "signposts": feat.tile.signposts.get(feat.i) if isinstance(feat, Segment) else None,
         "traffic_signs": feat.tile.traffic_signs.get(feat.i) if isinstance(feat, Segment) else None,
+        "lanes": _lane_lines(feat.tile, feat.i) if isinstance(feat, Segment) else None,
         "layer": feat.get("layer"),
         "tile_id": feat.get("tile_id"),
         "tile_offset": feat.get("tile_offset"),
@@ -7885,6 +7925,7 @@ class App:
             nearby_summary = self._append_nearby_streets_row(info["lon"], info["lat"])
             district_summary = self._append_signpost_rows(info)
             self._append_traffic_sign_rows(info)
+            self._append_lane_rows(info)
             pron_summary = self._append_pronunciation_row(info["layer"], info["tile_id"])
             zone2_summary = self._append_seg_zone2_row(info["layer"], info["tile_id"])
             zone3a_summary = self._append_seg_zone3a_row(info["layer"], info["tile_id"])
@@ -7943,6 +7984,7 @@ class App:
         self._append_speed_limit_row(a)
         self._append_signpost_rows(a)
         self._append_traffic_sign_rows(a)
+        self._append_lane_rows(a)
         self._append_pronunciation_row(a["layer"], a["tile_id"])
         self._append_seg_zone2_row(a["layer"], a["tile_id"])
         self._append_seg_zone3a_row(a["layer"], a["tile_id"])
@@ -8115,6 +8157,17 @@ class App:
             parts.append("vehicles %d" % sign["vehicles"])
         direction = {1: "left->right", 2: "right->left"}.get(sign.get("direction"), "both")
         return "%s: %s" % (direction, ", ".join(parts))
+
+    def _append_lane_rows(self, info):
+        """Panel lines with the picked segment's lanes (arrows per travel
+        direction) and lane connections at its junctions."""
+        lines = info.get("lanes") or ()
+        for line in lines[:12]:
+            self.points_text.insert("end", "      %s\n" % line)
+        if len(lines) > 12:
+            self.points_text.insert("end", "      (+%d more lane lines)\n" % (len(lines) - 12))
+        if lines:
+            self.points_text.see("end")
 
     def _append_traffic_sign_rows(self, info):
         """Panel lines with the picked segment's traffic signs."""

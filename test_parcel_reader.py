@@ -123,6 +123,27 @@ def check_fixture():
     assert pr.split_sign_text(first['text'])[0] == [(67, 'SOFIYSKAYA NABEREZHNAYA'),
                                                    (66, 'СОФИЙСКАЯ НАБЕРЕЖНАЯ')], first['text']
 
+    # Lanes: lane_offs offsets are byte offsets into `lane` (3 bytes per
+    # lane); connections point at real junction slots (1-based arms).
+    lanes, conns = pr.decode_lanes(blob)
+    assert (len(lanes), sum(len(v) for v in lanes.values()), len(conns)) == (165, 480, 232)
+    assert sum(len(v) for v in lanes.values()) == h['lane_cnt']
+    assert [l['arrows'] for l in lanes[27]] == [1, 1, 1]        # 3 x straight
+    assert {l['flow'] for v in lanes.values() for l in v} <= {2, 3}
+    slots = {nd['node']: nd['refs'] for nd in p['nodes']}
+    for c in conns:
+        seg = p['segments'][c['seg']]
+        if seg['marker'] & (2 if c['hand'] else 1):
+            continue  # junction in a neighbouring parcel
+        r = slots[seg['right_node'] if c['hand'] else seg['left_node']]
+        assert all(1 <= a1 <= len(r) for a1, _ in c['arms']), c
+        assert all(1 <= f <= len(lanes[c['seg']]) for f, _ in c['pairs']), c
+    # node_slots() on the nodes section alone == the full node decode
+    hdr = p['header']
+    n_off, _ = hdr['nodes']
+    n_size = pr._section_size(blob, hdr['table'], pr.TAB_NODES)
+    assert pr.node_slots(blob[n_off:n_off + n_size]) == slots
+
     # Every node reference points at a real segment; every segment endpoint
     # points at a real position array (main or exc, per its marker).
     for nd in p['nodes']:
