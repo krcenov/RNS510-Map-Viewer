@@ -112,6 +112,17 @@ def check_fixture():
         assert b['segs'][0] in [s for s, _ in refs[b['node']]], b
         assert b['segs'][1] in [s for s, _ in refs[b['node']]], b
 
+    # Signposts (attr section): 11 records chaining through the section,
+    # every one on a real segment, texts as language-tagged variants.
+    signs = pr.decode_signposts(blob)
+    assert len(signs) == 11 == h['attr_cnt'], len(signs)
+    assert all(s['attr_id'] == 1 and s['seg'] < EXPECTED['segments'] for s in signs)
+    assert {(s['level'], s['type']) for s in signs} <= {(0, 1), (1, 1), (0, 4), (1, 4)}
+    first = signs[0]
+    assert (first['seg'], first['level'], first['type']) == (28, 0, pr.SIGN_TYPE_DESTINATION), first
+    assert pr.split_sign_text(first['text'])[0] == [(67, 'SOFIYSKAYA NABEREZHNAYA'),
+                                                   (66, 'СОФИЙСКАЯ НАБЕРЕЖНАЯ')], first['text']
+
     # Every node reference points at a real segment; every segment endpoint
     # points at a real position array (main or exc, per its marker).
     for nd in p['nodes']:

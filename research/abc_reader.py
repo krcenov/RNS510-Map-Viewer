@@ -121,9 +121,15 @@ def read_abc(path):
     """Decode the whole eeu.abc file. Returns (chars, records) where
     `chars` is the decoded character-repertoire string and `records` is a
     list of (lang_code, flag_a, index, flag_b) tuples, one per language-
-    table entry, in file order."""
-    with open(path, "rb") as f:
-        data = f.read()
+    table entry, in file order. `path` may also be an rns510_iso.IsoFileRef
+    (duck-typed: image_path/offset/length), read in place inside the ISO."""
+    if hasattr(path, "image_path") and hasattr(path, "offset"):
+        with open(path.image_path, "rb") as f:
+            f.seek(path.offset)
+            data = f.read(path.length)
+    else:
+        with open(path, "rb") as f:
+            data = f.read()
     body = data[HEADER_SIZE:]
     text_len = struct.unpack_from("<H", body, 0)[0]
     chars = body[2:2 + text_len].decode("utf-8")
@@ -137,3 +143,10 @@ def read_abc(path):
         records.append((code, flag_a, index, flag_b))
         pos += RECORD_SIZE
     return chars, records
+
+
+def language_table(path):
+    """{index: (lang_code, is_phonetic)} from read_abc(); the (4, 8) flag
+    pair marks a phonetic-transcription slot."""
+    _, records = read_abc(path)
+    return {index: (code, (flag_a, flag_b) == (4, 8)) for code, flag_a, index, flag_b in records}

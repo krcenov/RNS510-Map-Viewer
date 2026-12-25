@@ -714,6 +714,80 @@ def decode_adas_conditions(blob: bytes, adas: list | None = None) -> dict[int, l
 
 
 # ---------------------------------------------------------------------------
+# Signposts (the `attr` section)
+# ---------------------------------------------------------------------------
+SIGN_TYPE_ROUTE = 1        # route numbers / street names ("E25", "UL. TUPOLEVA")
+SIGN_TYPE_DESTINATION = 4  # destination place names ("BEZHETSK/KIMRY")
+
+
+def attr_section(blob: bytes):
+    """(section bytes, record count) of the `attr` section, or None."""
+    sec = _section_bounds(blob, 'attr_list')
+    if sec is None:
+        return None
+    off, cnt, end = sec
+    return blob[off:end], cnt
+
+
+def decode_signposts_section(data: bytes, cnt: int) -> list[dict]:
+    """Decode `cnt` attr records from the section bytes (attr_section()).
+
+        u16 rec_len          whole record, incl. padding (always odd)
+        u16 seg_idx
+        u16 attrID           1 = sign (the only value on the reference disc)
+        u8  signInfo         bits0-1 signLevel: travel direction the sign
+                             applies to (1 left->right, 0 right->left),
+                             bits2-4 signType (1 route, 4 destination)
+        u16 msgLen
+        u8[8] exitNums       exit number, NUL-padded ASCII
+        msgLen bytes         UTF-8 text (see split_sign_text())
+
+    Raises ValueError if the records do not chain through the section."""
+    out = []
+    p = 0
+    n = len(data)
+    for _ in range(cnt):
+        if p + 17 > n:
+            raise ValueError(f'attr: record at {p} overruns the section ({n} bytes)')
+        rec_len, seg, attr_id, info, msg_len = struct.unpack_from('<HHHBH', data, p)
+        if rec_len < 17 + msg_len or p + 17 + msg_len > n:
+            raise ValueError(f'attr: bad record at {p} (rec_len {rec_len}, msgLen {msg_len})')
+        exit_num = data[p + 9:p + 17].split(b'\0', 1)[0].decode('latin-1') or None
+        text = data[p + 17:p + 17 + msg_len].split(b'\0', 1)[0].decode('utf-8', 'replace')
+        out.append({'seg': seg, 'attr_id': attr_id, 'level': info & 3, 'type': (info >> 2) & 7,
+                    'exit': exit_num, 'text': text})
+        p += rec_len
+    if p != n and p + 2 != n:
+        raise ValueError(f'attr: records end at {p}, section is {n} bytes')
+    return out
+
+
+def decode_signposts(blob: bytes) -> list[dict]:
+    """decode_signposts_section() for a whole parcel."""
+    sec = attr_section(blob)
+    return decode_signposts_section(*sec) if sec else []
+
+
+def split_sign_text(text: str) -> list[list[tuple[int, str]]]:
+    """Split sign text into destinations, each a list of (language index,
+    text) variants: '/' separates destinations, '$' variants, and each
+    variant is '<index>^<text>' with the index into eeu.abc's language
+    table (whose (4, 8) flag pair marks a phonetic transcription)."""
+    out = []
+    for dest in text.split('/'):
+        variants = []
+        for v in dest.split('$'):
+            code, sep, s = v.partition('^')
+            if sep and code.isdigit():
+                variants.append((int(code), s))
+            elif v:
+                variants.append((-1, v))
+        if variants:
+            out.append(variants)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Turn restrictions
 # ---------------------------------------------------------------------------
 def decode_turn_res(blob: bytes) -> list[dict]:

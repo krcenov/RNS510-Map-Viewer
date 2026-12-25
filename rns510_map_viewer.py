@@ -354,6 +354,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "res
 import rns510_iso as riso
 import rns510_core as core
 import map_compressed_reader as mcr
+import parcel_reader as pr
 import road_naming as rdn
 import city_reader as cty
 import road_index_reader as rir
@@ -462,6 +463,9 @@ CTY_ISO_PATH = "/DB/EEU.CTY"
 # decoded off the raw segment record, just never looked up against this
 # table, see App._redraw_process_chunk()'s own motorway-tier comment.
 SI_ISO_PATH = "/DB/EEU.SI"
+# Language table (research/abc_reader.py): sign texts tag each variant with
+# an index into it, and its (4, 8) flag pair marks phonetic transcriptions.
+ABC_ISO_PATH = "/DB/EEU.ABC"
 
 # Address-entry keyboard feature (README §10 "v11 -> v12"): eeuz.rt (street
 # name character-trie, research/road_index_reader.py) and eeu.ctr (country
@@ -798,6 +802,10 @@ SPEED_UNKNOWN_WIDTHS = (2.0, 1.4, 1.0)
 # banned turn other than a U-turn (parcel restr bytes + turn_res section).
 TURN_BAN_COLOR = "#ff2d55"
 TURN_BAN_DOT_SIZE = 7.0
+# "Signposts" mode: a dot where a signed road meets the junction its sign
+# points at (the segment end in the sign's travel direction).
+SIGNPOST_COLOR = "#16c79a"
+SIGNPOST_DOT_SIZE = 6.0
 # Real eeu.si `divided` -- drawn as two offset parallel lines (a real
 # dual-carriageway look) instead of one, but ONLY for the already-
 # higher-confidence rank>=3 motorway tier (see is_motorway_tier) -- a
@@ -1159,7 +1167,7 @@ class TileSegments(collections.abc.Sequence):
     __slots__ = ("layer", "tile_id", "tile_offset", "tile_declen", "unresolved",
                  "xy", "starts", "left", "right", "seginfo", "road_id", "names",
                  "highway", "speed", "speed_lr", "speed_rl", "speed_conditions",
-                 "ban_from", "ban_to", "ban_side", "ban_multi", "ban_paths",
+                 "ban_from", "ban_to", "ban_side", "ban_multi", "ban_paths", "signposts",
                  "naming", "block", "_segs", "_base_ranges", "__weakref__")
 
     def __init__(self, layer, tile_id, tile_offset, tile_declen, unresolved, arrays=None,
@@ -1199,6 +1207,8 @@ class TileSegments(collections.abc.Sequence):
         self.ban_side = arrays.get("ban_side", empty)
         self.ban_multi = arrays.get("ban_multi", empty)
         self.ban_paths = arrays.get("ban_paths", [])
+        # Signposts: {segment index: [record, ...]} (lazy, mcr._signposts()).
+        self.signposts = arrays.get("signposts", {})
         self.naming = None
         self.block = None
         self._segs = None
@@ -1710,6 +1720,7 @@ def _point_info(feat, pt_idx):
         "speed_limit_rl": speed_rl,
         "speed_conditions": conditions,
         "turn_bans": feat.tile.turn_bans_for(feat.i) if isinstance(feat, Segment) else None,
+        "signposts": feat.tile.signposts.get(feat.i) if isinstance(feat, Segment) else None,
         "layer": feat.get("layer"),
         "tile_id": feat.get("tile_id"),
         "tile_offset": feat.get("tile_offset"),
@@ -2108,6 +2119,8 @@ class MapData:
             os.path.dirname(os.path.abspath(__file__)), "geo_index_cache")
         self.cty_path = None         # rns510_iso.IsoFileRef, set by load() -- no extraction (README §4)
         self.si_path = None          # rns510_iso.IsoFileRef, set by load() -- no extraction
+        self.abc_path = None         # rns510_iso.IsoFileRef to eeu.abc, set by load()
+        self._language_table = None  # language_table() cache
         self.si_records = None      # list[si_reader.SegInfo], set by load() -- index == a feature's own "seginfo_index"
         self._si_arrays = None      # si_arrays() cache: (si_records, rank, divided, paved)
 
@@ -2525,6 +2538,10 @@ class MapData:
             if progress:
                 progress("Locating %s in the ISO..." % SI_ISO_PATH)
             self.si_path = riso.open_file_ref(iso, SI_ISO_PATH, self.iso_path)
+            try:
+                self.abc_path = riso.open_file_ref(iso, ABC_ISO_PATH, self.iso_path)
+            except Exception:
+                self.abc_path = None  # sign texts then show their first variant
         finally:
             iso.close()
 
@@ -3089,6 +3106,20 @@ class MapData:
             r2l = np.fromiter((bool(r.driveable_lower) for r in recs), dtype=bool, count=len(recs))
             cached = self._si_arrays = (recs, rank, divided, paved, l2r, r2l)
         return cached[1:4]
+
+    def language_table(self):
+        """{language index: (code, is_phonetic)} from eeu.abc, or {} if it
+        is not available. Read once."""
+        if self._language_table is None:
+            table = {}
+            if self.abc_path is not None:
+                try:
+                    import abc_reader
+                    table = abc_reader.language_table(self.abc_path)
+                except Exception:
+                    table = {}
+            self._language_table = table
+        return self._language_table
 
     def si_drivable_arrays(self):
         """(left->right, right->left) drivable bool arrays by seginfo index,
@@ -4763,6 +4794,10 @@ class App:
         # toggling is a plain redraw.
         self.show_turn_bans_var = tk.BooleanVar(value=False)
 
+        # "Signposts" checkbox: dot the junction end of every signed segment
+        # (SIGNPOST_COLOR). Unchecked by default; toggling is a plain redraw.
+        self.show_signposts_var = tk.BooleanVar(value=False)
+
         # Last-opened-ISO path (this session), read once at startup from
         # VIEWER_CONFIG_PATH -- see that constant's own comment. None if
         # nothing's been opened yet (or the config file is missing/corrupt).
@@ -5066,6 +5101,16 @@ class App:
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
             font=("Segoe UI", 9), highlightthickness=0)
         self.show_turn_bans_cb.pack(side="left", padx=(10, 0))
+
+        # ---- "Signposts" checkbox ---- see show_signposts_var.
+        self._status_divider(layers_row)
+        self.show_signposts_cb = tk.Checkbutton(
+            layers_row, text="Signposts", variable=self.show_signposts_var,
+            onvalue=True, offvalue=False, command=self._on_show_turn_bans_changed,
+            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
+            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
+            font=("Segoe UI", 9), highlightthickness=0)
+        self.show_signposts_cb.pack(side="left", padx=(10, 0))
 
         # ---- "Show POIs" checkbox (README §10 "v19 -> v20") ----
         # Real POIs (gas stations, hotels, restaurants, airports, ...)
@@ -6584,7 +6629,8 @@ class App:
         main thread only."""
         return (self.connected_roads_var.get(), self.show_junctions_var.get(),
                 self.data is not None and self.data.si_records is not None,
-                self.show_speed_limits_var.get(), self.show_turn_bans_var.get())
+                self.show_speed_limits_var.get(), self.show_turn_bans_var.get(),
+                self.show_signposts_var.get())
 
     def _warm_render_plans(self, features, plan_key):
         """Build and cache the tile render plans (_tile_block_plan()) for a
@@ -6677,6 +6723,7 @@ class App:
         connected_roads_on, show_junctions = plan_key[0], plan_key[1]
         show_speed = len(plan_key) > 3 and plan_key[3]
         show_turn_bans = len(plan_key) > 4 and plan_key[4]
+        show_signposts = len(plan_key) > 5 and plan_key[5]
         data = self.data
         m = len(tile)
         st = tile.starts
@@ -6842,6 +6889,24 @@ class App:
                 e_gid.append(np.full(len(pts), gid, dtype=np.int64))
                 e_a.append(pts)
                 e_b.append(pts + 1)
+
+        # "Signposts": a dot at the end of each signed segment that its sign
+        # points towards (signLevel 1 = left->right = right end).
+        if show_signposts and not tile.unresolved and tile.signposts:
+            sg, ends = [], set()
+            for i, signs in tile.signposts.items():
+                for s in signs:
+                    p = int(st[i + 1] - 1) if s["level"] == 1 else int(st[i])
+                    if p not in ends:
+                        ends.add(p)
+                        sg.append((i, p))
+            if sg:
+                arr = np.array(sg, dtype=np.int64)
+                gid = kid((_RK_DOTS, 2, _rgb_key(SIGNPOST_COLOR, SIGNPOST_DOT_SIZE)))
+                e_order.append(arr[:, 0] * S + 7)
+                e_gid.append(np.full(len(arr), gid, dtype=np.int64))
+                e_a.append(arr[:, 1])
+                e_b.append(arr[:, 1] + 1)
 
         # Labels of simple segments: one per named segment.
         l_order = [seg[simple & named] * S]
@@ -7770,7 +7835,7 @@ class App:
             self._append_picked_point_row(info)
             self._append_speed_limit_row(info)
             nearby_summary = self._append_nearby_streets_row(info["lon"], info["lat"])
-            district_summary = self._append_district_names_row(info["layer"], info["tile_id"])
+            district_summary = self._append_signpost_rows(info)
             pron_summary = self._append_pronunciation_row(info["layer"], info["tile_id"])
             zone2_summary = self._append_seg_zone2_row(info["layer"], info["tile_id"])
             zone3a_summary = self._append_seg_zone3a_row(info["layer"], info["tile_id"])
@@ -7827,7 +7892,7 @@ class App:
         self._append_picked_point_row(a)
         self._append_picked_point_row(b)
         self._append_speed_limit_row(a)
-        self._append_district_names_row(a["layer"], a["tile_id"])
+        self._append_signpost_rows(a)
         self._append_pronunciation_row(a["layer"], a["tile_id"])
         self._append_seg_zone2_row(a["layer"], a["tile_id"])
         self._append_seg_zone3a_row(a["layer"], a["tile_id"])
@@ -7967,6 +8032,41 @@ class App:
                 result["anchor_name"] or "?", result["distance_m"], ", ".join(shown), more))
         self.points_text.see("end")
         return "Nearby streets: %s%s." % (", ".join(shown), more)
+
+    def _format_signpost(self, sign):
+        """One signpost as text, e.g. "left->right: BEZHETSK / KIMRY
+        (destinations, exit 3)". Each destination shows its first
+        non-phonetic language variant (eeu.abc), else its first variant."""
+        langs = self.data.language_table() if self.data is not None else {}
+        names = []
+        for variants in pr.split_sign_text(sign["text"]):
+            shown = [s for code, s in variants if not langs.get(code, ("", False))[1]]
+            names.append((shown or [variants[0][1]])[0])
+        kind = {pr.SIGN_TYPE_DESTINATION: "destinations", pr.SIGN_TYPE_ROUTE: "route"}.get(
+            sign["type"], "type %d" % sign["type"])
+        extra = ", exit %s" % sign["exit"] if sign["exit"] else ""
+        direction = "left->right" if sign["level"] == 1 else "right->left"
+        return "%s: %s (%s%s)" % (direction, " / ".join(names) or "-", kind, extra)
+
+    def _append_signpost_rows(self, info):
+        """Panel lines with the picked segment's signposts (the parcel's
+        `attr` section: route numbers and destinations, per travel
+        direction). Returns a short status-bar summary ('' if none)."""
+        signs = info.get("signposts") or ()
+        lines = []
+        for s in signs[:8]:
+            try:
+                lines.append(self._format_signpost(s))
+            except Exception:
+                continue  # best-effort enrichment -- never blocks a pick
+        for line in lines:
+            self.points_text.insert("end", "      signpost: %s\n" % line)
+        if len(signs) > 8:
+            self.points_text.insert("end", "      signpost: (+%d more)\n" % (len(signs) - 8))
+        if lines:
+            self.points_text.see("end")
+            return "Signpost: %s." % lines[0]
+        return ""
 
     def _append_district_names_row(self, layer, tile_id):
         """District/neighborhood name-table feature (later session,
@@ -8243,8 +8343,8 @@ class App:
         self._redraw()
 
     def _on_show_turn_bans_changed(self):
-        """Checkbutton command for "Turn restrictions": a plain redraw (the
-        bans are decoded with every tile)."""
+        """Checkbutton command for "Turn restrictions" and "Signposts": a
+        plain redraw (both come with every decoded tile)."""
         if self.data is None or self.center_lon is None:
             return
         self._redraw()

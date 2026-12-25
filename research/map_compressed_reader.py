@@ -6221,7 +6221,7 @@ def _adas_speed_limits(blob, seg_ids):
 
     `conditions` {position in seg_ids: [conditional limit, ...]} from
     parcel_reader.decode_adas_conditions() (adas_speed + adas_oot),
-    decoded lazily (_LazyAdasConditions).
+    decoded lazily (_LazySegmentMap).
 
     All zero / empty if the tile has no ADAS data or it does not decode
     (conditions alone are dropped if only they fail to decode)."""
@@ -6242,8 +6242,26 @@ def _adas_speed_limits(blob, seg_ids):
             full[2, s] = r["speed_rl"] or 0
     conditions = {}
     if any(r["no_of_speed_limits"] for r in recs):
-        conditions = _LazyAdasConditions(blob, seg_ids)
+        conditions = _LazySegmentMap(lambda: _pr.decode_adas_conditions(blob), seg_ids)
     return full[:, seg_ids], conditions
+
+
+def _signposts_by_seg(section, cnt):
+    out = {}
+    for r in _pr.decode_signposts_section(section, cnt):
+        out.setdefault(r["seg"], []).append(r)
+    return out
+
+
+def _signposts(blob, seg_ids):
+    """{position in seg_ids: [signpost, ...]} from the parcel's `attr`
+    section (parcel_reader.decode_signposts_section()), decoded lazily
+    from a copy of just that section; {} if the tile has none."""
+    sec = _pr.attr_section(blob)
+    if not sec or not sec[1] or not len(seg_ids):
+        return {}
+    section, cnt = sec
+    return _LazySegmentMap(lambda: _signposts_by_seg(section, cnt), seg_ids)
 
 
 def _kept_turn_bans(bans, kept_seg_ids):
@@ -6291,17 +6309,17 @@ def _kept_turn_bans(bans, kept_seg_ids):
             "ban_multi": multi[ok], "ban_paths": paths}
 
 
-class _LazyAdasConditions(collections.abc.Mapping):
-    """{position in seg_ids: [conditional limit, ...]}, decoded from the
-    tile on first access (only a picked segment ever needs it, and decoding
-    every loaded tile up front cost ~0.3 s on a dense Warsaw view). Keeps a
-    reference to the decompressed tile until then. Empty if the conditional
-    sections do not decode."""
+class _LazySegmentMap(collections.abc.Mapping):
+    """{position in seg_ids: [record, ...]}, built on first access by
+    calling `decode()` -> {segment index: [record, ...]} (only a picked
+    segment, or an enabled map overlay, ever needs it; decoding every
+    loaded tile up front cost ~0.3 s on a dense Warsaw view). Empty if
+    decode() raises ValueError/IndexError."""
 
-    __slots__ = ("_blob", "_seg_ids", "_map")
+    __slots__ = ("_decode", "_seg_ids", "_map")
 
-    def __init__(self, blob, seg_ids):
-        self._blob = blob
+    def __init__(self, decode, seg_ids):
+        self._decode = decode
         self._seg_ids = seg_ids
         self._map = None
 
@@ -6309,7 +6327,7 @@ class _LazyAdasConditions(collections.abc.Mapping):
         if self._map is None:
             m = {}
             try:
-                by_seg = _pr.decode_adas_conditions(self._blob)
+                by_seg = self._decode()
             except (ValueError, IndexError):
                 by_seg = {}
             if by_seg:
@@ -6319,7 +6337,7 @@ class _LazyAdasConditions(collections.abc.Mapping):
                     if i is not None:
                         m[i] = lst
             self._map = m
-            self._blob = self._seg_ids = None
+            self._decode = self._seg_ids = None
         return self._map
 
     def __getitem__(self, key):
@@ -6343,7 +6361,9 @@ def build_tile_arrays_from_parcel(blob):
     segment int64 "left", "right", "seginfo" and "road_id" (-1 = no
     address-list entry), uint8 km/h "speed"/"speed_lr"/"speed_rl"
     (0 = none) and "speed_conditions" {kept segment index: [conditional
-    limit, ...]} (see _adas_speed_limits()). node_degree/node_coord are the same dicts
+    limit, ...]} (see _adas_speed_limits()), the banned turns
+    ("ban_*", _kept_turn_bans()) and "signposts" {kept segment index:
+    [signpost, ...]} (_signposts(), lazy). node_degree/node_coord are the same dicts
     build_tile_features_from_parcel() returns, in the same key order.
     Names are not resolved here (the caller maps "road_id" itself)."""
     fast = _pf.decode_arrays(blob)
@@ -6421,6 +6441,7 @@ def build_tile_arrays_from_parcel(blob):
         "speed_conditions": conditions,
     }
     arrays.update(_kept_turn_bans(bans, seg_ids[keep]))
+    arrays["signposts"] = _signposts(blob, seg_ids[keep])
 
     # node_degree/node_coord in build_tile_features_from_parcel()'s own
     # insertion order: left then right endpoint of each segment in turn.
