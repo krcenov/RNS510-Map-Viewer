@@ -171,14 +171,14 @@ class RoadGraph:
         pos = {}
         for i, q in enumerate(p["positions"]):
             pos.setdefault(tuple(q), i)
-        hit = (nodes, ends, p["segments"], p["positions"], p["exc_positions"], pos)
+        hit = (nodes, ends, p["segments"], p["positions"], p["exc_positions"], pos, p)
         self._cache[t] = hit
         if len(self._cache) > self._cache_size:
             self._cache.popitem(last=False)
         return hit
 
     def _end_xy(self, t, seg, side):
-        _, _, segs, positions, exc, _ = self._tile(t)
+        _, _, segs, positions, exc = self._tile(t)[:5]
         return tuple(self._pr.node_coord(segs[seg], side, positions, exc))
 
     def _cross(self, t, seg, side):
@@ -193,7 +193,7 @@ class RoadGraph:
         for t2 in near.tolist():
             if t2 == t:
                 continue
-            nodes, _, segs, positions, exc, pos = self._tile(t2)
+            nodes, _, segs, positions, exc, pos = self._tile(t2)[:6]
             nid = pos.get(xy)
             if nid is None or nid not in nodes:
                 continue
@@ -202,6 +202,38 @@ class RoadGraph:
                 if tuple(self._pr.node_coord(segs[s2], other, positions, exc)) == back:
                     return t2, nid, k
         return None
+
+    def node_at(self, lon, lat):
+        """(tile, node) of the mp0 node at exactly (lon, lat) degrees (map
+        units 1/100000 degree), or None. Generalized-layer junctions sit on
+        mp0 nodes at the same coordinate."""
+        xy = (int(round(lon * 1e5)), int(round(lat * 1e5)))
+        tol = 0.0005
+        bb = self._bb
+        near = self._ids[(bb[:, 0] - tol <= lon) & (lon <= bb[:, 1] + tol) &
+                         (bb[:, 2] - tol <= lat) & (lat <= bb[:, 3] + tol)]
+        for t in near.tolist():
+            nodes, _, _, _, _, pos = self._tile(t)[:6]
+            nid = pos.get(xy)
+            if nid is not None and nid in nodes:
+                return t, nid
+        return None
+
+    def node_position(self, tile, node):
+        """(lon, lat) in degrees of mp0 node (tile, node); node id = position
+        index."""
+        x, y = self._tile(tile)[3][node]
+        return x * 1e-5, y * 1e-5
+
+    def segment_polyline(self, tile, seg):
+        """[(lon, lat), ...] in degrees of mp0 segment (tile, seg), left end
+        to right end (parcel_reader.build_polylines())."""
+        p = self._tile(tile)[6]
+        polys = p.get("_polylines")
+        if polys is None:
+            polys = {pl["seg"]: pl["points"] for pl in self._pr.build_polylines(p)}
+            p["_polylines"] = polys
+        return [(x * 1e-5, y * 1e-5) for x, y in polys.get(seg, ())]
 
     def segment(self, tile, seg):
         """The parcel_reader segment record of mp0 segment (tile, seg)."""

@@ -50,6 +50,7 @@ class IntersectionList:
         order = np.argsort(self.vnode, kind="stable")
         self._by_vnode = order
         self._vnode_sorted = self.vnode[order]
+        self._by_name = None
 
     def __len__(self):
         return len(self.offsets)
@@ -65,3 +66,17 @@ class IntersectionList:
         v = (int(tile) << VNODE_NODE_BITS) | int(node)
         a, b = np.searchsorted(self._vnode_sorted, [v, v + 1])
         return [(int(i), int(self.road[i]), self.name(int(i))) for i in self._by_vnode[a:b]]
+
+    def entries_named(self, name):
+        """Indices of the entries whose name is exactly `name` (str, matched
+        as stored: upper-case latin-1). Builds a name index on first use
+        (about 1-2 s for the reference disc)."""
+        if self._by_name is None:
+            by_name = {}
+            data = self.data
+            for i, o in enumerate(self.offsets.tolist()):
+                start = o + ENTRY_FIXED
+                key = data[start:data.index(b"\x00", start)]
+                by_name.setdefault(key, []).append(i)
+            self._by_name = by_name
+        return self._by_name.get(name.encode("latin-1", errors="replace"), [])

@@ -337,6 +337,7 @@ import math
 import os
 import shutil
 import sys
+import re
 import tempfile
 import threading
 import time
@@ -477,6 +478,12 @@ FEA_ISO_PATH = "/DB/EEUZ.FEA"
 # chains start at an eeuz.mp0 segment, so a picked mp0 road shows the
 # ALERT-C locations that start on it.
 TMC_ISO_PATH = "/DB/EEU.TMC"
+TMC_HIGHLIGHT_COLOR = "#00b8d9"   # highlighted TMC location roads
+TMC_HIGHLIGHT_WIDTH = 5
+TMC_MIN_JUMP_SPAN_DEG = 0.003     # TMC-code search loads at least this much around the stretch
+TMC_MIN_ZOOM_SPAN_M = 600         # ... and zooms to fit it, no closer than this
+# Address search query naming a TMC location: table code + number, "801 3209".
+TMC_QUERY_RE = re.compile(r"^\s*([0-9A-Fa-f][0-9]{2})\s+([0-9]{1,6})\s*$")
 
 # Address-entry keyboard feature (README §10 "v11 -> v12"): eeuz.rt (street
 # name character-trie, research/road_index_reader.py) and eeu.ctr (country
@@ -1899,6 +1906,7 @@ def _point_info(feat, pt_idx):
         "end_levels": feat.tile.end_levels(feat.i) if isinstance(feat, Segment) else None,
         "time_restrictions": feat.tile.time_restrictions.get(feat.i) if isinstance(feat, Segment) else None,
         "seg_index": feat.i if isinstance(feat, Segment) else None,
+        "seg_ends": (tuple(feat["points"][0]), tuple(feat["points"][-1])) if isinstance(feat, Segment) else None,
         "layer": feat.get("layer"),
         "tile_id": feat.get("tile_id"),
         "tile_offset": feat.get("tile_offset"),
@@ -2306,6 +2314,7 @@ class MapData:
         self._tmc = None             # tmc_reader.TmcFile, opened on first use
         self._tmc_graph = None       # tmc_reader.RoadGraph over eeuz.mp0, built on first use
         self._il = None              # il_reader.IntersectionList, loaded on first use
+        self._il_owners = None       # _il_entry_owners() cache
         self._tmc_lock = threading.Lock()  # lookups run on a worker thread (App._append_tmc_row())
         self.si_records = None      # list[si_reader.SegInfo], set by load() -- index == a feature's own "seginfo_index"
         self._si_arrays = None      # si_arrays() cache: (si_records, rank, divided, paved)
@@ -3378,6 +3387,35 @@ class MapData:
         except Exception:
             return tmc.locations_at(tile_id, seg), False
 
+    def tmc_location_polylines(self, code, number, directions="pn"):
+        """Walked road polylines ([(lon, lat), ...] per mp0 segment) of TMC
+        location `number` in table `code` (e.g. "801", 3209), for the given
+        directions; [] if unknown or the road graph isn't loaded yet."""
+        with self._tmc_lock:
+            tmc = self._tmc_file()
+            graph = self._mp0_graph()
+            if tmc is None or graph is None:
+                return []
+            ti = next((i for i, t in enumerate(tmc.tables) if t.code == code.upper()), None)
+            if ti is None:
+                return []
+            t = tmc.tables[ti]
+            index = number - t.start_location
+            if not 0 <= index < t.no_of_locations:
+                return []
+            loc = tmc.location(ti, index)
+            lines = []
+            for d in directions:
+                rec = loc[d]
+                if rec is None:
+                    continue
+                for path, _ in graph.location_paths(rec):
+                    for tile, seg in path:
+                        pts = graph.segment_polyline(tile, seg)
+                        if len(pts) >= 2:
+                            lines.append(pts)
+            return lines
+
     def _mp0_graph(self):
         """Shared tmc_reader.RoadGraph over eeuz.mp0 (node tables of decoded
         tiles, cached), or None until mp0's directory and tile boxes are
@@ -3410,11 +3448,31 @@ class MapData:
             graph = self._mp0_graph()
             if graph is None or self.search_project is None:
                 return None
-            if self._il is None:
-                self._il = ilr.IntersectionList(self.search_project.il_path)
+            if self._intersection_list() is None:
+                return None
             out = {"length_m": graph.segment(tile_id, seg)["length"] / pr.FEET_PER_METRE}
             for side, node in graph.segment_end_nodes(tile_id, seg).items():
                 names = []
+                if node is not None:
+                    for _, _, name in self._il.entries_at(*node):
+                        if name and name not in names:
+                            names.append(name)
+                out[side] = names
+            return out
+
+    def junction_roads_at(self, ends):
+        """{"left": [names], "right": [names]} for a segment of any layer,
+        from its two end coordinates: each is looked up as an mp0 node
+        (exact coordinate) and named from eeu.il. None until mp0's tile
+        boxes and the road-name search data are loaded."""
+        with self._tmc_lock:
+            graph = self._mp0_graph()
+            if graph is None or self._intersection_list() is None:
+                return None
+            out = {}
+            for side, (lon, lat) in zip(("left", "right"), ends):
+                names = []
+                node = graph.node_at(lon, lat)
                 if node is not None:
                     for _, _, name in self._il.entries_at(*node):
                         if name and name not in names:
@@ -3816,6 +3874,140 @@ class MapData:
         self._iof_anchor_rd_indices = iofr.anchor_indices(self._iof_records)
         self._iof_anchor_lon = self.rd_cache.lon[self._iof_anchor_rd_indices]
         self._iof_anchor_lat = self.rd_cache.lat[self._iof_anchor_rd_indices]
+
+    def _intersection_list(self):
+        """il_reader.IntersectionList over eeu.il (loaded once), or None."""
+        if self._il is None and self.search_project is not None:
+            self._il = ilr.IntersectionList(self.search_project.il_path)
+        return self._il
+
+    def _il_entry_owners(self):
+        """{eeu.il entry index: [anchor eeu.rd index, ...]}: which anchor
+        roads' crossing lists (eeu.iof offset/count runs) contain each
+        entry. Built once."""
+        if self._il_owners is None:
+            self._ensure_iof_anchor_index()
+            il = self._intersection_list()
+            recs = self._iof_records
+            owners = {}
+            counts = iofr.record_count(recs[self._iof_anchor_rd_indices])
+            starts = np.searchsorted(il.offsets, recs["offset"][self._iof_anchor_rd_indices])
+            for rd_index, j, n in zip(self._iof_anchor_rd_indices.tolist(), starts.tolist(), counts.tolist()):
+                for e in range(j, min(j + n, len(il))):
+                    owners.setdefault(e, []).append(rd_index)
+            self._il_owners = owners
+        return self._il_owners
+
+    def _rd_name(self, rd_index):
+        off = rd_index * 67 + 24
+        return self.rd_cache.body[off:off + 43].split(b"\x00", 1)[0].decode("latin-1", errors="replace")
+
+    def intersections_for(self, country_name, city_name, street_name):
+        """Streets crossing `street_name` in the given city, from the disc's
+        intersection data: [{"name", "lon", "lat", "junctions"}] sorted by
+        name, or None if the data is unavailable.
+
+        Crossings come from eeu.iof anchor lists (an anchor road's run of
+        eeu.il entries = its cross streets, each with the mp0 junction
+        where they meet): the street's own lists if it is an anchor, plus,
+        for every eeu.il entry carrying the street's name, the anchor road
+        whose list holds it and any other names at that junction. Street
+        names match with or without the type prefix eeu.il stores
+        ("TSAR BORIS III" = "BULEVARD TSAR BORIS III"). A junction is placed
+        at its mp0 node when the road graph is loaded, else at the crossing
+        road's eeu.rd point."""
+        if self.rd_cache is None or self.search_project is None or not street_name.strip():
+            return None
+        street = street_name.strip().upper()
+        il = self._intersection_list()
+        self._ensure_iof_anchor_index()
+        country_rec = self.resolve_country(country_name) if country_name else None
+        city_rec = self.resolve_city_record(city_name, country_rec=country_rec) if city_name else None
+        if city_rec is not None:
+            x0, y0, x1, y1 = city_rec.bbox
+            pad = 0.05
+            box = (x0 - pad, x1 + pad, y0 - pad, y1 + pad)
+        else:
+            box = None
+
+        def in_box(lon, lat):
+            return box is None or (box[0] <= lon <= box[1] and box[2] <= lat <= box[3])
+
+        def same_street(name):
+            name = name.upper()
+            return name == street or name.endswith(" " + street)
+
+        found = {}   # crossing name -> {vnode: entry road}
+
+        def add(name, vnode, road):
+            if name and not same_street(name):
+                found.setdefault(name, {}).setdefault(int(vnode), int(road))
+
+        recs = self._iof_records
+        lon_a, lat_a = self._iof_anchor_lon, self._iof_anchor_lat
+        for k, rd_index in enumerate(self._iof_anchor_rd_indices.tolist()):
+            if not in_box(lon_a[k], lat_a[k]) or not same_street(self._rd_name(rd_index)):
+                continue
+            off = int(recs["offset"][rd_index])
+            n = int(recs["count_and_type"][rd_index]) & 0x7FFF
+            j = int(np.searchsorted(il.offsets, off))
+            for e in range(j, min(j + n, len(il))):
+                add(il.name(e), il.vnode[e], il.road[e])
+
+        owners = self._il_entry_owners()
+        for e in self._il_entries_for_street(street):
+            road = int(il.road[e])
+            if not in_box(self.rd_cache.lon[road], self.rd_cache.lat[road]):
+                continue
+            v = int(il.vnode[e])
+            for other_e, other_road, other_name in il.entries_at(v >> 12, v & 4095):
+                add(other_name, v, other_road)
+            for anchor_rd in owners.get(e, ()):
+                add(self._rd_name(anchor_rd), v, anchor_rd)
+
+        # The same road can arrive under its eeu.rd name ("NIKOLA PETKOV")
+        # and its prefixed eeu.il name ("BULEVARD NIKOLA PETKOV"): merge the
+        # bare name into the prefixed one.
+        for name in sorted(found, key=len):
+            longer = [n for n in found if n != name and n.endswith(" " + name)]
+            if len(longer) == 1:
+                for v, r in found.pop(name).items():
+                    found[longer[0]].setdefault(v, r)
+
+        graph = self._mp0_graph()
+        out = []
+        for name, junctions in found.items():
+            vnode, road = next(iter(junctions.items()))
+            pos = None
+            if graph is not None:
+                try:
+                    pos = graph.node_position(vnode >> 12, vnode & 4095)
+                except Exception:
+                    pos = None
+            if pos is None:
+                pos = (float(self.rd_cache.lon[road]), float(self.rd_cache.lat[road]))
+            out.append({"name": name, "lon": pos[0], "lat": pos[1], "junctions": len(junctions)})
+        # Named streets first, bare route numbers ("6", "82") after them.
+        out.sort(key=lambda r: (r["name"][:1].isdigit(), r["name"]))
+        return out
+
+    def _il_entries_for_street(self, street):
+        """eeu.il entry indices whose name is `street` with or without a
+        type prefix (the name ends in `street`, starting at the name start
+        or after a space): one regex pass over the raw file."""
+        il = self._intersection_list()
+        data, offsets = il.data, il.offsets
+        out = []
+        pat = re.compile(re.escape(street.encode("latin-1", errors="replace")) + b"\x00")
+        for m in pat.finditer(data):
+            start = m.start()
+            e = int(np.searchsorted(offsets, start, side="right")) - 1
+            if e < 0:
+                continue
+            name_start = int(offsets[e]) + ilr.ENTRY_FIXED
+            if start == name_start or (start > name_start and data[start - 1:start] == b" "):
+                out.append(e)
+        return out
 
     def nearby_streets_for_point(self, lon, lat, max_radius_deg=0.03):
         """"Nearby street names" for whatever real eeu.iof anchor is
@@ -5106,6 +5298,9 @@ class App:
         # PIL TrueType font from disk on every single redraw.
         self._label_tex_id = None
         self._area_tex_id = None    # "Land & water" texture (_build_area_layer())
+        # Highlighted TMC location roads: [[(lon, lat), ...], ...] polylines
+        # (_append_tmc_row() / TMC-code search), drawn on top of the roads.
+        self.tmc_highlight = []
         self._gl_font_cache = {}
 
         # Click-to-identify picks (README §10 "v6 -> v7"): a running,
@@ -6461,6 +6656,10 @@ class App:
         query = self.search_var.get().strip()
         if not query:
             return
+        m = TMC_QUERY_RE.match(query)
+        if m:
+            self._search_tmc_location(m.group(1).upper(), int(m.group(2)))
+            return
         self._last_query = query
         self._begin_busy("Searching addresses for %r ..." % query)
 
@@ -6484,6 +6683,35 @@ class App:
                     sum(1 for h in hits if h.kind == "city"), city_total))
 
         BackgroundTask(self.root, do_search, self._set_status, done).start()
+
+    def _search_tmc_location(self, code, number):
+        """Address search for a TMC location ("801 3209"): walk its segment
+        chains, highlight them and jump to the middle of the stretch."""
+        self._begin_busy("Looking up TMC location %s %d ..." % (code, number))
+        data = self.data
+
+        def lookup(progress):
+            return data.tmc_location_polylines(code, number)
+
+        def done(lines, error):
+            self._end_busy()
+            if error or not lines:
+                self._set_status(
+                    "TMC location %s %d: not found (or the detailed road layer is still loading)." % (code, number))
+                return
+            self.tmc_highlight = lines
+            lons = [p[0] for line in lines for p in line]
+            lats = [p[1] for line in lines for p in line]
+            clat = (min(lats) + max(lats)) / 2
+            extent_m = max((max(lons) - min(lons)) * math.cos(math.radians(clat)),
+                           max(lats) - min(lats)) * rdn.METERS_PER_DEG_LAT
+            span = max(max(lons) - min(lons), max(lats) - min(lats)) * 0.75
+            self._jump_to((min(lons) + max(lons)) / 2, clat,
+                          span_deg=max(span, TMC_MIN_JUMP_SPAN_DEG),
+                          zoom_span_m=max(extent_m * 1.6, TMC_MIN_ZOOM_SPAN_M))
+            self._set_status("TMC location %s %d: %d road segment(s) highlighted." % (code, number, len(lines)))
+
+        BackgroundTask(self.root, lookup, self._set_status, done).start()
 
     def on_search_poi(self):
         """"POI" search box -- regular POIs + Sirius POIs only (MapData.
@@ -6549,7 +6777,9 @@ class App:
         self._update_breadcrumb_coords(lon, lat)
         self._jump_to(lon, lat)
 
-    def _jump_to(self, lon, lat, span_deg=None):
+    def _jump_to(self, lon, lat, span_deg=None, zoom_span_m=None):
+        """Load the area around (lon, lat) and centre the map there, at
+        DEFAULT_ZOOM_SPAN_M unless `zoom_span_m` asks for another zoom."""
         if self.busy or self.data is None:
             return
         if span_deg is None:
@@ -6627,7 +6857,7 @@ class App:
             # have (the old App._initial_scale() behavior -- still used
             # elsewhere for test/ground-truth framing, just not here).
             self.scale = scale_for_zoom_span_m(
-                DEFAULT_ZOOM_SPAN_M, self.canvas.winfo_width(), self.canvas.winfo_height())
+                zoom_span_m or DEFAULT_ZOOM_SPAN_M, self.canvas.winfo_width(), self.canvas.winfo_height())
             self._redraw()
             n_points, n_named = _count_points_and_named_runs(self.features)
             n_tiles = sum(len(ids) for ids in result["tile_ids"].values())
@@ -8085,6 +8315,16 @@ class App:
                 placed.append((name, ax, ay))
                 area_drawn += 1
 
+        # Highlighted TMC location (tmc_highlight): a wide bright line over
+        # the roads, added last so it draws on top of them.
+        if self.tmc_highlight:
+            key = _hex_to_rgb01(TMC_HIGHLIGHT_COLOR) + (TMC_HIGHLIGHT_WIDTH,)
+            buf = lines.setdefault(key, [])
+            for pts in self.tmc_highlight:
+                xy = [self._to_canvas_nopan(lon, lat) for lon, lat in pts]
+                for (x0, y0), (x1, y1) in zip(xy, xy[1:]):
+                    buf.extend((x0, y0, x1, y1))
+
         # Center/search marker -- orange circle with a directional triangle
         # outline (photos #3/#4's "current position" marker style; the
         # triangle isn't filled here -- see this method's own docstring).
@@ -8682,12 +8922,20 @@ class App:
         # runs on a worker thread; the line lands when it finishes, tagged
         # with its pick number.
         def lookup(progress=None):
-            return data.tmc_locations_covering(tile_id, seg)
+            locs, walked = data.tmc_locations_covering(tile_id, seg)
+            lines = []
+            if walked:
+                for code, num, d in locs[:6]:
+                    lines.extend(data.tmc_location_polylines(code, num, d))
+            return locs, walked, lines
 
         def done(result, error):
             if error is not None or not result or not result[0]:
                 return
-            locs, walked = result
+            locs, walked, lines = result
+            if lines:
+                self.tmc_highlight = lines
+                self._redraw()
             words = {"p": "positive", "n": "negative"}
             text = "; ".join("%s %d (%s direction)" % (code, num, words[d]) for code, num, d in locs[:6])
             if len(locs) > 6:
@@ -8703,13 +8951,18 @@ class App:
         segment (eeu.il entries at the end junctions), e.g. "junctions: left
         end: VITOSHA; right end: PATRIARH EVTIMIY". Looked up on a worker
         thread; the clicked road's own name is left out."""
-        if self.data is None or info.get("layer") != HEAVY_LAYER or info.get("seg_index") is None:
+        if self.data is None or info.get("seg_index") is None:
             return
         data, tile_id, seg, number = self.data, info["tile_id"], info["seg_index"], info.get("number")
         own = info.get("name")
+        mp0 = info.get("layer") == HEAVY_LAYER
+        ends = info.get("seg_ends")
+        if not mp0 and not ends:
+            return
 
         def lookup(progress=None):
-            return data.junction_roads(tile_id, seg)
+            # Coarse layers: junctions found by coordinate on mp0 (no length).
+            return data.junction_roads(tile_id, seg) if mp0 else data.junction_roads_at(ends)
 
         def done(result, error):
             if error is not None or not result:
@@ -8976,6 +9229,7 @@ class App:
         (and the connecting line) disappear from the canvas immediately."""
         self.picked_points = []
         self._point_pick_counter = 0
+        self.tmc_highlight = []
         self.points_text.delete("1.0", "end")
         self.points_text.insert("end", POINTS_PANEL_HEADER)
         self._redraw()
@@ -9312,6 +9566,8 @@ class AddressEntryDialog(tk.Frame):
         self.active_speller = None
 
         self.values = {"country": "", "city": "", "street": "", "number": ""}
+        # Chosen crossing street (_on_intersect()): {"name", "lon", "lat"} or None.
+        self.intersection = None
         self.value_vars = {k: tk.StringVar(value="") for k in self.values}
 
         header = tk.Frame(self, bg=SEARCH_PANEL_BG)
@@ -9345,7 +9601,7 @@ class AddressEntryDialog(tk.Frame):
                               fg=SEARCH_PANEL_FG, insertbackground=SEARCH_PANEL_FG, relief="flat",
                               font=("Segoe UI", 9))
         num_entry.pack(side="left", fill="both", expand=True, ipady=4)
-        tk.Button(num_frame, text="Intersect.", command=self._on_decorative("Intersect."),
+        tk.Button(num_frame, text="Intersect.", command=self._on_intersect,
                   bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG, relief="raised", bd=1,
                   font=("Segoe UI", 8), cursor="hand2").pack(side="left", padx=(6, 0))
 
@@ -9396,6 +9652,48 @@ class AddressEntryDialog(tk.Frame):
             self.status_var.set("%s: decorative in this read-only map-data viewer." % label)
         return handler
 
+    @staticmethod
+    def _intersection_label(cross):
+        return "x " + cross["name"]
+
+    def _on_intersect(self):
+        """"Intersect.": list the streets crossing the chosen Street (in
+        the chosen City) from the disc's intersection data
+        (MapData.intersections_for()) and let one be picked; Start then
+        jumps to that junction. Looked up on a worker thread."""
+        street = self.values.get("street", "").strip()
+        if not self.values.get("city", "").strip() or not street:
+            self.status_var.set("Intersect.: select a City and a Street first.")
+            return
+        data = self.app.data
+        country, city = self.values.get("country", ""), self.values.get("city", "")
+        self.status_var.set("Intersect.: looking up streets crossing %s..." % street)
+
+        def lookup(progress=None):
+            return data.intersections_for(country, city, street)
+
+        def done(result, error):
+            if not self.winfo_exists():
+                return
+            if error is not None or result is None:
+                self.status_var.set("Intersect.: intersection data is not available yet -- try again in a moment.")
+                return
+            if not result:
+                self.status_var.set("Intersect.: the disc lists no crossing streets for %s." % street)
+                return
+            self.status_var.set("")
+
+            def on_pick(cross):
+                self.intersection = cross
+                label = self._intersection_label(cross)
+                self.values["number"] = label
+                self.value_vars["number"].set(label)
+                self.status_var.set("Intersection chosen -- press Start to go there.")
+
+            self.active_speller = IntersectionDialog(self.app, street, result, on_pick)
+
+        BackgroundTask(self.app.root, lookup, lambda msg: None, done).start()
+
     def _open_speller(self, field_key):
         data = self.app.data
         if field_key in ("country", "city") and (
@@ -9436,6 +9734,10 @@ class AddressEntryDialog(tk.Frame):
         def on_confirm(text):
             self.values[field_key] = text
             self.value_vars[field_key].set(text)
+            if field_key != "number" and self.intersection is not None:
+                self.intersection = None
+                self.values["number"] = ""
+                self.value_vars["number"].set("")
 
         # Stored on self (not just a local variable) so tests can reach the
         # live panel without relying on Tk widget-tree introspection, and
@@ -9470,6 +9772,14 @@ class AddressEntryDialog(tk.Frame):
         city = self.values.get("city", "").strip()
         street = self.values.get("street", "").strip()
         number = self.values.get("number", "").strip()
+        cross = self.intersection
+        if cross is not None and self.value_vars["number"].get() == self._intersection_label(cross):
+            self.app._update_breadcrumb_coords(cross["lon"], cross["lat"])
+            self.app._jump_to(cross["lon"], cross["lat"])
+            self.app._set_status("NAV Start: jumped to %s x %s (%.5f, %.5f)." % (
+                street, cross["name"], cross["lon"], cross["lat"]))
+            self.destroy()
+            return
         if not city and not street:
             self.status_var.set("Start: enter at least a City or Street first.")
             return
@@ -9483,6 +9793,51 @@ class AddressEntryDialog(tk.Frame):
         self.app._set_status("NAV Start: jumped to %s (%.5f, %.5f)." % (
             result["label"], result["lon"], result["lat"]))
         self.destroy()
+
+
+class IntersectionDialog(tk.Frame):
+    """Pick list of the streets crossing a street (AddressEntryDialog's
+    "Intersect." button), shown inside the unit's screen on top of the
+    Address entry panel, the same way SpellerDialog is. `crossings` is
+    MapData.intersections_for()'s list; `on_pick(crossing)` runs on OK or
+    double-click, then the panel closes."""
+
+    def __init__(self, app, street, crossings, on_pick):
+        super().__init__(app.screen_frame, bg=SEARCH_PANEL_BG)
+        self.crossings = crossings
+        self.on_pick = on_pick
+        header = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        header.pack(fill="x", padx=10, pady=(10, 4))
+        tk.Label(header, text="Crossing %s (%d)" % (street, len(crossings)), bg=SEARCH_PANEL_BG,
+                 fg=SEARCH_PANEL_FG, font=("Segoe UI", 11, "bold")).pack(side="left")
+        tk.Button(header, text="←", command=self.destroy, bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG,
+                  relief="raised", bd=1, width=3, cursor="hand2").pack(side="right")
+        body = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        body.pack(fill="both", expand=True, padx=10, pady=4)
+        self.listbox = tk.Listbox(body, bg=ADDR_VALUE_BG, fg=SEARCH_PANEL_FG, font=("Segoe UI", 9),
+                                  selectbackground="#2b6cb0", activestyle="none", relief="flat",
+                                  highlightthickness=0)
+        scroll = tk.Scrollbar(body, command=self.listbox.yview)
+        self.listbox.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.listbox.pack(side="left", fill="both", expand=True)
+        for c in crossings:
+            self.listbox.insert("end", c["name"])
+        self.listbox.selection_set(0)
+        self.listbox.bind("<Double-Button-1>", lambda e: self._ok())
+        bottom = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        bottom.pack(fill="x", padx=10, pady=10, side="bottom")
+        app._make_pill_button(bottom, "OK", self._ok).pack(side="left", expand=True, fill="x", padx=3)
+        self.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self.lift()
+
+    def _ok(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        cross = self.crossings[sel[0]]
+        self.destroy()
+        self.on_pick(cross)
 
 
 class SpellerDialog(tk.Frame):

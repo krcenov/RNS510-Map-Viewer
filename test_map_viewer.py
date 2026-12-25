@@ -1386,6 +1386,29 @@ def main():
     log("resolve_address('BALGARIA','SOFIA','','') -> (%.5f, %.5f) -- matches real Sofia -- PASSED" % (
         addr["lon"], addr["lat"]))
 
+    # "Intersect.": streets crossing Bulevard Tsar Boris III in Sofia, from
+    # eeu.iof anchor lists + eeu.il junctions. The Totleben crossing is a
+    # real junction at about 23.2997 E 42.6868 N (mp0 node when the road
+    # graph is loaded, else the crossing road's eeu.rd point nearby).
+    crossings = data.intersections_for("BALGARIA", "SOFIA", "TSAR BORIS III")
+    assert crossings, "expected crossing streets for TSAR BORIS III in Sofia"
+    by_name = {c["name"]: c for c in crossings}
+    tot = by_name.get("BULEVARD GENERAL E.I.TOTLEBEN")
+    assert tot is not None, "expected Bulevard General Totleben among %d crossings" % len(crossings)
+    assert abs(tot["lon"] - 23.2997) < 0.02 and abs(tot["lat"] - 42.6868) < 0.02, tot
+    assert "NIKOLA PETKOV" not in by_name and "BULEVARD NIKOLA PETKOV" in by_name, \
+        "bare eeu.rd names must merge into their prefixed eeu.il form"
+    log("intersections_for(SOFIA, TSAR BORIS III): %d crossings, Totleben junction at (%.5f, %.5f) -- PASSED" % (
+        len(crossings), tot["lon"], tot["lat"]))
+
+    # Address-search queries naming a TMC location ("801 3209") take the TMC
+    # path; ordinary addresses with numbers must not.
+    assert viewer.TMC_QUERY_RE.match("801 3209").groups() == ("801", "3209")
+    assert viewer.TMC_QUERY_RE.match("d01 12345").groups() == ("d01", "12345")
+    for q in ("SOFIA 12", "VITOSHA 5", "801", "8013209"):
+        assert viewer.TMC_QUERY_RE.match(q) is None, q
+    log("TMC location query pattern -- PASSED")
+
     # 8h-vi. Country field: same style of live narrowing over the small,
     # exhaustive eeu.ctr list.
     cidx = data.country_name_index

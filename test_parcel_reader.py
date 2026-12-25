@@ -337,6 +337,17 @@ def check_tmc_records():
     print('tmc records: OK (vseg_id -> mp0 tile/segment, exception arms, exploration points)')
 
 
+def check_node_rank():
+    """Node `rank` (s/lRank) is the coarsest road layer 0-4 holding the same
+    junction; the Moscow fixture tile has junctions reaching mg layers."""
+    import collections
+    p = pr.parse_parcel(open(FIXTURE, 'rb').read())
+    ranks = collections.Counter(nd['rank'] for nd in p['nodes'])
+    assert set(ranks) <= {0, 1, 2, 3, 4}, ranks
+    assert ranks[0] > 0 and sum(v for r, v in ranks.items() if r > 0) > 0, ranks
+    print(f'node rank: OK ({dict(sorted(ranks.items()))})')
+
+
 def check_iof_records():
     """eeu.iof countAndType (research/iof_reader.py): count = bits 0-14,
     type = bit 15 of one u16 -- the "0x80" common case is type 1."""
@@ -416,6 +427,7 @@ def main(argv=None):
     check_tmc_records()
     check_iof_records()
     check_il_entries()
+    check_node_rank()
     if args.map:
         check_map(args.map, args.catalog_offset, args.samples)
     return 0

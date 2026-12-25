@@ -422,6 +422,7 @@ def assign_nodes(blob: bytes, offset: int, size: int,
             if pos + 20 > end:
                 raise ValueError(f'node at {pos}: truncated long record')
             hands = blob[pos + 1]
+            info = blob[pos + 2]
             slots = [struct.unpack_from('<H', blob, pos + 4 + 2 * k)[0]
                      for k in range(8)]
             step, delta = 20, 2
@@ -429,6 +430,7 @@ def assign_nodes(blob: bytes, offset: int, size: int,
             if pos + 10 > end:
                 raise ValueError(f'node at {pos}: truncated short record')
             hands = info0 >> 4
+            info = blob[pos + 1]
             slots = [struct.unpack_from('<H', blob, pos + 2 + 2 * k)[0]
                      for k in range(count)]
             step, delta = 10, 1
@@ -447,6 +449,10 @@ def assign_nodes(blob: bytes, offset: int, size: int,
             'node': node_id,
             'count': count,
             'hands': hands,
+            # s/lRank: the coarsest road layer (0 = mp0 only .. 4 = mg4) that
+            # also has a node at this coordinate; s/lDepth: not established.
+            'rank': info & 7,
+            'depth': info >> 3,
             'refs': refs,
             'long': count > 4,
         })
