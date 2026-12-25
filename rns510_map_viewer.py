@@ -1185,7 +1185,7 @@ class TileSegments(collections.abc.Sequence):
                  "xy", "starts", "left", "right", "seginfo", "road_id", "names",
                  "highway", "speed", "speed_lr", "speed_rl", "speed_conditions",
                  "ban_from", "ban_to", "ban_side", "ban_multi", "ban_paths", "signposts",
-                 "traffic_signs", "lanes",
+                 "traffic_signs", "lanes", "z_levels", "marker", "time_restrictions",
                  "naming", "block", "_segs", "_base_ranges", "__weakref__")
 
     def __init__(self, layer, tile_id, tile_offset, tile_declen, unresolved, arrays=None,
@@ -1231,10 +1231,25 @@ class TileSegments(collections.abc.Sequence):
         self.traffic_signs = arrays.get("traffic_signs", {})
         # Lanes: {segment index: {"lanes", "connections"}} (lazy, mcr._lanes()).
         self.lanes = arrays.get("lanes", {})
+        # Node z-levels ({position: z}, {exc position: z}) and per-segment
+        # end markers (bit0/bit1: left/right end uses exc positions).
+        self.z_levels = arrays.get("z_levels", ({}, {}))
+        self.marker = arrays.get("marker", np.zeros(m, dtype=np.int64))
+        # Time-dependent access restrictions: {segment index: [record, ...]}
+        # (lazy, mcr._time_restrictions()).
+        self.time_restrictions = arrays.get("time_restrictions", {})
         self.naming = None
         self.block = None
         self._segs = None
         self._base_ranges = None
+
+    def end_levels(self, i):
+        """(left end z, right end z) of segment i: grade-separation level of
+        its two end nodes (0 = ground, +1 over, -1 under)."""
+        pos, exc = self.z_levels
+        mk = int(self.marker[i]) if i < len(self.marker) else 0
+        return ((exc if mk & 1 else pos).get(int(self.left[i]), 0),
+                (exc if mk & 2 else pos).get(int(self.right[i]), 0))
 
     @property
     def tiles(self):
@@ -1433,23 +1448,32 @@ def _format_time_term(t):
             parts.append("week-based rule in %s" % _MONTHS[m0 - 1])
         else:
             parts.append("date rule")
-    return " ".join(parts) or "time rule %s" % t
+    return " ".join(parts) or "time rule type %d" % t["type"]
 
 
 def _format_times(times):
-    """A conditional limit's postfix time expression (adas_oot type 0 =
-    AND, 2 = OR) as infix text, e.g. "Mon-Fri 07:00-21:00"."""
+    """A postfix time expression (time-window type 0 = AND, 1 = EXCEPT,
+    2 = OR) as infix text, e.g. "Mon-Fri 07:00-21:00 except Jul-Aug". An
+    operator short of operands takes "always" for the missing left side
+    (e.g. [Jul-Aug] EXCEPT -> "not Jul-Aug"), as ~0.3% of drivable_oot
+    expressions on the disc need."""
+    wrap = lambda x: "(%s)" % x[1] if x[0] != "term" and " " in x[1] else x[1]
     stack = []
     for t in times:
-        if t["type"] in (0, 2) and len(stack) >= 2:
-            b, a = stack.pop(), stack.pop()
-            if t["type"] == 0:
-                stack.append(("and", "%s %s" % (a[1], b[1])))
-            else:
-                wrap = lambda x: "(%s)" % x[1] if x[0] == "and" and " " in x[1] else x[1]
-                stack.append(("or", "%s or %s" % (wrap(a), wrap(b))))
-        else:
-            stack.append(("term", _format_time_term(t)))
+        if t["type"] in (0, 1, 2):
+            if len(stack) >= 2:
+                b, a = stack.pop(), stack.pop()
+                if t["type"] == 0:
+                    stack.append(("and", "%s %s" % (a[1], b[1])))
+                elif t["type"] == 1:
+                    stack.append(("except", "%s except %s" % (wrap(a), wrap(b))))
+                else:
+                    stack.append(("or", "%s or %s" % (wrap(a) if a[0] == "and" else a[1],
+                                                      wrap(b) if b[0] == "and" else b[1])))
+            elif stack and t["type"] == 1:
+                stack.append(("except", "not %s" % wrap(stack.pop())))
+            continue
+        stack.append(("term", _format_time_term(t)))
     return "; ".join(s[1] for s in stack)
 
 
@@ -1782,6 +1806,8 @@ def _point_info(feat, pt_idx):
         "signposts": feat.tile.signposts.get(feat.i) if isinstance(feat, Segment) else None,
         "traffic_signs": feat.tile.traffic_signs.get(feat.i) if isinstance(feat, Segment) else None,
         "lanes": _lane_lines(feat.tile, feat.i) if isinstance(feat, Segment) else None,
+        "end_levels": feat.tile.end_levels(feat.i) if isinstance(feat, Segment) else None,
+        "time_restrictions": feat.tile.time_restrictions.get(feat.i) if isinstance(feat, Segment) else None,
         "layer": feat.get("layer"),
         "tile_id": feat.get("tile_id"),
         "tile_offset": feat.get("tile_offset"),
@@ -7926,6 +7952,7 @@ class App:
             district_summary = self._append_signpost_rows(info)
             self._append_traffic_sign_rows(info)
             self._append_lane_rows(info)
+            self._append_time_restriction_rows(info)
             pron_summary = self._append_pronunciation_row(info["layer"], info["tile_id"])
             zone2_summary = self._append_seg_zone2_row(info["layer"], info["tile_id"])
             zone3a_summary = self._append_seg_zone3a_row(info["layer"], info["tile_id"])
@@ -7985,6 +8012,7 @@ class App:
         self._append_signpost_rows(a)
         self._append_traffic_sign_rows(a)
         self._append_lane_rows(a)
+        self._append_time_restriction_rows(a)
         self._append_pronunciation_row(a["layer"], a["tile_id"])
         self._append_seg_zone2_row(a["layer"], a["tile_id"])
         self._append_seg_zone3a_row(a["layer"], a["tile_id"])
@@ -8158,9 +8186,36 @@ class App:
         direction = {1: "left->right", 2: "right->left"}.get(sign.get("direction"), "both")
         return "%s: %s" % (direction, ", ".join(parts))
 
+    @staticmethod
+    def _format_time_restriction(r):
+        """One time-dependent access restriction as text."""
+        if r["type"] == 1:
+            l2r, r2l = r["drivable_l2r"], r["drivable_r2l"]
+            what = {(0, 0): "closed both ways", (1, 0): "only left->right",
+                    (0, 1): "only right->left", (1, 1): "open both ways"}[(l2r, r2l)]
+            when = _format_times(r["times"]) if r["times"] else "-"
+            return "%s %s (traffic type %d)" % (what, when, r["traffic_type"])
+        return "restriction class %d, time info #%d" % (r["restclass"], r["time_info_id"])
+
+    def _append_time_restriction_rows(self, info):
+        """Panel lines with the picked segment's time-dependent access
+        restrictions (e.g. night or school-hours closures)."""
+        recs = info.get("time_restrictions") or ()
+        for r in recs[:8]:
+            self.points_text.insert("end", "      time restriction: %s\n" % self._format_time_restriction(r))
+        if len(recs) > 8:
+            self.points_text.insert("end", "      time restriction: (+%d more)\n" % (len(recs) - 8))
+        if recs:
+            self.points_text.see("end")
+
     def _append_lane_rows(self, info):
         """Panel lines with the picked segment's lanes (arrows per travel
         direction) and lane connections at its junctions."""
+        lv = info.get("end_levels")
+        if lv and any(lv):
+            word = lambda z: "%+d (%s)" % (z, "over" if z > 0 else "under") if z else "0"
+            self.points_text.insert("end", "      level (grade separation): left end %s, right end %s\n" % (
+                word(lv[0]), word(lv[1])))
         lines = info.get("lanes") or ()
         for line in lines[:12]:
             self.points_text.insert("end", "      %s\n" % line)

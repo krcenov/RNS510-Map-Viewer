@@ -123,6 +123,13 @@ def check_fixture():
     assert pr.split_sign_text(first['text'])[0] == [(67, 'SOFIYSKAYA NABEREZHNAYA'),
                                                    (66, 'СОФИЙСКАЯ НАБЕРЕЖНАЯ')], first['text']
 
+    # Z-levels (alt / exc_alt): signed grade-separation levels per node.
+    z_pos, z_exc = pr.decode_z_levels(blob)
+    assert len(z_pos) == h['alt_cnt'] == 11 and len(z_exc) == h['exc_alt_cnt'] == 3
+    assert set(z_pos.values()) == {1} and set(z_exc.values()) == {1}
+    assert all(i < EXPECTED['positions'] for i in z_pos)
+    assert all(i < EXPECTED['exc_positions'] for i in z_exc)
+
     # Lanes: lane_offs offsets are byte offsets into `lane` (3 bytes per
     # lane); connections point at real junction slots (1-based arms).
     lanes, conns = pr.decode_lanes(blob)

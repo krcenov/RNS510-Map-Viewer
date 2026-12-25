@@ -6313,6 +6313,23 @@ def _lanes(blob, seg_ids, left, right, marker):
     return _LazySegmentMap(decode, seg_ids)
 
 
+def _time_restrictions(blob, seg_ids):
+    """{position in seg_ids: [time-dependent restriction, ...]} from
+    parcel_reader.decode_drivable_time_dependent(), decoded lazily from a
+    copy of the parcel; {} for the ~95% of tiles without the section."""
+    if not len(seg_ids) or len(blob) < _pr.PCL_OFFS_SIZE or not _pr.section_count(
+            blob, "drivable_time_dependent_list"):
+        return {}
+
+    def decode():
+        out = {}
+        for r in _pr.decode_drivable_time_dependent(blob):
+            out.setdefault(r["seg"], []).append(r)
+        return out
+
+    return _LazySegmentMap(decode, seg_ids)
+
+
 def _signposts(blob, seg_ids):
     """{position in seg_ids: [signpost, ...]} from the parcel's `attr`
     section (parcel_reader.decode_signposts_section()), decoded lazily
@@ -6424,7 +6441,9 @@ def build_tile_arrays_from_parcel(blob):
     limit, ...]} (see _adas_speed_limits()), the banned turns
     ("ban_*", _kept_turn_bans()) and "signposts" {kept segment index:
     [signpost, ...]} (_signposts(), lazy) and "traffic_signs" likewise
-    (_traffic_signs(), lazy) and "lanes" (_lanes(), lazy). node_degree/node_coord are the same dicts
+    (_traffic_signs(), lazy), "lanes" (_lanes(), lazy) and "z_levels"
+    (parcel_reader.decode_z_levels(): node z-levels, positions and exc
+    positions). node_degree/node_coord are the same dicts
     build_tile_features_from_parcel() returns, in the same key order.
     Names are not resolved here (the caller maps "road_id" itself)."""
     fast = _pf.decode_arrays(blob)
@@ -6515,6 +6534,12 @@ def build_tile_arrays_from_parcel(blob):
     arrays["signposts"] = _signposts(blob, seg_ids[keep])
     arrays["traffic_signs"] = _traffic_signs(blob, seg_ids[keep])
     arrays["lanes"] = lanes
+    arrays["z_levels"] = _pr.decode_z_levels(blob)
+    arrays["time_restrictions"] = _time_restrictions(blob, seg_ids[keep])
+    mk = bans.get("marker")
+    if mk is not None and len(mk) and len(seg_ids):
+        mk = np.asarray(mk, dtype=np.int64)
+        arrays["marker"] = mk[seg_ids[keep]] if int(seg_ids.max()) < len(mk) else np.zeros(len(keep), np.int64)
 
     # node_degree/node_coord in build_tile_features_from_parcel()'s own
     # insertion order: left then right endpoint of each segment in turn.

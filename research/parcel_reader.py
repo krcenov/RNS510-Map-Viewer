@@ -648,7 +648,13 @@ def decode_adas_oot(blob: bytes) -> list[dict]:
         u8  comp4  if bit6   duration_years:7 duration_sign:1
         u16 comp5  if bit7   start_year:7 duration_weeks:6 f_l_count:3
     """
-    sec = _section_bounds(blob, 'adas_oot_list')
+    return _decode_oot(blob, 'adas_oot_list')
+
+
+def _decode_oot(blob: bytes, list_field: str) -> list[dict]:
+    """Decode an opening/time-window section (adas_oot, drivable_oot; same
+    record layout, see decode_adas_oot())."""
+    sec = _section_bounds(blob, list_field)
     if sec is None:
         return []
     off, cnt, end = sec
@@ -677,7 +683,53 @@ def decode_adas_oot(blob: bytes) -> list[dict]:
             r.update(start_year=v & 0x7F, duration_weeks=(v >> 7) & 0x3F,
                      f_l_count=v >> 13)
         out.append(r)
-    _check_section_end('adas_oot', p, end, len(blob))
+    _check_section_end(list_field[:-5], p, end, len(blob))
+    return out
+
+
+def decode_drivable_time_dependent(blob: bytes) -> list[dict]:
+    """Decode the `drivable_time_dependent` section (time-dependent access
+    restrictions), each record followed through to its `drivable_oot` time
+    windows:
+
+        u16 segIDX
+        u16 drivableInfo   bit0 type
+            type 1: bits1-2 drivable (bit1 lower = right->left, bit2 upper
+                    = left->right allowed while the restriction applies),
+                    bits3-4 traffic_type, bits5-10 no_of_op_or_time
+                    -> 'times' (postfix expression, see
+                    decode_adas_conditions(); drivable_oot also uses type 1
+                    = EXCEPT and a term type 5)
+            type 0: bits1-3 restclass, bits4-15 timeInfoID, then
+                    u8 r_restr_left, u8 r_restr_right
+
+    Raises ValueError if the records do not fill the section exactly or
+    the time-window counts do not match drivable_oot."""
+    sec = _section_bounds(blob, 'drivable_time_dependent_list')
+    if sec is None:
+        return []
+    off, cnt, end = sec
+    oots = _decode_oot(blob, 'drivable_oot_list')
+    out = []
+    p = off
+    k = 0
+    for _ in range(cnt):
+        seg, info = struct.unpack_from('<HH', blob, p)
+        p += 4
+        r = {'seg': seg, 'type': info & 1}
+        if r['type']:
+            n = (info >> 5) & 0x3F
+            r.update(drivable_r2l=(info >> 1) & 1, drivable_l2r=(info >> 2) & 1,
+                     traffic_type=(info >> 3) & 3, times=oots[k:k + n])
+            k += n
+        else:
+            r.update(restclass=(info >> 1) & 7, time_info_id=info >> 4,
+                     r_restr_left=blob[p], r_restr_right=blob[p + 1])
+            p += 2
+        out.append(r)
+    _check_section_end('drivable_time_dependent', p, end, len(blob))
+    if k != len(oots):
+        raise ValueError(f'drivable_oot: used {k} of {len(oots)} time windows')
     return out
 
 
@@ -870,6 +922,31 @@ def decode_overtaking(blob: bytes) -> list[dict]:
         out.append({'seg': v & 0xFFF, 'side_upper': (v >> 12) & 1,
                     'first': (v >> 13) & 1, 'sign_index': v >> 14})
     return out
+
+
+# ---------------------------------------------------------------------------
+# Z-levels (the `alt` / `exc_alt` sections)
+# ---------------------------------------------------------------------------
+def decode_z_levels(blob: bytes) -> tuple[dict[int, int], dict[int, int]]:
+    """({position index: z}, {exc position index: z}) from the `alt` and
+    `exc_alt` sections: 3-byte records u16 nodeIndex, u8 altitude. Despite
+    the schema name the byte is a signed grade-separation level, not a
+    height: +1 a node raised over another road (bridge/overpass), -1 one
+    passing under it (underpass/tunnel); unlisted nodes are level 0."""
+    out = []
+    for name in ('alt_list', 'exc_alt_list'):
+        levels = {}
+        cnt = section_count(blob, name) if len(blob) >= PCL_OFFS_SIZE else 0
+        if cnt:
+            # fixed 3-byte records: the header's own offset is enough
+            off = struct.unpack_from('<H', blob, 2 * _PCL_IDX[name])[0]
+            cnt = max(0, min(cnt, (len(blob) - off) // 3))
+            for k in range(cnt):
+                o = off + 3 * k
+                b = blob[o + 2]
+                levels[blob[o] | (blob[o + 1] << 8)] = b - 256 if b > 127 else b
+        out.append(levels)
+    return out[0], out[1]
 
 
 # ---------------------------------------------------------------------------
