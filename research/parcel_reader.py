@@ -603,6 +603,27 @@ def _check_section_end(name: str, p: int, end: int, blob_len: int) -> None:
         raise ValueError(f'{name}: records end at {p}, section ends at {end}')
 
 
+# Names from the head unit's own Java enums (firmware 1500, A_HDD.frg:
+# vdo/nav/api/shared/types/db/VAdasSpeedLimitType, VAdasOpOrTimeType,
+# VAdasSpeedSignPosition; ids read from each class's <clinit>).
+ADAS_SPEED_LIMIT_TYPES = {
+    0: 'SPEED_LIMIT_TYPE_ADVISORY', 1: 'SPEED_LIMIT_TYPE_SCHOOL',
+    2: 'SPEED_LIMIT_TYPE_RAIN', 3: 'SPEED_LIMIT_TYPE_SNOW',
+    4: 'SPEED_LIMIT_TYPE_TIME', 5: 'SPEED_LIMIT_TYPE_SEASON',
+    6: 'ADAS_SPEED_LANE_DEPENDENT', 7: 'ADAS_SPEED_VARIABLE_SPEED_SIGN',
+}
+ADAS_OP_OR_TIME_TYPES = {
+    0: 'ADAS_OP_AND', 1: 'ADAS_OP_MINUS', 2: 'ADAS_OP_OR',
+    3: 'ADAS_TIME_YMD', 4: 'ADAS_TIME_YWT', 5: 'ADAS_TIME_YMF',
+    6: 'ADAS_TIME_YML', 7: 'ADAS_TIME_YMT',
+}
+ADAS_SPEED_SIGN_POSITIONS = {
+    0: 'ADAS_LEFT_NODE_LEFT_SIDE_OF_STREET', 1: 'ADAS_LEFT_NODE_RIGHT_SIDE_OF_STREET',
+    2: 'ADAS_LEFT_NODE_OVERHEAD', 3: 'ADAS_RIGHT_NODE_LEFT_SIDE_OF_STREET',
+    4: 'ADAS_RIGHT_NODE_RIGHT_SIDE_OF_STREET', 5: 'ADAS_RIGHT_NODE_OVERHEAD',
+}
+
+
 def decode_adas_speed(blob: bytes) -> list[dict]:
     """Decode the `adas_speed` section (conditional speed limits). Record i
     belongs to the adas record whose `no_of_speed_limits` covers it, in
@@ -739,10 +760,12 @@ def decode_adas_conditions(blob: bytes, adas: list | None = None) -> dict[int, l
     no_of_speed_limits -> adas_speed -> no_of_op_or_time -> adas_oot in
     section order. Raises ValueError if the counts do not chain up.
 
-    A record's 'times' is a postfix expression: adas_oot type 0 = AND and
-    type 2 = OR of the two previous terms; type 4 = day-of-week range
-    (start_day 1 = Sunday) and/or time-of-day range; type 3 = date range
-    (months, or a week-based rule). Pass `adas` if already decoded."""
+    A record's 'times' is a postfix expression: time-window type 0 = AND,
+    1 = MINUS (except), 2 = OR of the two previous terms; type 4 = day-of-week
+    range (start_day 1 = Sunday) and/or time-of-day range (YWT); type 3 =
+    date range (YMD: months, or a week-based rule); 5-7 = YMF / YML / YMT
+    (ADAS_OP_OR_TIME_TYPES). A record's 'type' is ADAS_SPEED_LIMIT_TYPES.
+    Pass `adas` if already decoded."""
     if adas is None:
         adas = decode_adas(blob)
     speeds = decode_adas_speed(blob)

@@ -1410,15 +1410,24 @@ def _speed_limits(feat):
     return (None, None, None, None)
 
 
-# Conditional speed limit `type` (adas_speed content bits 0-2). The firmware
-# passes it through uninterpreted; only the two types the data pins down
-# are named (see the wiki's Parcel ADAS page): 4 = time windows (e.g.
-# Poland's 60 km/h at night), 5 = month windows (Finland's winter limits).
-# The others are shown by number; type 7's value is not km/h.
+# Conditional speed limit `type` (adas_speed content bits 0-2), named after
+# the head unit's own VAdasSpeedLimitType enum (parcel_reader.
+# ADAS_SPEED_LIMIT_TYPES; see the wiki's Parcel ADAS page). For a variable
+# speed sign (7) the value byte is not a speed; it matches the 0-5 range of
+# the firmware's VAdasSpeedSignPosition, shown as the sign's position.
 COND_SPEED_TYPES = {
+    0: "advisory",
+    1: "school",
+    2: "rain",
+    3: "snow",
     4: "time-dependent",
     5: "seasonal",
-    7: "type 7, value not km/h",
+    6: "lane-dependent",
+    7: "variable speed sign",
+}
+_SIGN_POSITIONS = {
+    0: "left end, left side", 1: "left end, right side", 2: "left end, overhead",
+    3: "right end, left side", 4: "right end, right side", 5: "right end, overhead",
 }
 _WEEKDAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -1450,12 +1459,16 @@ def _format_time_term(t):
             parts.append("week-based rule in %s" % _MONTHS[m0 - 1])
         else:
             parts.append("date rule")
-    return " ".join(parts) or "time rule type %d" % t["type"]
+    # Terms 5-7 are the firmware's ADAS_TIME_YMF / _YML / _YMT, whose fields
+    # are not decoded: show the firmware name.
+    return " ".join(parts) or "time rule %s" % pr.ADAS_OP_OR_TIME_TYPES.get(
+        t["type"], "type %d" % t["type"]).replace("ADAS_TIME_", "")
 
 
 def _format_times(times):
     """A postfix time expression (time-window type 0 = AND, 1 = EXCEPT,
-    2 = OR) as infix text, e.g. "Mon-Fri 07:00-21:00 except Jul-Aug". An
+    2 = OR: the firmware's ADAS_OP_AND / _MINUS / _OR) as infix text,
+    e.g. "Mon-Fri 07:00-21:00 except Jul-Aug". An
     operator short of operands takes "always" for the missing left side
     (e.g. [Jul-Aug] EXCEPT -> "not Jul-Aug"), as ~0.3% of drivable_oot
     expressions on the disc need."""
@@ -1482,7 +1495,10 @@ def _format_times(times):
 def _format_speed_condition(c):
     """One conditional limit as text, e.g. "60 km/h 23:00-24:00 or
     00:00-05:00 (time-dependent)"."""
-    value = ("value %d" % c["speed"]) if c["type"] == 7 else ("%d km/h" % c["speed"])
+    if c["type"] == 7:
+        value = "sign at %s" % _SIGN_POSITIONS.get(c["speed"], "position %d" % c["speed"])
+    else:
+        value = "%d km/h" % c["speed"]
     when = _format_times(c["times"]) if c["times"] else ""
     direction = {1: " left->right", 2: " right->left"}.get(c["direction"], "")
     label = COND_SPEED_TYPES.get(c["type"], "type %d" % c["type"])
