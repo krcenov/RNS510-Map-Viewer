@@ -2282,8 +2282,8 @@ class MapData:
         self.tile_caches = {layer: {} for layer in ALL_LAYERS}  # per-layer decode cache
         # Per-layer REAL node-connectivity cache (a later session --
         # replaces the old resolve_topology_adjacency() search/shift-
-        # scoring entirely, see research/mp0-parcel-internals.md and the
-        # wiki's MAP_COMPRESSED Container Format page): {layer: {tile_id:
+        # scoring entirely, see the wiki's Parcel Core Sections and
+        # MAP_COMPRESSED Container Format pages): {layer: {tile_id:
         # {"node_degree": {node_id: int}, "unresolved": bool}}}.
         # `node_degree` is the real, literal count of segment endpoints
         # touching each node -- no confidence, no shift, no search --
@@ -3218,8 +3218,8 @@ class MapData:
     def decode_tile(self, layer, tile_id, want_adjacency=False, want_seg_predict=False):
         """Decompress one tile and decode it with the REAL segment/node
         parcel model (a later session -- `mcr.build_tile_arrays_from_
-        parcel()`, see `research/mp0-parcel-internals.md` and the wiki's
-        MAP_COMPRESSED Container Format page for the full writeup of why
+        parcel()`, see the wiki's Parcel Core Sections and
+        MAP_COMPRESSED Container Format pages for the full writeup of why
         this replaces `decode_features()`'s own polyline model). Returns a
         TileSegments: the tile's segments as arrays, read one at a time
         as dict-like Segment views. Each

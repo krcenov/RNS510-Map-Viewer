@@ -6119,8 +6119,8 @@ def extract_pronunciations(raw, abc_path=None):
 # Parcel-model adapter (real segment/node geometry, see research/parcel_
 # reader.py) -- replaces decode_features()/decode_topology()/resolve_
 # topology_adjacency()'s own polyline/searched-table model for anything
-# connectivity-sensitive. See research/mp0-parcel-internals.md and the
-# wiki's MAP_COMPRESSED Container Format page for why.
+# connectivity-sensitive. See the wiki's Parcel Core Sections and
+# MAP_COMPRESSED Container Format pages for why.
 # ---------------------------------------------------------------------------
 def build_tile_features_from_parcel(blob, name_lookup=None):
     """Adapt parcel_reader.parse_parcel()'s real segment/node model into

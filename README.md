@@ -72,9 +72,11 @@ page for the real-world procedure.
   `swl_5238_reader.py`, the firmware/SWL-disc research log.
 - `research/parcel_reader.py` — the **inside** of an `mp0`/`mg1`–`mg4` tile: the
   326-byte parcel header, positions, variable-length segments, nodes
-  (connectivity), shapes and address lists. See
-  `research/mp0-parcel-internals.md`; this corrects the "coordinate region is a
-  polyline / search for a topology table" model in the tile reader.
+  (connectivity), shapes and address lists, plus speed limits, turn
+  restrictions, signposts, traffic signs, lanes, z-levels and time restrictions.
+  See the wiki's [Parcel core sections](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Parcel-Core-Sections)
+  page; this corrects the "coordinate region is a polyline / search for a
+  topology table" model in the tile reader.
 - `research/parcel_fast.py` — optional Numba-compiled version of the same decode,
   used by the viewer when `numba` is installed (~4x faster tile loading). It
   falls back to `parcel_reader.py`, which stays the reference, for any parcel it
