@@ -5868,6 +5868,24 @@ class App:
                 return "%s (%.4f, %.4f)" % (near[0].name, lat, lon)
         return "%.5f, %.5f" % (lat, lon)
 
+    def _poi_display(self, poi):
+        """`poi` with a name and category to show. A link or entry point
+        (a partition with no category; POI.DB3 names it only "Link Point"
+        / "Entry Point") takes the name of the POI it belongs to
+        (Poi_Relation) and "<point label>: <that POI's category>"."""
+        c = self.data.poi_cache if self.data is not None else None
+        meta = (c or {}).get("partitions", {}).get(poi.get("partition_id")) or {}
+        if poi.get("name") or meta.get("category_name") or not c or "poi_id" not in poi:
+            return poi
+        label = meta.get("point_label") or ""
+        k = poidb.poi_parent_index(c, poi["poi_id"])
+        if k is None:
+            return dict(poi, name=label or None, category_name=label or None)
+        pmeta = c["partitions"].get(int(c["partition_id"][k])) or {}
+        cat = pmeta.get("category_name") or ""
+        return dict(poi, name=c["name"][k] or cat or label or None,
+                    category_name=": ".join(x for x in (label, cat) if x) or None)
+
     def hmi_map_objects(self, cx, cy):
         """The map objects drawn under canvas pixel (cx, cy), for the
         firmware's map-touch flow: the destination and stopovers, saved
@@ -5887,7 +5905,10 @@ class App:
             if d2 is not None:
                 found.append((d2, kind, {"type": kind, "name": e.get("name") or category or "POI",
                                          "lon": e["lon"], "lat": e["lat"], "category": category}))
-        order = {"dest": 0, "fav": 1, "poi": 2}
+        order = {"tmc": 0, "dest": 0, "fav": 1, "poi": 2}
+        if self.tmc_highlight and self.show_traffic_var.get():
+            lon, lat = self.tmc_highlight[0][0]
+            add("tmc", {"name": getattr(self, "tmc_highlight_label", "TMC"), "lon": lon, "lat": lat}, 15, 22)
         if self.hmi.destination:
             add("dest", self.hmi.destination, 20, 24)
         for e in self.hmi.stopovers:
@@ -5902,7 +5923,8 @@ class App:
                 # above the POI point (pins stand on it, rings sit on it).
                 e = icons.get(poi.get("partition_id")) or {}
                 up = e["hotspot_y"] - e["h"] / 2.0 if e else 0.0
-                add("poi", poi, up, POI_PICK_RADIUS_PX + 4, poi.get("category_name") or "")
+                shown = self._poi_display(poi)
+                add("poi", shown, up, POI_PICK_RADIUS_PX + 4, shown.get("category_name") or "")
         found.sort(key=lambda t: (order[t[1]], t[0]))
         seen, out = set(), []
         for _d2, _kind, o in found:
@@ -6453,6 +6475,7 @@ class App:
                     "TMC location %s %d: not found (or the detailed road layer is still loading)." % (code, number))
                 return
             self.tmc_highlight = lines
+            self.tmc_highlight_label = "TMC location %s %d" % (code, number)
             lons = [p[0] for line in lines for p in line]
             lats = [p[1] for line in lines for p in line]
             clat = (min(lats) + max(lats)) / 2
@@ -8442,6 +8465,7 @@ class App:
         # Firmware screens and buttons drawn on the map get the click first,
         # top-most first.
         self._click_taken = False
+        self._drag_live = False
         for w in list(reversed(self.hmi_widgets)):
             hit = getattr(w, "canvas_hit", None)
             if hit is not None and hit(event.x, event.y):
@@ -8461,25 +8485,42 @@ class App:
         if self._drag_start is None:
             return
         sx, sy, px, py = self._drag_start
+        if self._within_tap(event, self._drag_start) and not getattr(self, "_drag_live", False):
+            return   # still a touch: the map does not move yet
+        self._drag_live = True
         self.pan_x = px + (event.x - sx)
         self.pan_y = py + (event.y - sy)
         self.canvas.set_pan(self.pan_x, self.pan_y)
         self._schedule_viewport_check()
+
+    def _within_tap(self, event, start):
+        """True while a press at `start` has not moved far enough to be a
+        drag. With the firmware: the open map screen's WMap
+        DragDetectionThreshold (800x480 pixels, 10 on the map), as the unit;
+        without it any movement drags."""
+        if start is None:
+            return False
+        if not fwm.available(self):
+            return event.x == start[0] and event.y == start[1]
+        thr = fwm.drag_threshold(self, getattr(self, "map_focus_screen", fwm.MAP_SCREEN))
+        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        return abs(event.x - start[0]) <= thr * w / 800.0 and abs(event.y - start[1]) <= thr * h / 480.0
 
     def _on_drag_end(self, event):
         # Reconcile: a real _redraw() from the final pan_x/pan_y, so item
         # positions are exact (not accumulated-move drift) and anything
         # newly revealed at the canvas edges gets drawn.
         start = self._drag_start
+        live = getattr(self, "_drag_live", False)
         self._drag_start = None
+        self._drag_live = False
         if getattr(self, "_click_taken", False):
             self._click_taken = False
             return
         if self.center_lon is not None:
-            # A touch without dragging: the firmware's map-touch flow
-            # (objects under the finger -> options, a list, or "none").
-            if (start is not None and abs(event.x - start[0]) <= 3 and abs(event.y - start[1]) <= 3
-                    and fwm.available(self)):
+            # A touch that never became a drag: the firmware's map-touch
+            # flow (objects under the finger -> options, a list, or "none").
+            if not live and fwm.available(self) and self._within_tap(event, start):
                 self.pan_x, self.pan_y = start[2], start[3]
                 self.canvas.set_pan(self.pan_x, self.pan_y)
                 fwm.map_clicked(self, event.x, event.y)
@@ -8897,6 +8938,7 @@ class App:
             locs, walked, lines = result
             if lines:
                 self.tmc_highlight = lines
+                self.tmc_highlight_label = "TMC location " + ", ".join("%s %d" % (c, n) for c, n, _d in locs[:3])
                 self._redraw()
             words = {"p": "positive", "n": "negative"}
             text = "; ".join("%s %d (%s direction)" % (code, num, words[d]) for code, num, d in locs[:6])

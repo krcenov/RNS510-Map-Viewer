@@ -399,8 +399,24 @@ def load_poi_cache(db_path):
         cur.execute("SELECT Poi_ID, Coordinate, PoiPartition_ID, Name FROM Poi_BaseAttributes")
         rows = cur.fetchall()
         partitions = _load_poi_partitions_from_conn(conn)
+        # Poi_Relation: Related_Poi_ID (a link or entry point) -> Poi_ID
+        # (the POI it belongs to); sorted by the point for searchsorted.
+        cur.execute("SELECT Related_Poi_ID, Poi_ID FROM Poi_Relation")
+        rel = np.array(cur.fetchall(), dtype=np.int64).reshape(-1, 2)
+        # Partitions without a category hold such points: their POIs have
+        # no name, only a Name_String_ID ("Link Point", "Entry Point").
+        for pid, meta in partitions.items():
+            meta["point_label"] = None
+            if meta.get("category_name") is None:
+                r = cur.execute(
+                    "SELECT s.Value FROM Poi_BaseAttributes b JOIN String_BaseAttributes s "
+                    "ON s.String_ID = b.Name_String_ID WHERE b.PoiPartition_ID = ? AND b.Name IS NULL LIMIT 1",
+                    (pid,)).fetchone()
+                meta["point_label"] = r[0] if r else None
     finally:
         conn.close()
+    order = np.argsort(rel[:, 0], kind="stable")
+    rel_point, rel_parent = rel[order, 0], rel[order, 1]
     poi_id = np.array([r[0] for r in rows], dtype=np.int64)
     coord = np.array([r[1] for r in rows], dtype=np.int64)
     partition_id = np.array([r[2] if r[2] is not None else -1 for r in rows], dtype=np.int32)
@@ -434,7 +450,27 @@ def load_poi_cache(db_path):
         "name": name,
         "name_upper": name_upper,
         "partitions": partitions,
+        "rel_point": rel_point,
+        "rel_parent": rel_parent,
+        "id_order": np.argsort(poi_id, kind="stable"),
     }
+
+
+def poi_parent_index(cache, poi_id):
+    """Cache index of the POI that link/entry point `poi_id` belongs to
+    (Poi_Relation), or None."""
+    pts = cache.get("rel_point")
+    if pts is None or not len(pts):
+        return None
+    k = int(np.searchsorted(pts, poi_id))
+    if k >= len(pts) or pts[k] != poi_id:
+        return None
+    parent = cache["rel_parent"][k]
+    ids, order = cache["poi_id"], cache["id_order"]
+    j = int(np.searchsorted(ids, parent, sorter=order))
+    if j >= len(ids) or ids[order[j]] != parent:
+        return None
+    return int(order[j])
 
 
 def search_pois(cache, query, limit=40):

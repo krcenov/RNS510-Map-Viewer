@@ -1,0 +1,421 @@
+"""
+test_fw_menus.py -- tests for the firmware-drawn menus (rns510_fwmenus.py)
+on the real map.
+
+Run with:
+    py test_fw_menus.py
+
+Needs a firmware image (rns510_fwmenus.DEFAULT_FIRMWARE) and the reference
+disc at BASE/Archives/CD_8555.ISO; skipped (exit 0) when either is
+missing. test_map_viewer.py covers the viewer with the firmware menus off.
+
+The window is fully transparent: everything is checked from the viewer's
+state and from the images it hands to OpenGL, never from a screen capture.
+"""
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "research"))
+
+import rns510_map_viewer as viewer  # noqa: E402
+
+fwm = viewer.fwm
+hmi = viewer.hmi
+ISO_PATH = os.path.join(HERE, "BASE", "Archives", "CD_8555.ISO")
+SOFIA = (23.3219, 42.6977)
+T0 = time.time()
+
+
+def log(msg):
+    print("[%5.1fs] %s" % (time.time() - T0, msg), flush=True)
+
+
+class Ev:
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+
+
+class Harness:
+    def __init__(self):
+        import tkinter as tk
+        viewer.VIEWER_CONFIG_PATH = os.path.join(tempfile.mkdtemp(), "cfg.json")
+        self.root = tk.Tk()
+        self.root.attributes("-alpha", 0.0)
+        self.app = viewer.App(self.root)
+        self.root.geometry("1500x950+10+10")
+        end = time.time() + 90
+        while self.app.hmi_fw is None and self.app.hmi_fw_error is None and time.time() < end:
+            self.root.update()
+            time.sleep(0.05)
+        assert self.app.hmi_fw is not None, "firmware menus did not load: %r" % self.app.hmi_fw_error
+        self.settle(40)
+
+    def settle(self, n=15):
+        app = self.app
+        end = time.time() + 60
+        while app._redraw_state is not None and time.time() < end:
+            self.root.update()
+        for _ in range(n):
+            self.root.update()
+            time.sleep(0.02)
+
+    def load_map(self, span_m=1000):
+        app = self.app
+        data = viewer.MapData(ISO_PATH)
+        data.load()
+        data.load_heavy_layer()
+        data.load_bbox_indexes()
+        data.load_poi_data()
+        app.data = data
+        lon, lat = SOFIA
+        w, h = app.canvas.winfo_width(), app.canvas.winfo_height()
+        app.center_lon, app.center_lat = lon, lat
+        app.scale = viewer.scale_for_zoom_span_m(span_m * viewer.SCREEN_HEIGHT_M, w, h)
+        app.pan_x, app.pan_y = app.home_pan()
+        half = span_m * viewer.SCREEN_HEIGHT_M / 111320.0 * 1.5
+        a = data.ensure_area_loaded(lon - half * 1.6, lon + half * 1.6, lat - half, lat + half, app.scale,
+                                    allowed_layers=app._get_allowed_layers(), want_adjacency=False)
+        app.features = a["features"]
+        app._redraw()
+        self.settle()
+        self.settle()
+
+    # 800x480 unit-screen coordinates of a canvas point / of (lon, lat)
+    def unit_xy(self, lon, lat):
+        app = self.app
+        x, y = app._to_canvas_nopan(lon, lat)
+        w, h = app.canvas.winfo_width(), app.canvas.winfo_height()
+        return (x + app.pan_x) * 800.0 / w, (y + app.pan_y) * 480.0 / h
+
+    def canvas_xy(self, ux, uy):
+        w, h = self.app.canvas.winfo_width(), self.app.canvas.winfo_height()
+        return ux * w / 800.0, uy * h / 480.0
+
+    def tap(self, cx, cy):
+        self.app._on_drag_start(Ev(cx, cy))
+        self.app._on_drag_end(Ev(cx, cy))
+        self.settle(5)
+
+    def top(self):
+        w = self.app.hmi_widgets[-1]
+        return getattr(w, "fw_panel", None) or w
+
+    def press(self, panel, name):
+        """Click the middle of a firmware widget by name."""
+        spots = [(x + w / 2.0, y + h / 2.0) for (n, _ev, x, y, w, h, st) in panel.hotspots if n == name]
+        assert spots, "no hotspot %r on %s" % (name, panel.screen)
+        panel.dispatch(*spots[0])
+        self.settle(5)
+
+    def screens(self):
+        return [str(getattr(w, "screen", "")) for w in self.app.hmi_widgets if w.winfo_ismapped()]
+
+
+def near(a, b, tol=0.6):
+    return abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol
+
+
+def check_layout(t):
+    app = t.app
+    sw, sh = app.screen_frame.winfo_width(), app.screen_frame.winfo_height()
+    cw, ch = app.canvas.winfo_width(), app.canvas.winfo_height()
+    assert cw >= sw - 10 and ch >= sh - 10, "canvas %dx%d must fill the screen %dx%d" % (cw, ch, sw, sh)
+    assert not app.status_bar.winfo_ismapped(), "the status strip is hidden when the firmware is there"
+    log("layout: canvas %dx%d fills the screen opening, status strip hidden -- OK" % (cw, ch))
+
+
+def check_centre_point(t):
+    app = t.app
+    assert fwm.centre_point(app, fwm.MAP_SCREEN) == (400, 330)
+    assert fwm.centre_point(app, fwm.MAP_GPS_SCREEN) == (400, 265)
+    app.hmi_car_centre()
+    t.settle()
+    pos = t.unit_xy(app.center_lon, app.center_lat)
+    assert near(pos, (400, 330)), "current position at %r, expected the CenterPoint (400, 330)" % (pos,)
+    app.on_knob_zoom(1)
+    t.settle()
+    assert near(t.unit_xy(app.center_lon, app.center_lat), (400, 330)), "knob zoom must keep the position"
+    app.on_knob_zoom(-1)
+    t.settle()
+    vc = app.hmi_view_center()
+    assert abs(vc[0] - app.center_lon) < 1e-9 and abs(vc[1] - app.center_lat) < 1e-9
+    log("centre point: position at (400, 330) after car centre and zoom; view centre = position -- OK")
+
+
+def check_map_bar(t):
+    app = t.app
+    end = time.time() + 5
+    while not fwm.map_bar_open(app) and time.time() < end:
+        t.settle(5)
+    assert fwm.map_bar_open(app), "the firmware map bar opens with the map"
+    def car_centre_shown():
+        t.settle(30)   # the bar checks every 300 ms
+        return any(getattr(w, "regions", None) == [(700, 85, 100, 80)] for w in app.hmi_widgets)
+    app._on_drag_start(Ev(300, 200))
+    app._on_drag_move(Ev(340, 230))
+    app._on_drag_end(Ev(340, 230))
+    assert car_centre_shown(), "car-centre button shows once the map is moved"
+    app.hmi_car_centre()
+    assert not car_centre_shown(), "car-centre button hides on the centre point"
+    assert near(t.unit_xy(app.center_lon, app.center_lat), (400, 330))
+    log("map bar: open with the map; car-centre button only while moved -- OK")
+
+
+def check_map_tap(t):
+    app = t.app
+    app.hmi.memory = []
+    dest = hmi.HmiState.entry("TEST DEST", SOFIA[0] + 0.002, SOFIA[1] - 0.001)
+    app.hmi.set_destination(dest)
+    app._redraw()
+    t.settle()
+    W, H = app.canvas.winfo_width(), app.canvas.winfo_height()
+
+    # empty spot -> the "no objects" pop-up; its OK closes it
+    empty = next((x, y) for y in range(int(H * 0.25), int(H * 0.7), 9) for x in range(int(W * 0.1), int(W * 0.6), 9)
+                 if not app.hmi_map_objects(x, y))
+    t.tap(*empty)
+    assert t.screens()[-1] == "Overlay_PO_MAP_CLICKED_NO_OBJECTS", t.screens()
+    t.press(app.hmi_widgets[-1], "Button1_1")
+    assert "Overlay_PO_MAP_CLICKED_NO_OBJECTS" not in t.screens()
+
+    # the destination flag -> Destination screen
+    k = app._icon_scale
+    dx, dy = app._to_canvas_nopan(dest["lon"], dest["lat"])
+    t.tap(dx + app.pan_x, dy + app.pan_y - 15 * k)
+    assert t.screens()[-1] == "Menu_MAP_OBJECT_OPTIONS_DESTINATION", t.screens()
+    assert "TEST DEST" in t.top().texts["Text_2"]
+    app.hmi_close_all()
+    t.settle()
+
+    # a POI on its own -> POI options; Save stores it
+    single = None
+    for p in app._rendered_pois:
+        e = app.data.poi_icons.get(p["partition_id"]) or {}
+        up = (e["hotspot_y"] - e["h"] / 2.0) * k if e else 0.0
+        px, py = app._to_canvas_nopan(p["lon"], p["lat"])
+        px, py = px + app.pan_x, py + app.pan_y - up
+        if 60 < px < W - 60 and 60 < py < H - 90 and len(app.hmi_map_objects(px, py)) == 1:
+            single = (px, py, p)
+            break
+    assert single, "no lone POI icon on screen to tap"
+    t.tap(single[0], single[1])
+    assert t.screens()[-1] == "Menu_MAP_OBJECT_OPTIONS_POI_NOGUIDANCE", t.screens()
+    assert t.top().texts["LabelText_1"] not in ("POI", None, ""), t.top().texts
+    t.press(t.top(), "ButtonSave_1")
+    # entries keep 6 decimals (HmiState.entry)
+    assert len(app.hmi.memory) == 1 and abs(app.hmi.memory[0]["lon"] - single[2]["lon"]) < 1e-6, app.hmi.memory
+    app.hmi_close_all()
+    t.settle()
+
+    # the same spot now holds the saved destination and the POI -> list
+    app._redraw()
+    t.settle()
+    t.tap(single[0], single[1])
+    assert t.screens()[-1] == "Menu_MAP_SEL_OBJECT", t.screens()
+    rows = t.top().lists["List_1"]["rows"]
+    assert len(rows) == 2, rows
+    t.top().handlers["List_1"](0)
+    t.settle(5)
+    assert t.screens()[-1] == "Menu_MAP_OBJECT_OPTIONS_FAV_NOGUIDANCE", t.screens()
+    app.hmi_close_all()
+    t.settle()
+
+    # a drag opens nothing
+    app._on_drag_start(Ev(300, 300))
+    app._on_drag_move(Ev(360, 330))
+    app._on_drag_end(Ev(360, 330))
+    t.settle(5)
+    assert not any(s.startswith(("Menu_MAP_OBJECT", "Menu_MAP_SEL", "Overlay_PO_MAP")) for s in t.screens())
+    app.hmi.memory = []
+    app.hmi.destination = None
+    app.hmi_car_centre()
+    t.settle()
+    log("map tap: none -> pop-up, flag -> Destination, POI -> options + Save, two -> Select object, "
+        "drag -> nothing -- OK")
+
+
+def check_poi_points(t):
+    """Link / entry points (partitions without a category) are named after
+    the POI they belong to (Poi_Relation)."""
+    import numpy as np
+    app = t.app
+    c = app.data.poi_cache
+    labels = {pid: m.get("point_label") for pid, m in c["partitions"].items() if m.get("category_name") is None}
+    assert "Entry Point" in labels.values() and "Link Point" in labels.values(), labels
+    entry_pid = next(pid for pid, l in labels.items() if l == "Entry Point")
+    k = int(np.flatnonzero(c["partition_id"] == entry_pid)[0])
+    poi = {"poi_id": int(c["poi_id"][k]), "partition_id": entry_pid, "name": c["name"][k],
+           "lon": float(c["lon"][k]), "lat": float(c["lat"][k]), "category_name": None}
+    shown = app._poi_display(poi)
+    j = viewer.poidb.poi_parent_index(c, poi["poi_id"])
+    assert j is not None and shown["name"] == (c["name"][j] or shown["name"]), (shown, j)
+    assert shown["category_name"].startswith("Entry Point"), shown
+    log("POI points: Link Point / Entry Point labels read; an entry point shows %r (%s) -- OK"
+        % (shown["name"], shown["category_name"]))
+
+
+def check_threshold_and_tmc(t):
+    app = t.app
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+    W, H = app.canvas.winfo_width(), app.canvas.winfo_height()
+    assert fwm.drag_threshold(app, fwm.MAP_SCREEN) == 10
+    thr_px = 10 * W / 800.0
+    empty = next((x, y) for y in range(int(H * 0.25), int(H * 0.7), 9) for x in range(int(W * 0.1), int(W * 0.6), 9)
+                 if not app.hmi_map_objects(x, y) and not app.hmi_map_objects(x + thr_px - 2, y))
+    pan0 = (app.pan_x, app.pan_y)
+    # moving less than the threshold: the map stays and it is a tap
+    app._on_drag_start(Ev(*empty))
+    app._on_drag_move(Ev(empty[0] + thr_px - 2, empty[1]))
+    assert (app.pan_x, app.pan_y) == pan0, "the map must not move inside DragDetectionThreshold"
+    app._on_drag_end(Ev(empty[0] + thr_px - 2, empty[1]))
+    t.settle(5)
+    assert t.screens()[-1] == "Overlay_PO_MAP_CLICKED_NO_OBJECTS", t.screens()
+    app.hmi_widgets[-1].destroy()
+    # past it: a drag, no tap
+    app._on_drag_start(Ev(*empty))
+    app._on_drag_move(Ev(empty[0] + thr_px + 5, empty[1]))
+    assert app.pan_x != pan0[0], "the map moves once past the threshold"
+    app._on_drag_end(Ev(empty[0] + thr_px + 5, empty[1]))
+    t.settle(5)
+    assert not any(s.startswith("Overlay_PO_MAP") for s in t.screens())
+    app.hmi_car_centre()
+    t.settle()
+
+    # a highlighted TMC location -> the traffic-event screen
+    lon, lat = SOFIA
+    app.tmc_highlight = [[(lon + 0.0012, lat + 0.0012), (lon + 0.0018, lat + 0.0012)]]
+    app.tmc_highlight_label = "TMC location 801 9999"
+    app.show_traffic_var.set(True)
+    app._redraw()
+    t.settle()
+    x, y = app._to_canvas_nopan(lon + 0.0012, lat + 0.0012)
+    t.tap(x + app.pan_x, y + app.pan_y - 15 * app._icon_scale)
+    assert t.screens()[-1] == "Menu_MAP_OBJECT_OPTIONS_TRAFFICEVENT_TMC", t.screens()
+    assert "801 9999" in t.top().texts["Text_Area_1"]
+    app.hmi_close_all()
+    app.tmc_highlight = []
+    app._redraw()
+    t.settle()
+    log("drag threshold: under 10 px is a tap and the map stays, past it a drag; TMC location -> "
+        "traffic-event screen -- OK")
+
+
+def check_map_gps(t):
+    app = t.app
+    app._map_bar_hidden = True
+    app.hmi_close_all()
+    t.settle()
+    before = app.hmi_view_center()
+    got = []
+    ov = fwm.map_gps(app, got.append)
+    t.settle()
+    assert near(app.map_focus_px(), t.canvas_xy(400, 265), 0.01)
+    after = app.hmi_view_center()
+    assert abs(after[0] - before[0]) < 1e-9 and abs(after[1] - before[1]) < 1e-9, \
+        "Map/GPS keeps the place under its own centre point"
+    items = app.canvas._screen_overlays[id(ov)]
+    img, x, y, w, h = items[-1]
+    cx, cy = t.canvas_xy(400, 265)
+    assert abs(x + w / 2.0 - cx) <= 1 and abs(y + h / 2.0 - cy) <= 1, "graticule centred on (400, 265)"
+    gw, gh = t.canvas_xy(245, 270)
+    assert abs(w - gw) <= 1 and abs(h - gh) <= 1, "graticule is the firmware's 245x270 image, scaled"
+    t.press(ov, "OK_Button_1")
+    assert got and abs(got[0]["lon"] - before[0]) < 1e-6, got
+    assert app.map_focus_screen == fwm.MAP_SCREEN
+    app.hmi_close_all()
+    app.hmi.destination = None
+    app.hmi_car_centre()
+    t.settle()
+    log("Map/GPS: centre point (400, 265), place kept, firmware graticule there, OK returns it -- OK")
+
+
+def check_preview_maps(t):
+    app = t.app
+    app.hmi_close_all()
+    lon, lat = SOFIA
+    idx, dist, _radius, rows = fwm.poi_search(app, lon, lat)
+    res = fwm.hmi_results(app, idx, dist, rows[1][1])
+    fwm.poi_results(app, "test", res)
+    det = fwm.poi_detail(app, res, 0)
+    t.settle()
+    t.press(det, "MapBtn_1")
+    assert t.screens()[-1] == "Menu_NAV_SELECT_POIDEST_MAP", t.screens()
+    assert near(t.unit_xy(res[0]["lon"], res[0]["lat"]), (387, 225)), "POI at the screen's centre point"
+    assert len(t.screens()) == 1, "list and details are hidden under the map screen"
+    t.press(t.top(), "BT_Show_Details_1")
+    assert t.screens() == ["Menu_NAV_SELECT_POIDEST_LIST", "Menu_NAV_SELECT_POIDEST_DETAIL"], t.screens()
+    assert app.map_focus_screen == fwm.MAP_SCREEN and app.hmi_poi_selected is None
+    app.hmi_close_all()
+
+    # destination memory: list -> details -> Show on map -> back -> Select
+    a = hmi.HmiState.entry("MEM A", lon + 0.003, lat + 0.001)
+    b = hmi.HmiState.entry("MEM B", lon - 0.003, lat - 0.001)
+    app.hmi.memory = [a, b]
+    lst = fwm.dest_list(app, "memory")
+    t.settle()
+    lst.handlers["List_1"](0)
+    t.settle(5)
+    det = t.top()
+    assert det.screen == "Menu_NAV_SELECT_DESTMEM_DETAILS", det.screen
+    t.press(det, "NextBtn_1")
+    assert "MEM B" in det.texts["Text_2"]
+    t.press(det, "MAPBtn_1")
+    assert t.screens()[-1] == "Menu_NAV_SELECT_DESTMEM_MAP", t.screens()
+    assert near(t.unit_xy(b["lon"], b["lat"]), (387, 225))
+    t.press(t.top(), "BT_Show_Details_1")
+    assert t.screens()[-1] == "Menu_NAV_SELECT_DESTMEM_DETAILS"
+    t.press(det, "SelectBtn_1")
+    t.settle()
+    assert app.hmi.destination and app.hmi.destination["name"] == "MEM B"
+    app.hmi.memory = []
+    app.hmi.destination = None
+    app.hmi_close_all()
+    log("list maps: POI and memory entries at (387, 225), Details back, Select sets the destination -- OK")
+
+
+def check_spellers(t):
+    app = t.app
+    got = []
+    fwm.number_speller(app, "12", got.append)
+    t.settle()
+    t.top().dispatch(480, 115)        # key "2"
+    t.top().dispatch(750, 395)        # OK
+    t.settle()
+    assert got == ["122"], got
+    got = []
+    fwm.gps_speller(app, "lat", 42.6977, got.append)
+    t.settle()
+    t.top().dispatch(750, 395)        # OK unchanged
+    t.settle()
+    assert got and abs(got[0] - 42.6977) < 0.0005, got
+    app.hmi_close_all()
+    log("spellers: house number 12 + 2 -> 122; GPS latitude round-trips -- OK")
+
+
+def main():
+    if not os.path.exists(fwm.DEFAULT_FIRMWARE) or not os.path.exists(ISO_PATH):
+        print("SKIPPED: needs %s and %s" % (fwm.DEFAULT_FIRMWARE, ISO_PATH))
+        return
+    t = Harness()
+    t.load_map()
+    check_layout(t)
+    check_centre_point(t)
+    check_map_bar(t)
+    check_map_tap(t)
+    check_poi_points(t)
+    check_threshold_and_tmc(t)
+    check_map_gps(t)
+    check_preview_maps(t)
+    check_spellers(t)
+    t.root.destroy()
+    log("ALL FIRMWARE MENU TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

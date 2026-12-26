@@ -432,13 +432,41 @@ def dest_list(app, which, edit=False):
             app.hmi.save()
             p.set_content(lists={"List_1": dict(p.lists["List_1"], rows=[x["name"] for x in entries])})
         else:
-            app.hmi_go_to_destination(e)
+            dest_details(app, which, entries, r)
     title = T(titles[which]) + (" - " + T(804) if edit else "")
     screen = "Menu_NAV_SELECT_LASTDEST_LIST" if which == "last" else (
         "Menu_NAV_SELECT_TOPDEST_LIST" if which == "fav" else "Menu_NAV_SELECT_DESTMEM_LIST")
     p = single_list(app, screen, title, [e["name"] for e in entries], pick,
                     title_widget=_label_of(app.hmi_fw.screens[screen], "Title_2"))
     p.set_content(hidden={"Search_Button_1", "ListOrder_ControlDropDown_1", "Button_1"})
+    return p
+
+
+DEST_SCREENS = {"last": "LASTDEST", "memory": "DESTMEM", "fav": "TOPDEST"}
+
+
+def dest_details(app, which, entries, k):
+    """Menu_NAV_SELECT_<LASTDEST|DESTMEM|TOPDEST>_DETAILS: one entry with
+    Prev / Next, Show on map (the list's _MAP screen) and Select."""
+    base = "Menu_NAV_SELECT_%s_" % DEST_SCREENS[which]
+    cur = [k]
+
+    def texts():
+        e = entries[cur[0]]
+        return {"Text_2": "%s\n\n%s" % (e["name"], _object_text(app, e))}
+
+    def states():
+        return {"PrevBtn_1": "normal" if cur[0] > 0 else "disabled",
+                "NextBtn_1": "normal" if cur[0] < len(entries) - 1 else "disabled"}
+
+    def step(d):
+        cur[0] = max(0, min(len(entries) - 1, cur[0] + d))
+        p.set_content(texts(), states())
+    p = FwPanel(app, base + "DETAILS", handlers={
+        "PrevBtn_1": lambda: step(-1), "NextBtn_1": lambda: step(1),
+        "MAPBtn_1": lambda: preview_map(app, base + "MAP", entries[cur[0]], entries[cur[0]]["name"]),
+        "SelectBtn_1": lambda: app.hmi_go_to_destination(entries[cur[0]])},
+        texts=texts(), states=states())
     return p
 
 
@@ -832,6 +860,25 @@ def centre_point(app, screen):
     return 400, 240
 
 
+def map_node(app, screen):
+    """The WMap of a firmware screen (its properties), or {}."""
+    stack = [app.hmi_fw.screens[screen]]
+    while stack:
+        n = stack.pop()
+        if n.get("cls") == "WMap":
+            return n
+        stack.extend(n.get("children", []))
+    return {}
+
+
+def drag_threshold(app, screen):
+    """WMap DragDetectionThreshold in 800x480 screen pixels: a touch only
+    becomes a drag once it moves further than this in x or y (WMap$
+    MouseInputHandler.mouseDragged); otherwise it is a click. Menu_MAP_MAIN
+    10, the list-entry maps 4."""
+    return map_node(app, screen).get("DragDetectionThreshold", 10)
+
+
 def map_clicked(app, cx, cy):
     """A touch on the map (SystemEvent_MAP_CLICKED): the objects under it
     open their options screen (one), Menu_MAP_SEL_OBJECT (several) or
@@ -890,6 +937,13 @@ def object_options(app, o):
         app.hmi.add_to_memory(entry())
         app._set_status("%s: %s" % (T(1069), o["name"]))
         p.set_content(states={"ButtonSave_1": "disabled"})
+    if o["type"] == "tmc":
+        # A highlighted TMC location: there is no broadcast message, so the
+        # text names the location; no route, so Bypass is greyed out.
+        return FwPanel(app, "Menu_MAP_OBJECT_OPTIONS_TRAFFICEVENT_TMC",
+                       handlers={"ButtonRoute_1": lambda: route_options(app)},
+                       texts={"Text_Area_1": "%s\n\n%s" % (o["name"], _object_text(app, o)), "Source_1": "TMC"},
+                       states={"ButtonBypass_1": "disabled"})
     if o["type"] == "dest":
         p = FwPanel(app, "Menu_MAP_OBJECT_OPTIONS_DESTINATION", handlers={"Start_1": start},
                     texts={"Text_2": "%s\n\n%s" % (o["name"], _object_text(app, o))},
