@@ -20,6 +20,10 @@ HMI_TEXT = {
     327: "Navigation", 337: "Route options", 338: "Save", 366: "Pos. map", 368: "Overview",
     542: "Current position:",
     575: "City/P.cd.", 576: "Country", 577: "Intersect.", 578: "Address entry", 579: "Number",
+    349: "Cancel", 733: "Stopover destination", 734: "New destination", 529: "Av. speed for time calc.", 530: "Fast", 532: "Medium", 534: "Slow",
+    2600: "Brightness", 2601: "Medium", 2603: "Brighter", 2605: "Darker", 2607: "Brightest", 2609: "Darkest",
+    2618: "Touch screen feedback", 2619: "Off", 2621: "On", 2955: "Favourite TMC station",
+    1051: "Dest. memory", 1056: "Last dests.", 1060: "Fav. dest.", 3280: "Version info",
     580: "Map", 581: "OK", 582: "POI", 583: "Save", 584: "Start", 585: "Street",
     626: "Address", 628: "SD destinations", 629: "Home", 631: "Last destinations", 632: "Map/GPS",
     633: "Dest. memory", 634: "POI", 635: "New destination", 636: "Fav. destinations",
@@ -81,6 +85,7 @@ HMI_FONT = ("Segoe UI", 10)
 HMI_SMALL_FONT = ("Segoe UI", 9)
 
 LAST_DEST_LIMIT = 50
+STOPOVER_LIMIT = 10
 POI_RESULT_LIMIT = 200
 POI_RADII_KM = (5, 20, 60, 200)
 
@@ -123,6 +128,7 @@ class HmiState:
         self.memory = []
         self.last = []
         self.favourites = []
+        self.stopovers = []
         self.settings = dict(self.DEFAULT_SETTINGS)
         self._load()
 
@@ -141,12 +147,14 @@ class HmiState:
         self.memory = list(h.get("memory") or [])
         self.last = list(h.get("last") or [])
         self.favourites = list(h.get("favourites") or [])
+        self.stopovers = list(h.get("stopovers") or [])
         self.settings.update(h.get("settings") or {})
 
     def save(self):
         data = self._read_config()
         data["hmi"] = {"home": self.home, "destination": self.destination, "memory": self.memory,
-                       "last": self.last, "favourites": self.favourites, "settings": self.settings}
+                       "last": self.last, "favourites": self.favourites, "stopovers": self.stopovers,
+                       "settings": self.settings}
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=1)
@@ -163,6 +171,11 @@ class HmiState:
         self.last.insert(0, entry)
         del self.last[LAST_DEST_LIMIT:]
         self.save()
+
+    def add_stopover(self, entry):
+        if len(self.stopovers) < STOPOVER_LIMIT:
+            self.stopovers.append(entry)
+            self.save()
 
     def add_to_memory(self, entry):
         if not any((e["lon"], e["lat"]) == (entry["lon"], entry["lat"]) for e in self.memory):
@@ -572,6 +585,31 @@ class CoordEntryScreen(HmiScreen):
             return
         if self.hemi in ("S", "W"):
             v = -v
+        self.destroy()
+        self.on_ok(v)
+
+
+class NumberEntryScreen(HmiScreen):
+    """House-number keypad (Menu_NAV_DEST_INPUT_HOUSENUMBER_SPELLER's job)."""
+
+    def __init__(self, app, title, value, on_ok):
+        super().__init__(app, title)
+        self.on_ok = on_ok
+        self.text_var = tk.StringVar(value=value or "")
+        top = tk.Frame(self.body, bg=HMI_BG)
+        top.pack(fill="x", pady=4)
+        tk.Label(top, textvariable=self.text_var, bg=HMI_BTN_BG, fg=HMI_FG, font=("Segoe UI", 16),
+                 anchor="w", padx=8).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        hmi_button(top, "⌫", lambda: self.text_var.set(self.text_var.get()[:-1]), width=3).pack(side="left")
+        pad = tk.Frame(self.body, bg=HMI_BG)
+        pad.pack(pady=6)
+        for i, k in enumerate("1234567890"):
+            hmi_button(pad, k, lambda k=k: self.text_var.set(self.text_var.get() + k), width=4,
+                       font=("Segoe UI", 12, "bold")).grid(row=i // 5, column=i % 5, padx=3, pady=3)
+        self.bottom_button(T(640), self._ok)
+
+    def _ok(self):
+        v = self.text_var.get()
         self.destroy()
         self.on_ok(v)
 

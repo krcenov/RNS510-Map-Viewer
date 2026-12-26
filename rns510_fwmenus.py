@@ -1,0 +1,1194 @@
+"""The on-screen menus drawn from the head unit's own firmware screens
+(research/hmi_firmware.py): exact layouts, HighLine skin images, VW Thesis
+fonts and English texts from firmware 1500's A_HDD.frg, with the actions of
+rns510_hmi. Used when that firmware image is present; rns510_hmi's simple
+menus are the fallback.
+
+Details: wiki Map Viewer Tool."""
+
+import os
+import threading
+import time
+import tkinter as tk
+
+from PIL import Image, ImageTk
+
+import hmi_firmware as hfw
+import rns510_hmi as hmi
+
+T = hmi.T
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Newest firmware first; the first image present is used.
+FIRMWARE_CANDIDATES = [os.path.join(HERE, "BASE", "Firmware", v, "APPS", "SILVER_1", "RNSMIDEC", "PROG", n)
+                       for v, n in (("6276_MOD_C14", "A_HDD.FRG"), ("1500", "A_HDD.frg"))]
+DEFAULT_FIRMWARE = next((p for p in FIRMWARE_CANDIDATES if os.path.exists(p)), FIRMWARE_CANDIDATES[0])
+SKIN_NAMES = ("HighLine/Day", "Skoda/Day", "Sport/Day", "Touareg/Day", "Touareg/Night")
+DEFAULT_DAY_SKIN, DEFAULT_NIGHT_SKIN = "Touareg/Day", "Touareg/Night"
+ROW_TEMPLATE_SCREEN = "Menu_NAV_DEST_INPUT_CITY_LIST"   # single-text list rows
+SETUP_DISABLED = {2680, 2682, 2683, 2686, 2687}          # Media, Telephone, Radio, Video, Voice control
+
+
+class FwHmi:
+    """Firmware screens and skin, loaded once."""
+
+    def __init__(self, path, skin=DEFAULT_DAY_SKIN):
+        self.fw = hfw.HmiFirmware(path)
+        self._skins = {}
+        self.set_skin(skin)
+        self.screens = self.fw.screens()
+        self._tpl = {}
+
+    def set_skin(self, name):
+        """Switch to firmware skin `name` (resources/VWModelTarget/<name>)."""
+        if name not in self._skins:
+            self._skins[name] = hfw.HmiSkin(self.fw, name)
+        self.skin = self._skins[name]
+        self.skin_name = name
+
+    def templates(self, screen, list_name="List_1"):
+        key = (screen, list_name)
+        if key not in self._tpl:
+            self._tpl[key] = hfw.list_templates(self.fw, self.screens[screen], list_name)
+        return self._tpl[key]
+
+    def row_template(self):
+        return self.templates(ROW_TEMPLATE_SCREEN)
+
+
+def start_loading(app, path=None, skin=DEFAULT_DAY_SKIN):
+    """Load the firmware HMI on a worker thread; app.hmi_fw is set when done
+    (None if the firmware image is missing or unreadable)."""
+    path = path or DEFAULT_FIRMWARE
+    app.hmi_fw = None
+    app.hmi_fw_error = None
+    if not os.path.exists(path):
+        app.hmi_fw_error = "firmware image not found: %s" % path
+        return None
+
+    def work():
+        try:
+            app.hmi_fw = FwHmi(path, skin)
+        except Exception as e:  # keep the simple menus on any failure
+            app.hmi_fw_error = "%s: %s" % (type(e).__name__, e)
+    t = threading.Thread(target=work, name="fw-hmi", daemon=True)
+    t.start()
+    return t
+
+
+def available(app):
+    return getattr(app, "hmi_fw", None) is not None
+
+
+def _fit(w, h):
+    s = min(w / 800.0, h / 480.0) if w > 1 and h > 1 else 1.0
+    return s, (w - 800 * s) / 2.0, (h - 480 * s) / 2.0
+
+
+class _Dispatch:
+    """Click handling shared by full-screen panels and map overlays."""
+
+    def _init_dispatch(self, app, screen, handlers, texts, states, hidden, shown, lists, on_back):
+        self.app = app
+        self.fwh = app.hmi_fw
+        self.screen = screen
+        self.tree = self.fwh.screens[screen] if isinstance(screen, str) else screen
+        self.handlers = dict(handlers or {})
+        self.texts = dict(texts or {})
+        self.states = dict(states or {})
+        self.hidden = set(hidden or ())
+        self.shown = set(shown or ())
+        self.lists = lists or {}
+        self.on_back = on_back
+        self.hotspots = []
+
+    def render_image(self, base=None):
+        img, self.hotspots = self.fwh.skin.render(self.tree, self.texts, self.states, self.hidden, self.lists,
+                                                  img=base, shown=self.shown)
+        return img
+
+    def hit(self, x, y):
+        for name, ev, X, Y, W, H, state in self.hotspots:
+            if X <= x < X + W and Y <= y < Y + H:
+                if name in self.hidden:
+                    continue
+                return name, ev, state
+        return None
+
+    def dispatch(self, x, y):
+        h = self.hit(x, y)
+        if h is None:
+            return
+        name, ev, state = h
+        if state == "disabled":
+            return
+        if isinstance(name, tuple):
+            fn = self.handlers.get(name[0])
+            if fn:
+                fn(name[1])
+            return
+        if ev in ("ScrollBar_Up", "ScrollBar_Down"):
+            self.scroll(-1 if ev == "ScrollBar_Up" else 1)
+            return
+        fn = self.handlers.get(name) or self.handlers.get(ev)
+        if fn:
+            fn()
+        elif ev in ("TopRow_Button", "CLOSE_BUTTON", "SpellerButton_Close"):
+            self.back()
+
+    def scroll(self, direction):
+        for name, spec in self.lists.items():
+            node = hfw.find_node(self.tree, name)
+            pm = next((c for c in (node or {}).get("children", []) if c.get("cls") == "VWListLayoutFixPositions"),
+                      None) if node else None
+            page = len((pm or {}).get("AnchorsY") or [1]) or 1
+            rows = len(spec.get("rows", []))
+            off = spec.get("offset", 0) + direction * page
+            spec["offset"] = max(0, min(off, max(0, rows - page)))
+        self.refresh()
+
+    def set_content(self, texts=None, states=None, hidden=None, lists=None):
+        if texts:
+            self.texts.update(texts)
+        if states:
+            self.states.update(states)
+        if hidden is not None:
+            self.hidden = set(hidden)
+        if lists:
+            self.lists.update(lists)
+        self.refresh()
+
+    def back(self):
+        if self.on_back:
+            self.on_back()
+        else:
+            self.destroy()
+
+
+class FwPanel(tk.Canvas, _Dispatch):
+    """A firmware screen filling the unit's screen (letterboxed 800x480)."""
+
+    def __init__(self, app, screen, handlers=None, texts=None, states=None, hidden=(), shown=(), lists=None,
+                 on_back=None, parent=None):
+        super().__init__(parent or app.screen_frame, bg="#000000", highlightthickness=0, bd=0, cursor="hand2")
+        self._init_dispatch(app, screen, handlers, texts, states, hidden, shown, lists, on_back)
+        if parent is None:
+            app.hmi_register(self)
+        self._photo = None
+        self._geom = (1.0, 0.0, 0.0)
+        self.bind("<Configure>", lambda e: self.refresh())
+        self.bind("<Button-1>", self._click)
+        self.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self.lift()
+        self.refresh()
+
+    def lift(self, *args):
+        """Raise the widget (tk.Canvas.lift would raise a canvas item)."""
+        if args:
+            return tk.Canvas.tag_raise(self, *args)
+        return tk.Misc.tkraise(self)
+
+    def refresh(self):
+        if not self.winfo_exists():
+            return
+        img = self.render_image()
+        w, h = max(self.winfo_width(), 1), max(self.winfo_height(), 1)
+        if w < 10 or h < 10:
+            w, h = 800, 480
+        s, ox, oy = _fit(w, h)
+        self._geom = (s, ox, oy)
+        scaled = img.convert("RGB").resize((max(1, int(800 * s)), max(1, int(480 * s))), Image.LANCZOS)
+        self._photo = ImageTk.PhotoImage(scaled)
+        self.delete("all")
+        self.create_image(int(ox), int(oy), image=self._photo, anchor="nw")
+
+    def _click(self, e):
+        s, ox, oy = self._geom
+        self.dispatch((e.x - ox) / s, (e.y - oy) / s)
+
+
+class FwOverlay(_Dispatch):
+    """Parts of a firmware screen laid over the live map: each region (a
+    rectangle of the 800x480 screen) becomes its own image label, so the
+    map stays visible and draggable everywhere else."""
+
+    def __init__(self, app, screen, regions, handlers=None, texts=None, states=None, hidden=(), shown=(),
+                 on_back=None, origin=(0, 0), fill=(16, 16, 16)):
+        self._init_dispatch(app, screen, handlers, texts, states, hidden, shown, None, on_back)
+        self.regions = regions
+        self.origin = origin
+        self.fill = fill
+        self.labels = []
+        self._photos = []
+        self._alive = True
+        self.frame = app.screen_frame
+        app.hmi_register(self)
+        self.refresh()
+
+    # hmi_register() expects a widget-like object
+    def bind(self, *a, **k):
+        return None
+
+    def winfo_exists(self):
+        return self._alive
+
+    def winfo_ismapped(self):
+        return self._alive
+
+    def place_forget(self):
+        for lb in self.labels:
+            lb.place_forget()
+
+    def lift(self):
+        for lb in self.labels:
+            lb.lift()
+
+    def place(self, **kw):
+        self.refresh()
+
+    def render_image(self, base=None):
+        base = Image.new("RGBA", (800, 480), self.fill + (255,))
+        img, self.hotspots = self.fwh.skin.render(self.tree, self.texts, self.states, self.hidden, None,
+                                                  img=base, origin=self.origin, shown=self.shown)
+        return img
+
+    def refresh(self):
+        if not self._alive:
+            return
+        img = self.render_image()
+        fw_, fh_ = max(self.frame.winfo_width(), 1), max(self.frame.winfo_height(), 1)
+        s, ox, oy = _fit(fw_, fh_)
+        self._geom = (s, ox, oy)
+        for lb in self.labels:
+            lb.destroy()
+        self.labels, self._photos = [], []
+        for (x, y, w, h) in self.regions:
+            crop = img.crop((x, y, x + w, y + h)).convert("RGB")
+            sw, sh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+            photo = ImageTk.PhotoImage(crop.resize((sw, sh), Image.LANCZOS))
+            lb = tk.Label(self.frame, image=photo, bd=0, highlightthickness=0, cursor="hand2")
+            lb.place(x=int(ox + x * s), y=int(oy + y * s), width=sw, height=sh)
+            lb.bind("<Button-1>", lambda e, rx=x, ry=y: self.dispatch(rx + e.x / self._geom[0],
+                                                                      ry + e.y / self._geom[0]))
+            lb.lift()
+            self.labels.append(lb)
+            self._photos.append(photo)
+
+    def destroy(self):
+        if not self._alive:
+            return
+        self._alive = False
+        for lb in self.labels:
+            try:
+                lb.destroy()
+            except tk.TclError:
+                pass
+        self.labels = []
+        if self in self.app.hmi_widgets:
+            self.app.hmi_widgets.remove(self)
+        for fn in getattr(self, "_on_destroy", []):
+            fn()
+
+
+def refresh_all(app):
+    """Redraw every open firmware screen (after a skin change)."""
+    for w in list(getattr(app, "hmi_widgets", [])):
+        targets = [w, getattr(w, "fw_panel", None)]
+        for t in targets:
+            if isinstance(t, (FwPanel, FwOverlay)) and t.winfo_exists():
+                t.refresh()
+
+
+def refresh_overlays(app):
+    """Re-place map overlays after the unit's screen is resized."""
+    for w in list(getattr(app, "hmi_widgets", [])):
+        if isinstance(w, FwOverlay):
+            w.refresh()
+
+
+def _button_tree(app, name, text, x, y, w, h):
+    """A copy of a real firmware button (Address entry's Save button) with
+    new bounds and text, so its look follows the firmware and skin."""
+    import copy
+    src = hfw.find_node(app.hmi_fw.screens[ADDRESS_SCREEN], "Button_Save_1")
+    node = copy.deepcopy(src)
+    node["name"], node["EventSender"], node["Bounds"] = name, name, [x, y, w, h]
+    for c in node.get("children", []):
+        c["name"] = name + "_" + (c.get("name") or "")
+        if c.get("cls") == "WLabel":
+            c.pop("LabelIdx", None)
+            c["Text"] = text
+            c["HorizontalAlignment"] = 1
+            c["Bounds"] = [20, c["Bounds"][1], w - 40, c["Bounds"][3]]
+        else:
+            c["Bounds"] = [0, 0, w, h]
+    return node
+
+
+def pushup(app, items, bottom=395):
+    """Push-up menu of skin buttons above the bottom row: items are
+    (text, callback, enabled). A choice or a click elsewhere closes it."""
+    for w in list(app.hmi_widgets):
+        if getattr(w, "is_pushup", False):
+            w.destroy()
+            return None
+    n = len(items) + 1
+    h = 80 * n
+    y0 = max(0, bottom - h)
+    children = []
+    handlers, states = {}, {}
+    for k, (text, cb, enabled) in enumerate(items):
+        name = "PushUp_%d" % k
+        children.append(_button_tree(app, name, text, 200, y0 + 80 * k, 400, 80))
+        if not enabled:
+            states[name] = "disabled"
+    children.append(_button_tree(app, "PushUp_close", T(349), 200, y0 + 80 * len(items), 400, 80))
+    tree = {"cls": "MGraphicPresSpace", "name": "PushUp", "children": children}
+    ov = FwOverlay(app, tree, [(200, y0, 400, h)], states=states)
+    ov.is_pushup = True
+    for k, (text, cb, enabled) in enumerate(items):
+        ov.handlers["PushUp_%d" % k] = (lambda c=cb: (ov.destroy(), c()))
+    ov.handlers["PushUp_close"] = ov.destroy
+    return ov
+
+
+def _label_of(tree, button):
+    node = hfw.find_node(tree, button)
+    stack = [node] if node else []
+    while stack:
+        t = stack.pop()
+        if t.get("cls", "").startswith(("WLabel", "VWGUITextfield")):
+            return t.get("name")
+        stack.extend(t.get("children", []))
+    return None
+
+
+# --------------------------------------------------------------------- NAV
+
+def nav_main(app):
+    """Menu_NAV_MAIN_NOGUIDANCE_SINGLEDESTMODE."""
+    def texts():
+        d = app.hmi.destination
+        lon, lat = app.hmi_view_center()
+        return {"Text_2": T(1048, d["name"]) if d else T(1048, "—"), "Text_3": app.hmi_place_name(lon, lat)}
+
+    def refresh():
+        p.set_content(texts(), {"Button_6": "normal" if app.hmi.destination else "disabled",
+                           "Button_Save_1": "normal" if app.hmi.destination else "disabled"})
+
+    def save():
+        if app.hmi.destination:
+            app.hmi.add_to_memory(app.hmi.destination)
+            app._set_status("%s: %s" % (T(811), app.hmi.destination["name"]))
+
+    def memory():
+        pushup(app, [(T(799), lambda: dest_list(app, "memory"), True),
+                     (T(811), save, app.hmi.destination is not None),
+                     (T(804), lambda: dest_list(app, "memory", edit=True), True)])
+
+    def extras():
+        pushup(app, [(T(817), lambda: curr_pos(app), True), (T(846), lambda: home(app), True),
+                     (T(2716), lambda: route_options(app), True)])
+
+    p = FwPanel(app, "Menu_NAV_MAIN_NOGUIDANCE_SINGLEDESTMODE", handlers={
+        "Button_1": lambda: dest_input(app), "Button_2": memory, "Button_4": lambda: route_options(app),
+        "Button_5": extras, "Button_6": lambda: app.hmi_go_to_destination(app.hmi.destination),
+        "Button_Act_Pos_1": lambda: curr_pos(app), "Button_Route_Opt_1": lambda: route_options(app),
+        "Button_Save_1": save}, texts=texts())
+    p.refresh_state = refresh
+    refresh()
+    return p
+
+
+def dest_input(app):
+    """Menu_NAV_DEST_INPUT_MAIN_EU ("New destination")."""
+    def home_():
+        if app.hmi.home:
+            app.hmi_go_to_destination(app.hmi.home)
+        else:
+            home(app)
+
+    def poi():
+        lon, lat = app.hmi_view_center()
+        poi_location(app, lon, lat, T(708))
+    return FwPanel(app, "Menu_NAV_DEST_INPUT_MAIN_EU", handlers={
+        "Address_1": app.hmi_open_address_entry, "Poi_1": poi,
+        "Map_GPS_1": lambda: map_gps(app, app.hmi_go_to_destination), "Home_1": home_,
+        "Last_Dest_1": lambda: dest_list(app, "last"), "Top_Dest_1": lambda: dest_list(app, "fav"),
+        "Dest_Memory_1": lambda: dest_list(app, "memory")}, states={"SD_Card_pictures_1": "disabled"})
+
+
+def single_list(app, screen, title_text, rows, on_pick, extra_handlers=None, title_widget=None):
+    """A firmware list screen filled with one text per row."""
+    tpl = app.hmi_fw.row_template()
+    texts = {}
+    if title_text is not None:
+        lab = title_widget or _label_of(app.hmi_fw.screens[screen], "Title_2")
+        if lab:
+            texts[lab] = title_text
+    handlers = {"List_1": lambda r: on_pick(r) if r < len(rows) else None}
+    handlers.update(extra_handlers or {})
+    return FwPanel(app, screen, handlers=handlers, texts=texts,
+                   lists={"List_1": {"templates": tpl, "rows": [r if isinstance(r, str) else r[0] for r in rows],
+                                     "offset": 0}})
+
+
+def dest_list(app, which, edit=False):
+    """Last destinations / Dest. memory / Fav. destinations: pick = go there
+    (edit: pick = delete)."""
+    titles = {"last": 1056, "memory": 1051, "fav": 1060}
+    entries = app.hmi.list_named(which)
+
+    def pick(r):
+        e = entries[r]
+        if edit:
+            entries.remove(e)
+            app.hmi.save()
+            p.set_content(lists={"List_1": dict(p.lists["List_1"], rows=[x["name"] for x in entries])})
+        else:
+            app.hmi_go_to_destination(e)
+    title = T(titles[which]) + (" - " + T(804) if edit else "")
+    screen = "Menu_NAV_SELECT_LASTDEST_LIST" if which == "last" else (
+        "Menu_NAV_SELECT_TOPDEST_LIST" if which == "fav" else "Menu_NAV_SELECT_DESTMEM_LIST")
+    p = single_list(app, screen, title, [e["name"] for e in entries], pick,
+                    title_widget=_label_of(app.hmi_fw.screens[screen], "Title_2"))
+    p.set_content(hidden={"Search_Button_1", "ListOrder_ControlDropDown_1", "Button_1"})
+    return p
+
+
+def home(app):
+    """Menu_NAV_SETUP_HOME_MAIN."""
+    def text():
+        h = app.hmi.home
+        return T(1081, h["name"]) if h else T(1076)
+
+    def store(entry):
+        app.hmi.home = hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"])
+        app.hmi.save()
+        app._set_status(T(1546, entry["name"]).replace("\n", " "))
+        if p.winfo_exists():
+            p.set_content({"Text_2": text()}, {"Button_2_1": "normal"})
+
+    def current():
+        lon, lat = app.hmi_view_center()
+        store(hmi.HmiState.entry(app.hmi_place_name(lon, lat), lon, lat))
+
+    def delete():
+        app.hmi.home = None
+        app.hmi.save()
+        p.set_content({"Text_2": text()}, {"Button_2_1": "disabled"})
+
+    def modify():
+        pushup(app, [(T(626), lambda: app.hmi_open_address_entry(on_done=store), True),
+                     (T(632), lambda: map_gps(app, store), True)])
+    p = FwPanel(app, "Menu_NAV_SETUP_HOME_MAIN", handlers={"Button_1_1": current, "Button_2_1": delete,
+                                                          "Button_3_1": modify},
+                texts={"Text_2": text()}, states={"Button_2_1": "normal" if app.hmi.home else "disabled"})
+    return p
+
+
+def curr_pos(app):
+    """Menu_NAV_CURR_POS_MAIN: the map centre stands in for the car."""
+    lon, lat = app.hmi_view_center()
+    name = app.hmi_place_name(lon, lat)
+    entry = hmi.HmiState.entry(name, lon, lat)
+    # Rows of the firmware's label column (string 538): Country, City,
+    # Street, -, Elevation, GPS, Satellites.
+    value = "—\n%s\n—\n\n—\n%s  %s\n—" % (name.split(" (")[0], hmi.format_dms(lat, "N", "S"),
+                                          hmi.format_dms(lon, "E", "W"))
+
+    def save():
+        app.hmi.add_to_memory(entry)
+        app._set_status(T(1531, name).replace("\n", " "))
+    return FwPanel(app, "Menu_NAV_CURR_POS_MAIN", handlers={"ButtonSave_1": save},
+                   texts={"TextField_Right_1": value})
+
+
+def route_options(app):
+    """Menu_NAV_ROUTE_OPTIONS: Route and Dynamic route cycle their values;
+    the avoid boxes toggle. Only stored - the viewer has no routing."""
+    s = app.hmi.settings
+    tree = app.hmi_fw.screens["Menu_NAV_ROUTE_OPTIONS"]
+    route_vals = [("Fastest", 957), ("Shortest", 959), ("Most economic", 956)]
+    dyn_vals = [("Off", 965), ("Manual", 963), ("Automatic", 961)]
+    boxes = {"Highways_1": "avoid_motorways", "Ferry_1": "avoid_ferries", "Tollroads_1": "avoid_tolls",
+             "Tunnel_1": "avoid_tunnels"}
+    r_lab, d_lab = _label_of(tree, "ButtonRight_1"), _label_of(tree, "ButtonRight_2")
+
+    def label(vals, key):
+        return T(dict(vals).get(s.get(key), vals[0][1]))
+
+    def texts():
+        return {r_lab: label(route_vals, "route"), d_lab: label(dyn_vals, "dynamic_route")}
+
+    def states():
+        st = {b: "checked" if not s.get(k) else "normal" for b, k in boxes.items()}
+        st["BlockedRouts_1"] = "disabled"
+        return st
+
+    def cycle(vals, key):
+        keys = [k for k, _ in vals]
+        cur = s.get(key, keys[0])
+        s[key] = keys[(keys.index(cur) + 1) % len(keys)] if cur in keys else keys[0]
+        app.hmi.save()
+        p.set_content(texts())
+
+    def toggle(b):
+        s[boxes[b]] = not s.get(boxes[b])
+        app.hmi.save()
+        p.set_content(states=states())
+    handlers = {"ButtonLeft_1": lambda: cycle(route_vals, "route"),
+                "ButtonRight_1": lambda: cycle(route_vals, "route"),
+                "ButtonLeft_2": lambda: cycle(dyn_vals, "dynamic_route"),
+                "ButtonRight_2": lambda: cycle(dyn_vals, "dynamic_route")}
+    for b in boxes:
+        handlers[b] = (lambda b=b: toggle(b))
+    p = FwPanel(app, "Menu_NAV_ROUTE_OPTIONS", handlers=handlers, texts=texts(), states=states())
+    return p
+
+
+# ----------------------------------------------------------------- Map/GPS
+
+def map_gps(app, on_ok, title=None):
+    """Menu_NAV_DEST_INPUT_MAP_GPS_MAIN over the live map, with a crosshair;
+    drag the map to place it."""
+    regions = [(0, 0, 800, 75), (10, 75, 100, 80), (10, 315, 100, 160), (700, 75, 100, 400)]
+    tree = app.hmi_fw.screens["Menu_NAV_DEST_INPUT_MAP_GPS_MAIN"]
+    title_lab = _label_of(tree, "Title_2")
+
+    def pos_text():
+        lon, lat = app.hmi_view_center()
+        return "%s  %s" % (hmi.format_dms(lat, "N", "S"), hmi.format_dms(lon, "E", "W"))
+
+    def point():
+        lon, lat = app.hmi_view_center()
+        return hmi.HmiState.entry(app.hmi_place_name(lon, lat), lon, lat)
+
+    def ok():
+        e = point()
+        ov.destroy()
+        on_ok(e)
+
+    def save():
+        e = point()
+        app.hmi.add_to_memory(e)
+        app._set_status("%s: %s" % (T(338), e["name"]))
+
+    def gps():
+        lon, lat = app.hmi_view_center()
+        pushup(app, [(T(637), lambda: hmi.CoordEntryScreen(app, "lat", lat, lambda v: app.hmi_show_on_map(lon, v)),
+                      True),
+                     (T(638), lambda: hmi.CoordEntryScreen(app, "lon", lon, lambda v: app.hmi_show_on_map(v, lat)),
+                      True)])
+    texts = {"Text_1": pos_text()}
+    if title and title_lab:
+        texts[title_lab] = title
+    ov = FwOverlay(app, "Menu_NAV_DEST_INPUT_MAP_GPS_MAIN", regions, handlers={
+        "OK_Button_1": ok, "Save_Button_1": save, "GPS_Button_1": gps,
+        "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1), "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
+        "RocketZoom_Button_1": app.hmi_overview}, texts=texts)
+    cross = []
+    for w, h, x, y in ((2, 14, -1, -22), (2, 14, -1, 8), (14, 2, -22, -1), (14, 2, 8, -1)):
+        f = tk.Frame(app.canvas_frame, bg="#d8262c", width=w, height=h)
+        f.place(relx=0.5, rely=0.5, x=x, y=y)
+        cross.append(f)
+    ov._on_destroy = [lambda: [f.destroy() for f in cross]]
+    last = [None]
+
+    def tick():
+        if not ov.winfo_exists():
+            return
+        t = pos_text()
+        if t != last[0]:
+            last[0] = t
+            ov.set_content({"Text_1": t})
+        app.root.after(400, tick)
+    tick()
+    return ov
+
+
+# --------------------------------------------------------------------- POI
+
+def poi_location(app, lon, lat, area_label):
+    """Menu_NAV_DEST_INPUT_POI_LOCATION_MAIN."""
+    state = {"lon": lon, "lat": lat, "label": area_label}
+
+    def set_area(lon_, lat_, label):
+        state.update(lon=lon_, lat=lat_, label=label)
+        p.set_content({"Text_2": label})
+
+    def categories():
+        if app.data is None or not getattr(app.data, "poi_ready", False):
+            app._set_status(T(658) + " (POI database)")
+            return
+        poi_categories(app, state["lon"], state["lat"], state["label"])
+    p = FwPanel(app, "Menu_NAV_DEST_INPUT_POI_LOCATION_MAIN", handlers={
+        "Button_Category_1": categories, "Button_OK_1": categories,
+        "Button_SearchArea_1": lambda: poi_area(app, set_area)},
+        texts={"Text_1": T(714), "Text_2": area_label, "Text_3": "", "Text_4": ""},
+        states={"Button_Name_1": "disabled", "Button_Phone_1": "disabled"})
+    return p
+
+
+def poi_area(app, set_area):
+    """Menu_NAV_DEST_INPUT_POI_AREA_MAIN."""
+    dest = app.hmi.destination
+    lon, lat = app.hmi_view_center()
+
+    def choose(lon_, lat_, label):
+        p.destroy()
+        set_area(lon_, lat_, label)
+
+    def point_on_map():
+        app.hmi_hide_screens_temporarily()
+        map_gps(app, lambda e: (app.hmi_restore_screens(), choose(e["lon"], e["lat"], T(721, e["name"]))),
+                title=T(711))
+    home_ = app.hmi.home
+    p = FwPanel(app, "Menu_NAV_DEST_INPUT_POI_AREA_MAIN", handlers={
+        "Button_NearPos_1": lambda: choose(lon, lat, T(708)),
+        "Button_NearDest_1": lambda: choose(dest["lon"], dest["lat"], T(721, dest["name"])) if dest else None,
+        "Button_NearCityCenter_1": lambda: choose(home_["lon"], home_["lat"], T(721, home_["name"]))
+        if home_ else None,
+        "Button_PointInMap_1": point_on_map},
+        texts={"Text_1": dest["name"] if dest else "", "Text_2": app.hmi_place_name(lon, lat),
+               "Text_3": home_["name"] if home_ else ""},
+        states={"Button_NearDest_1": "normal" if dest else "disabled",
+                "Button_NearCityCenter_1": "normal" if home_ else "disabled",
+                "Button_Route_1": "disabled"})
+    return p
+
+
+def poi_categories(app, lon, lat, area_label):
+    """Categories with POIs near the search point (radius widens until 20
+    are found), then POIs by distance, then details."""
+    idx, dist, radius, rows = poi_search(app, lon, lat)
+    if not rows:
+        app._set_status("No POIs found.")
+        return None
+
+    def pick(r):
+        name, pids = rows[r]
+        results = hmi_results(app, idx, dist, pids)
+        poi_results(app, name.rsplit(" (", 1)[0], results)
+    p = single_list(app, "Menu_NAV_SELECT_POIDEST_LIST", T(661), [r[0] for r in rows], pick)
+    app._set_status("%s %d km - %s" % (T(724), radius, area_label))
+    return p
+
+
+def poi_search(app, lon, lat):
+    import math
+    import numpy as np
+    c = app.data.poi_cache
+    named = np.array([pid for pid, m in c["partitions"].items() if m.get("category_name")])
+    idx = dist = None
+    radius = 0
+    for r in hmi.POI_RADII_KM:
+        d_deg = r / 111.0
+        near = np.nonzero((np.abs(c["lat"] - lat) <= d_deg) &
+                          (np.abs(c["lon"] - lon) <= d_deg / max(math.cos(math.radians(lat)), 0.1)))[0]
+        near = near[np.isin(c["partition_id"][near], named)] if len(near) else near
+        if len(near):
+            dd = hmi.lonlat_dist_km(lon, lat, c["lon"][near], c["lat"][near])
+            keep = dd <= r
+            idx, dist, radius = near[keep], dd[keep], r
+            if len(idx) >= 20:
+                break
+    rows = []
+    if idx is not None and len(idx):
+        pids, counts = np.unique(c["partition_id"][idx], return_counts=True)
+        names = {}
+        for pid, n in zip(pids.tolist(), counts.tolist()):
+            names.setdefault(c["partitions"][pid]["category_name"], []).append((pid, n))
+        rows = [(T(714) + " (%d)" % len(idx), None)]
+        for name in sorted(names):
+            rows.append(("%s (%d)" % (name, sum(n for _, n in names[name])), [p for p, _ in names[name]]))
+    return idx, dist, radius, rows
+
+
+def hmi_results(app, idx, dist, pids):
+    import numpy as np
+    c = app.data.poi_cache
+    if pids is not None:
+        keep = np.isin(c["partition_id"][idx], np.array(pids))
+        idx, dist = idx[keep], dist[keep]
+    out = []
+    for k in np.argsort(dist)[:hmi.POI_RESULT_LIMIT].tolist():
+        i = int(idx[k])
+        cat = c["partitions"].get(int(c["partition_id"][i]), {}).get("category_name") or ""
+        out.append({"name": c["name"][i] or cat or "POI", "lon": float(c["lon"][i]), "lat": float(c["lat"][i]),
+                    "dist_km": float(dist[k]), "category": cat})
+    return out
+
+
+def poi_results(app, title, results):
+    # The first ten results are marked on the map with pins A-J.
+    app.hmi_poi_pins = results[:10]
+    app.hmi_poi_selected = None
+    rows = ["%s   %.1f km" % (r["name"], r["dist_km"]) for r in results]
+    return single_list(app, "Menu_NAV_SELECT_POIDEST_LIST", title, rows,
+                       lambda r: poi_detail(app, results, r))
+
+
+def poi_detail(app, results, k):
+    """Menu_NAV_SELECT_POIDEST_DETAIL with Prev / Next / Save / Map / OK."""
+    cur = [k]
+
+    def texts():
+        r = results[cur[0]]
+        return {"LabelText_1": r["name"],
+                "Text_2": "%s\n\n%s  %s\n%s  %s\n%.1f km" % (r["category"], T(252), hmi.format_dms(r["lat"], "N", "S"),
+                                                         T(253), hmi.format_dms(r["lon"], "E", "W"), r["dist_km"])}
+
+    def entry():
+        r = results[cur[0]]
+        return hmi.HmiState.entry(r["name"], r["lon"], r["lat"])
+
+    def step(d):
+        cur[0] = max(0, min(len(results) - 1, cur[0] + d))
+        p.set_content(texts())
+
+    def show():
+        r = results[cur[0]]
+        app.hmi_poi_selected = r
+        app.hmi_close_all()
+        app.hmi_show_on_map(r["lon"], r["lat"])
+
+    def save():
+        app.hmi.add_to_memory(entry())
+        app._set_status("%s: %s" % (T(1069), results[cur[0]]["name"]))
+    p = FwPanel(app, "Menu_NAV_SELECT_POIDEST_DETAIL", handlers={
+        "PrevBtn_1": lambda: step(-1), "NextBtn_1": lambda: step(1), "SaveBtn_1": save, "MapBtn_1": show,
+        "OKBtn_1": lambda: app.hmi_go_to_destination(entry())},
+        texts=texts(), states={"CallBtn_1": "disabled"})
+    return p
+
+
+def cross_list(app, street, crossings, on_pick):
+    """Menu_NAV_DEST_INPUT_CROSS_LIST."""
+    def pick(r):
+        p.destroy()
+        on_pick(crossings[r])
+    p = single_list(app, "Menu_NAV_DEST_INPUT_CROSS_LIST", None, [c["name"] for c in crossings], pick)
+    return p
+
+
+# --------------------------------------------------------------------- MAP
+
+class MapBar:
+    """ControlBar_Map along the bottom of the map and the north-up button
+    (Menu_MAP_MAIN), shown by the MAP key."""
+
+    def __init__(self, app):
+        self.app = app
+        bar_y = 480 - 94
+        tree = app.hmi_fw.screens["ControlBar_Map"]
+        panel = hfw.find_node(tree, "Buttons_1") or tree
+
+        def by_event(ev, root=panel):
+            stack = [root]
+            while stack:
+                t = stack.pop()
+                if t.get("EventSender") == ev:
+                    return t
+                stack.extend(t.get("children", []))
+            return {}
+        # Widget numbers differ between firmware versions: find the buttons
+        # by event sender.
+        scale = by_event("ControlBar_Scale")
+        self.scale_label = next((c.get("name") for c in scale.get("children", [])
+                                 if isinstance(c.get("Text"), str) and c["Text"].startswith("%")), None)
+        navc = hfw.find_node(panel, "ControlBar_Button3_1") or {}
+        nav = hfw.find_node(navc, "NoGuidance_1") or {}
+        nav_btn = next((n for n in hfw._buttons(nav) if n != "NoGuidance_1"), None)
+        hidden = {"Minimized_1", "Zoom_1", "ControlBar_Button4_1", "Animation_2"}
+        hidden |= {c.get("name") for c in navc.get("children", []) if c.get("name") != "NoGuidance_1"}
+        handlers = {by_event("ControlBar_View").get("name"): lambda: position_map_options(app),
+                    by_event("ControlBar_FktButton").get("name"): self.extras,
+                    scale.get("name"): self.scale, by_event("ControlBar_Minimize").get("name"): self.close}
+        if nav_btn:
+            handlers[nav_btn] = lambda: app.on_bezel_nav()
+        self.bar = FwOverlay(app, "ControlBar_Map", [(0, bar_y, 800, 94)], handlers=handlers,
+                             texts=self.texts(), hidden=hidden, shown={"Text_Clock_1", "NoGuidance_1"},
+                             origin=(0, bar_y))
+        self.bar.is_map_bar = True
+        self.north = FwOverlay(app, "Menu_MAP_MAIN", [(700, 5, 100, 80)], handlers={
+            "MapOrientation_Button_1": lambda: app._set_status("Map is north up.")},
+            hidden={"CarCenter_Button_1", "Control_LaneGuidance_1", "Text_1"})
+        self.north.is_map_bar = True
+        self._tick()
+
+    def texts(self):
+        w, h = self.app.canvas.winfo_width(), self.app.canvas.winfo_height()
+        try:
+            label = self.app.scale_text_var.get()
+        except Exception:
+            label = ""
+        out = {"Text_Clock_1": time.strftime("%H:%M")}
+        if getattr(self, "scale_label", None):
+            out[self.scale_label] = label
+        return out
+
+    def _tick(self):
+        if not self.bar.winfo_exists():
+            return
+        t = self.texts()
+        if t != {k: self.bar.texts.get(k) for k in t}:
+            self.bar.set_content(t)
+        self.app.root.after(1000, self._tick)
+
+    def extras(self):
+        app = self.app
+        pushup(app, [(T(368), app.hmi_overview, True), ("◎ " + T(1073), app.hmi_car_centre, True),
+                     ("+", lambda: app.on_knob_zoom(1), True), ("−", lambda: app.on_knob_zoom(-1), True)],
+               bottom=480 - 94)
+
+    def scale(self):
+        app = self.app
+        pushup(app, [("+", lambda: app.on_knob_zoom(1), True), ("−", lambda: app.on_knob_zoom(-1), True),
+                     (T(368), app.hmi_overview, True)], bottom=480 - 94)
+
+    def close(self):
+        self.bar.destroy()
+        self.north.destroy()
+
+
+def map_bar_open(app):
+    return any(getattr(w, "is_map_bar", False) for w in app.hmi_widgets)
+
+
+def position_map_options(app):
+    """Menu_MAP_POSITIONMAP_OPT: 2D (3D greyed out), Topographic = land &
+    water layer, auto zoom, zoom +/-."""
+    def states():
+        return {"Button_4": "selected", "Button_3": "disabled",
+                "Button_2": "selected" if app.show_land_water_var.get() else "normal",
+                "Button_5": "selected" if app.hmi.settings.get("auto_zoom") else "normal"}
+
+    def topo():
+        app.show_land_water_var.set(not app.show_land_water_var.get())
+        app.hmi_map_option_changed()
+        p.set_content(states=states())
+
+    def auto():
+        app.hmi.settings["auto_zoom"] = not app.hmi.settings.get("auto_zoom")
+        app.hmi.save()
+        p.set_content(states=states())
+    tree = app.hmi_fw.screens["Menu_MAP_POSITIONMAP_OPT"]
+    title = _label_of(tree, "Title_2")
+    p = FwPanel(app, "Menu_MAP_POSITIONMAP_OPT", handlers={
+        "Button_2": topo, "Button_5": auto, "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1),
+        "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
+        "MapOrientation_Button_1": lambda: app._set_status("Map is north up.")},
+        texts={title: T(366) + " - " + T(955)} if title else {}, states=states(),
+        hidden={"CarCenter_Button_1", "Text_1"})
+    return p
+
+
+# ----------------------------------------------------------------- TRAFFIC
+
+def traffic(app):
+    return FwPanel(app, "Menu_TRAFFIC_TMC_NO_MSG", handlers={"Title_2": lambda: setup_traffic(app)},
+                   texts={"LabelText_1": T(3283)})
+
+
+# ------------------------------------------------------------------- SETUP
+
+def setup_main(app):
+    """Menu_SETUP_MAIN: 10 entries; those outside the map viewer are greyed out."""
+    order = [2678, 2679, 2680, 2681, 2682, 2683, 2684, 2685, 2686, 2687]
+    actions = {2678: setup_display, 2679: setup_map, 2681: setup_nav, 2684: setup_system, 2685: setup_traffic}
+    tpl = app.hmi_fw.templates("Menu_SETUP_MAIN")
+
+    def pick(r):
+        fn = actions.get(order[r])
+        if fn:
+            fn(app)
+    return FwPanel(app, "Menu_SETUP_MAIN", handlers={"List_1": pick},
+                   lists={"List_1": {"templates": tpl, "rows": [T(i) for i in order],
+                                     "states": {k: "disabled" for k, i in enumerate(order) if i in SETUP_DISABLED}}})
+
+
+def _settings_page(app, screen, rows):
+    """A Setup list: rows are (kind, label, key/values/callback) with kind
+    "check" (setting key or BooleanVar), "choice" (key, [(value, text idx)])
+    or "push" (callback)."""
+    tpl = app.hmi_fw.templates(screen)
+    s = app.hmi.settings
+
+    def row_texts():
+        out = []
+        for kind, label, arg in rows:
+            if kind == "choice":
+                key, vals = arg
+                cur = s.get(key, vals[0][0])
+                out.append((label, T(dict(vals).get(cur, vals[0][1]))))
+            else:
+                out.append((label,))
+        return out
+
+    def row_states():
+        st = {}
+        for k, (kind, label, arg) in enumerate(rows):
+            if kind == "check":
+                on = arg.get() if hasattr(arg, "get") else s.get(arg)
+                st[k] = "checked" if on else "normal"
+            elif kind == "off":
+                st[k] = "disabled"
+        return st
+
+    def pick(r):
+        kind, label, arg = rows[r]
+        if kind == "check":
+            if hasattr(arg, "get"):
+                arg.set(not arg.get())
+                app.hmi_map_option_changed()
+            else:
+                s[arg] = not s.get(arg)
+                app.hmi.save()
+        elif kind == "choice":
+            key, vals = arg
+            keys = [v for v, _ in vals]
+            cur = s.get(key, keys[0])
+            s[key] = keys[(keys.index(cur) + 1) % len(keys)] if cur in keys else keys[0]
+            app.hmi.save()
+            if key == "day_night":
+                app.hmi_apply_day_night()
+        elif kind == "push":
+            arg()
+            return
+        p.set_content(lists={"List_1": dict(p.lists["List_1"], rows=row_texts(), states=row_states())})
+    p = FwPanel(app, screen, handlers={"List_1": pick},
+                lists={"List_1": {"templates": tpl, "rows": row_texts(), "states": row_states()}})
+    return p
+
+
+DAY_NIGHT = ("day_night", [("Automatic", 2612), ("Day", 2614), ("Night", 2616)])
+
+
+def setup_map(app):
+    return _settings_page(app, "Menu_SETUP_MAIN_MAP", [
+        ("choice", T(2718), ("guidance_symbol", [("2D", 2719), ("3D", 2721)])),
+        ("choice", T(2611), DAY_NIGHT),
+        ("check", T(2723), app.show_pois_var),
+        ("check", T(2724), app.show_speed_limits_var),
+        ("check", T(2738), "vip_symbols")])
+
+
+def setup_nav(app):
+    return _settings_page(app, "Menu_SETUP_MAIN_NAV", [
+        ("check", T(2730), "alt_routes"),
+        ("choice", T(2732), ("time_display", [("Time of arrival", 2733), ("Remaining time", 2735)])),
+        ("choice", T(2708), ("announcements", [("Off", 965), ("On", 2711), ("Dynamic", 2713)])),
+        ("push", T(2715), lambda: home(app)),
+        ("push", T(2716), lambda: nav_setup_ext(app))])
+
+
+def nav_setup_ext(app):
+    return _settings_page(app, "Menu_NAV_SETUP_EXT", [
+        ("check", T(1411), "demo_mode"),
+        ("push", T(973), lambda: route_options(app)),
+        ("choice", T(529), ("avg_speed", [("Fast", 530), ("Medium", 532), ("Slow", 534)]))])
+
+
+def setup_traffic(app):
+    return _settings_page(app, "Menu_SETUP_MAIN_TRAFFIC", [
+        ("choice", T(2957), ("tmc_filter", [("All", 2959), ("On route", 2961)])),
+        ("off", T(2955), None),
+        ("check", T(2963), "tp")])
+
+
+def setup_display(app):
+    return _settings_page(app, "Menu_SETUP_MAIN_DISPLAY", [
+        ("push", T(2664), app.hmi_display_off),
+        ("choice", T(2600), ("brightness", [("Medium", 2601), ("Brighter", 2603), ("Brightest", 2607),
+                                            ("Darkest", 2609), ("Darker", 2605)])),
+        ("choice", T(2611), DAY_NIGHT),
+        ("choice", T(2618), ("touch_feedback", [("On", 2621), ("Off", 2619)]))])
+
+
+def setup_system(app):
+    """Version info for the viewer, on the POI detail screen layout."""
+    p = FwPanel(app, "Menu_NAV_SELECT_POIDEST_DETAIL", texts={"LabelText_1": T(3280),
+                                                              "Text_2": app.hmi_about_text()},
+                hidden={"PrevBtn_1", "NextBtn_1", "SaveBtn_1", "MapBtn_1", "CallBtn_1", "OKBtn_1"})
+    return p
+
+
+# ----------------------------------------------------------------- speller
+
+SPELLER_SCREENS = {"country": "Menu_NAV_DEST_INPUT_COUNTRY_SPELLER", "city": "Menu_NAV_DEST_INPUT_CITY_SPELLER",
+                   "street": "Menu_NAV_DEST_INPUT_STREET_SPELLER"}
+LIST_SCREENS = {"country": "Menu_NAV_DEST_INPUT_COUNTRY_LIST", "city": "Menu_NAV_DEST_INPUT_CITY_LIST",
+                "street": "Menu_NAV_DEST_INPUT_STREET_LIST"}
+KEY_TEMPLATES = {"LetterButton": "LetterButton_1", "ButtonDel": "ButtonDel_1", "ButtonOK": "ButtonOK_1",
+                 "UmlautButton": "UmlautButton_1", "CursorButton": "CursorButton_1"}
+
+
+def _speller_tree(fwh, screen, keys):
+    """The speller screen with its key templates replaced by the keys of an
+    .alf keyboard, plus a label for the typed text in the entry field."""
+    import copy
+    tree = copy.deepcopy(fwh.screens[screen])
+    cont = hfw.find_node(tree, "ButtonContainer_1")
+    temps = {k: hfw.find_node(cont, v) for k, v in KEY_TEMPLATES.items()}
+    has_sub = set()
+    for i, k in enumerate(keys):
+        if k["sub"] and i:
+            has_sub.add(max(j for j in range(i) if not keys[j]["sub"]))
+    made = []
+    for i, k in enumerate(keys):
+        if k["sub"]:
+            continue
+        t = temps.get(k["template"])
+        if t is None:
+            continue
+        node = copy.deepcopy(t)
+        node["name"] = "Key_%d" % i
+        node["Bounds"] = [k["x"], k["y"], k["w"], k["h"]]
+        for c in node.get("children", []):
+            nm = c.get("name", "")
+            if c.get("cls") == "WLabel":
+                c["Text"] = k["label"] or ("0..9" if k["template"] == "LetterButton" else "")
+                c["HorizontalAlignment"] = 0
+                c["Bounds"] = [0, c.get("Bounds", [0, 15])[1], k["w"], c.get("Bounds", [0, 15, 0, 50])[3]]
+            elif nm.startswith("LabelBitmap") and k.get("icons"):
+                c["Image"] = k["icons"][0]
+            elif nm.startswith("SubSpellerSymbolBitmap") and i not in has_sub:
+                c["Visible"] = 0
+        made.append(node)
+    keep = [c for c in cont.get("children", []) if c.get("name") not in KEY_TEMPLATES.values()
+            and not c.get("name", "").endswith("Small_1") and c.get("name") not in ("SubSpeller_1", "InactiveArea_1",
+                                                                                   "SpCharButtonSmall_1")]
+    cont["children"] = made + keep
+    entry = hfw.find_node(tree, "EntryField_1")
+    if entry is not None:
+        # The entry field's own background image, colour and font.
+        entry["Image"] = entry.get("BackgroundImage", -1)
+        entry.setdefault("children", []).append(
+            {"cls": "WLabel", "name": "EntryText", "Bounds": [16, 6, entry["Bounds"][2] - 32, 52], "Text": "",
+             "Foreground": entry.get("Foreground", 69),
+             "FontNameIdx": entry.get("FontNameIdx", 1), "FontSizeIdx": entry.get("FontSizeIdx", 4),
+             "HorizontalAlignment": entry.get("HorizontalAlignment", 1), "VerticalAlignment": 1})
+    return tree
+
+
+def speller_panel(sp):
+    """The firmware speller (Upper_Match keyboard) inside a SpellerDialog;
+    keys enable/disable from the dialog's live name index."""
+    app = sp.app
+    fwh = app.hmi_fw
+    boards = getattr(fwh, "_keyboards", None)
+    if boards is None:
+        boards = fwh._keyboards = fwh.fw.keyboards()
+    layout = {"name": "Upper_Match"}
+    screen = SPELLER_SCREENS.get(sp.field_key, "Menu_NAV_DEST_INPUT_CITY_SPELLER")
+
+    def keys():
+        return boards.get(layout["name"]) or boards.get("Upper_Match", [])
+
+    def key_states():
+        index = sp._backing_index()
+        prefix = sp.text_var.get()
+        enabled = index.enabled_next_chars(prefix) if index is not None else None
+        st = {}
+        for i, k in enumerate(keys()):
+            if k["sub"] or k["template"] != "LetterButton" or not k["value"]:
+                continue
+            if enabled is not None and k["value"].upper() not in enabled:
+                st["Key_%d" % i] = "disabled"
+        return st
+
+    def texts():
+        return {"EntryText": sp.text_var.get(), "LabelText_12": sp.count_var.get()}
+
+    def press(i):
+        k = keys()[i]
+        if k["template"] == "ButtonDel":
+            sp._backspace()
+        elif k["template"] == "ButtonOK":
+            sp._on_ok()
+        elif k["template"] == "UmlautButton":
+            app._set_status("Accented letters: not narrowed by this map data.")
+        elif k["template"] == "LetterButton" and not k["value"]:
+            layout["name"] = "SpecialChar_Match" if layout["name"] == "Upper_Match" else "Upper_Match"
+            rebuild()
+        else:
+            sp.text_var.set(sp.text_var.get() + k["value"])
+            sp._recompute()
+
+    def hits():
+        index = sp._backing_index()
+        names = index.matches(sp.text_var.get(), limit=500) if index is not None else []
+        if not names:
+            return
+
+        def pick(r):
+            sp.text_var.set(names[r])
+            sp._on_ok()
+        single_list(app, LIST_SCREENS.get(sp.field_key, ROW_TEMPLATE_SCREEN), None, names, pick)
+
+    def handlers():
+        h = {"Close_Button_1": sp.destroy, "Hits_Button_1": hits}
+        for i in range(len(keys())):
+            h["Key_%d" % i] = (lambda i=i: press(i))
+        return h
+
+    def rebuild():
+        p.tree = _speller_tree(fwh, screen, keys())
+        p.handlers = handlers()
+        p.set_content(texts(), key_states())
+    p = FwPanel(app, _speller_tree(fwh, screen, keys()), handlers=handlers(), texts=texts(),
+                states=key_states(), on_back=sp.destroy, parent=sp)
+
+    def refresh_keys():
+        if p.winfo_exists():
+            p.states = key_states()
+            p.set_content(texts())
+    p.refresh_keys = refresh_keys
+    return p
+
+
+# ----------------------------------------------------------- address entry
+
+ADDRESS_SCREEN = "Menu_NAV_DEST_INPUT_ADDRESS_MAIN_EU"
+
+
+def address_panel(dlg):
+    """The firmware Address entry screen inside an AddressEntryDialog."""
+    app = dlg.app
+
+    def texts():
+        num = dlg.values.get("number", "")
+        return {"Text_1": dlg.values.get("country", ""), "Text_2": dlg.values.get("city", ""),
+                "Text_3": dlg.values.get("street", ""), "Text_4": num}
+
+    def states():
+        has = {k: bool(dlg.values.get(k, "").strip()) for k in ("country", "city", "street")}
+        return {"Button_City_1": "normal" if has["country"] else "disabled",
+                "Button_Street_1": "normal" if has["city"] else "disabled",
+                "Button_Number_1": "normal" if has["street"] else "disabled",
+                "Button_Cross_1": "normal" if has["street"] else "disabled"}
+
+    def number():
+        def done(v):
+            dlg.values["number"] = v
+            dlg.value_vars["number"].set(v)
+        hmi.NumberEntryScreen(app, T(579), dlg.values.get("number", ""), done)
+    handlers = {"Button_Country_1": lambda: dlg._open_speller("country"),
+                "Button_City_1": lambda: dlg._open_speller("city"),
+                "Button_Street_1": lambda: dlg._open_speller("street"),
+                "Button_Number_1": number, "Button_Cross_1": dlg._on_intersect,
+                "Button_Save_1": dlg._on_save, "Button_POI_1": dlg._on_poi, "Button_MAP_1": dlg._on_map,
+                "Button_OK_1": dlg._on_start}
+    tree = app.hmi_fw.screens[ADDRESS_SCREEN]
+    ok_lab = _label_of(tree, "Button_OK_1")
+    extra = {ok_lab: T(581)} if dlg.on_done and ok_lab else {}
+    p = FwPanel(app, ADDRESS_SCREEN, handlers=handlers, texts=dict(texts(), **extra), states=states(),
+                on_back=dlg.destroy, parent=dlg)
+
+    def changed(*_a):
+        if p.winfo_exists():
+            p.set_content(dict(texts(), **extra), states())
+    for var in dlg.value_vars.values():
+        var.trace_add("write", changed)
+    dlg.status_var.trace_add("write", lambda *_a: dlg.status_var.get() and app._set_status(dlg.status_var.get()))
+    return p

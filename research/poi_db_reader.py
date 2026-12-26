@@ -319,16 +319,17 @@ def _load_poi_partitions_from_conn(conn):
     for an `IsoFileRef` source)."""
     cur = conn.cursor()
     cur.execute("""
-        SELECT p.PoiPartition_ID, p.MapZoomLevel, p.MapPriority, s.Value
+        SELECT p.PoiPartition_ID, p.MapZoomLevel, p.MapPriority, s.Value, c.Category_ID
         FROM PoiPartition_BaseAttributes p
         LEFT JOIN PoiPartition_Category_Relation r ON r.PoiPartition_ID = p.PoiPartition_ID
         LEFT JOIN Category_BaseAttributes c ON c.Category_ID = r.Category_ID
         LEFT JOIN String_BaseAttributes s ON s.String_ID = c.Name_String_ID
     """)
     partitions = {}
-    for partition_id, zoom_level, priority, category_name in cur.fetchall():
+    for partition_id, zoom_level, priority, category_name, category_id in cur.fetchall():
         partitions[partition_id] = {
             "category_name": category_name,
+            "category_id": category_id,
             "zoom_level_m": zoom_level,
             "map_priority": priority,
         }

@@ -54,6 +54,11 @@ import poi_db_reader as poidb
 import swl_5238_reader as swlfw
 from rns510_gui import BackgroundTask
 import rns510_hmi as hmi
+import rns510_fwmenus as fwm
+
+# Draw the menus from the head unit's own firmware screens when firmware
+# 1500's A_HDD.frg is present (rns510_fwmenus); False = simple menus only.
+FW_HMI_ENABLED = True
 
 APP_TITLE = "RNS510 Map Viewer (read-only)"
 
@@ -4766,8 +4771,17 @@ class App:
         self.hmi = hmi.HmiState(VIEWER_CONFIG_PATH)
         self.hmi_widgets = []
         self._hmi_hidden = []
+        # POI search results marked on the map (pins A-J) and the POI shown
+        # from its detail screen.
+        self.hmi_poi_pins = []
+        self.hmi_poi_selected = None
         # Map options "Traffic": show the highlighted TMC location.
         self.show_traffic_var = tk.BooleanVar(value=True)
+        self.hmi_fw = None
+        self.skin_day_var = tk.StringVar(value=self.hmi.settings.get("skin_day", fwm.DEFAULT_DAY_SKIN))
+        self.skin_night_var = tk.StringVar(value=self.hmi.settings.get("skin_night", fwm.DEFAULT_NIGHT_SKIN))
+        if FW_HMI_ENABLED:
+            fwm.start_loading(self, skin=self.hmi_skin_name())
 
         self._build_menu()
         self._build_widgets()
@@ -5106,6 +5120,16 @@ class App:
         self.palette_combo.pack(side="left")
         self.palette_combo.bind("<<ComboboxSelected>>", lambda e: self._on_palette_changed())
 
+        # ---- "Menu skin" Day / Night dropdowns: which firmware skin
+        # (colour table, images, fonts) the menus use in daytime and at night.
+        for label, var in (("Menu day:", self.skin_day_var), ("night:", self.skin_night_var)):
+            tk.Label(data_row, text=label, bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
+                     font=("Segoe UI", 9)).pack(side="left", padx=(10, 4))
+            combo = ttk.Combobox(data_row, textvariable=var, values=fwm.SKIN_NAMES, state="readonly",
+                                 width=13, font=("Segoe UI", 9))
+            combo.pack(side="left")
+            combo.bind("<<ComboboxSelected>>", lambda e: self.hmi_apply_skin())
+
         # ---- "Show POIs" checkbox (README §10 "v19 -> v20") ----
         # Real POIs (gas stations, hotels, restaurants, airports, ...)
         # from EDB/POI/POI.DB3, made possible by this session's crack of
@@ -5256,7 +5280,7 @@ class App:
         self.canvas = MapGLFrame(canvas_frame)
         self.canvas.set_bg_color(_hex_to_rgb01(BG_COLOR))
         self.canvas.pack(fill="both", expand=True)
-        screen_frame.bind("<Configure>", lambda e: self._apply_screen_aspect_ratio())
+        screen_frame.bind("<Configure>", lambda e: (self._apply_screen_aspect_ratio(), fwm.refresh_overlays(self)))
         self._apply_screen_aspect_ratio()
         # add="+" is required here: OpenGLFrame's own __init__ already
         # binds <Configure> (to resize the GL viewport/call initgl() again)
@@ -5640,6 +5664,16 @@ class App:
         if self.data is None or self.center_lon is None:
             self._set_status("MAP: nothing loaded yet -- search a place or enter lat/lon first.")
             return
+        if fwm.available(self):
+            others = [w for w in self.hmi_widgets if not getattr(w, "is_map_bar", False)]
+            if others:
+                for w in others:
+                    self._hmi_destroy(w)
+            elif fwm.map_bar_open(self):
+                self.hmi_close_all()
+            else:
+                fwm.MapBar(self)
+            return
         bars = [w for w in self.hmi_widgets if isinstance(w, hmi.MapControlBar)]
         others = [w for w in self.hmi_widgets if not isinstance(w, hmi.MapControlBar)]
         if others:
@@ -5663,7 +5697,7 @@ class App:
         if self._area_loading or self.busy:
             return
         self.hmi_close_all()
-        screen = hmi.NavMainScreen(self)
+        screen = fwm.nav_main(self) if fwm.available(self) else hmi.NavMainScreen(self)
         if not self.data.address_data_ready:
             self._hmi_load_address_data()
         return screen
@@ -5691,12 +5725,12 @@ class App:
     def on_bezel_traffic(self):
         """"TRAFFIC" key: traffic messages (none without a TMC broadcast)."""
         self.hmi_close_all()
-        return hmi.TrafficScreen(self)
+        return fwm.traffic(self) if fwm.available(self) else hmi.TrafficScreen(self)
 
     def on_bezel_setup(self):
         """"SETUP" key: the Setup list."""
         self.hmi_close_all()
-        return hmi.SetupMainScreen(self)
+        return fwm.setup_main(self) if fwm.available(self) else hmi.SetupMainScreen(self)
 
     # ------------------------------------------------------- on-screen menus
 
@@ -5771,10 +5805,25 @@ class App:
         span_m = ZOOM_LEVELS_M[nearest_zoom_level_index(self.scale, w, h)] if self.center_lon is not None else None
         self._jump_to(lon, lat, zoom_span_m=span_m)
 
-    def hmi_go_to_destination(self, entry):
+    def hmi_go_to_destination(self, entry, ask=True):
         """Destination handler: make `entry` the destination (added to Last
         destinations), close the menus and show it on the map. The viewer
-        has no route calculation, so guidance is the flag on the map."""
+        has no route calculation, so guidance is the flag on the map. With a
+        destination already set, the firmware menus first ask "New
+        destination" or "Stopover" (Menu_NAV_DEST_REQUEST_NEW_OR_INTDEST_DECIDE)."""
+        cur = self.hmi.destination
+        if ask and fwm.available(self) and cur and (cur["lon"], cur["lat"]) != (entry["lon"], entry["lat"]):
+            def stopover():
+                self.hmi.add_stopover(hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"]))
+                self.hmi_close_all()
+                self.hmi_show_on_map(entry["lon"], entry["lat"])
+                self._set_status("NAV: stopover %s added." % entry["name"])
+            fwm.pushup(self, [(hmi.T(734), lambda: self.hmi_go_to_destination(entry, ask=False), True),
+                              (hmi.T(733), stopover, len(self.hmi.stopovers) < hmi.STOPOVER_LIMIT)])
+            return
+        self.hmi.stopovers = []
+        self.hmi_poi_pins = []
+        self.hmi_poi_selected = None
         self.hmi.set_destination(hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"]))
         self.hmi_close_all()
         self.hmi_show_on_map(entry["lon"], entry["lat"])
@@ -5822,6 +5871,20 @@ class App:
         if name in PALETTE_NAMES and name != self.palette_var.get():
             self.palette_var.set(name)
             self._on_palette_changed()
+
+    def hmi_skin_name(self):
+        """Firmware menu skin for the current palette: the Night dropdown's
+        choice with the Night palette, else the Day one."""
+        night = getattr(self, "palette_var", None) is not None and self.palette_var.get() == "Night"
+        return (self.skin_night_var if night else self.skin_day_var).get()
+
+    def hmi_apply_skin(self):
+        self.hmi.settings["skin_day"] = self.skin_day_var.get()
+        self.hmi.settings["skin_night"] = self.skin_night_var.get()
+        self.hmi.save()
+        if fwm.available(self):
+            self.hmi_fw.set_skin(self.hmi_skin_name())
+            fwm.refresh_all(self)
 
     def hmi_display_off(self):
         self.hmi_close_all()
@@ -6876,6 +6939,114 @@ class App:
             tex_id = gl_texture_from_rgba_image(pil_image)
             tex_cache[partition_id] = tex_id
         return tex_id
+
+    # ------------------------------------------- firmware map icons (map/*.png)
+
+    def _fw_poi_rules(self):
+        if not fwm.available(self):
+            return None
+        rules = getattr(self.hmi_fw, "_poi_rules", None)
+        if rules is None:
+            rules = self.hmi_fw._poi_rules = self.hmi_fw.fw.poi_icon_rules()
+        return rules
+
+    def _poi_icon_is_tile(self, partition_id, img):
+        """True if a POI icon fills most of its canvas (a square tile, the
+        shape the firmware's POI shadows are drawn for)."""
+        cache = self.__dict__.setdefault("_poi_tile_cache", {})
+        if partition_id not in cache:
+            ok = False
+            if img is not None:
+                a = np.array(img.convert("RGBA"))[..., 3]
+                ok = bool((a > 128).mean() > 0.6)
+            cache[partition_id] = ok
+        return cache[partition_id]
+
+    def _fw_icon_image(self, name):
+        """Firmware map icon `name` (map/<name>.png) as (PIL image, anchor):
+        the anchor is the lowest opaque pixel (a pin's tip, a flag's foot)."""
+        cache = self.__dict__.setdefault("_fw_icon_images", {})
+        if name not in cache:
+            img = None
+            if fwm.available(self):
+                blob = self.hmi_fw.fw.map_icon(name)
+                if blob:
+                    img = Image.open(io.BytesIO(blob)).convert("RGBA")
+            anchor = (0, 0)
+            if img is not None:
+                a = np.array(img)[..., 3]
+                ys, xs = np.nonzero(a > 40)
+                if len(ys):
+                    bottom = ys.max()
+                    anchor = (int(xs[ys >= bottom - 1].mean()), int(bottom))
+            cache[name] = (img, anchor)
+        return cache[name]
+
+    def _fw_icon_draw(self, name, x, y, anchored=False, centred=False):
+        """(texture, x, y, w, h) for a GL icon quad of firmware icon `name`,
+        top-left at (x, y) or, with anchored=True, its anchor at (x, y).
+        Needs a current GL context (called from _redraw_finish)."""
+        img, (ax, ay) = self._fw_icon_image(name)
+        if img is None:
+            return None
+        texs = self.__dict__.setdefault("_fw_icon_tex", {})
+        tex = texs.get(name)
+        if tex is None:
+            tex = texs[name] = gl_texture_from_rgba_image(img)
+        if centred:
+            x, y = x - img.width / 2.0, y - img.height / 2.0
+        elif anchored:
+            x, y = x - ax, y - ay
+        return (tex, x, y, img.width, img.height)
+
+    def _fw_marker_draws(self, w, h):
+        """Shadow and icon quads for the firmware map markers: the car
+        cursor (can_*), destination flag (Zielflagge) or, zoomed out, the
+        destination marker, stopover flags (ZWISCHENZIEL), VIP symbols for
+        saved destinations and home, lettered POI result pins (GooglePin_A-J)
+        and the shown POI (google_blue), and the TMC sign on a highlighted
+        TMC location."""
+        if not fwm.available(self) or self.center_lon is None:
+            return [], []
+        shadows, icons = [], []
+
+        def put(icon, shadow, lon, lat, centred=False):
+            x, y = self._to_canvas_nopan(lon, lat)
+            if not (-80 - self.pan_x <= x <= w + 80 - self.pan_x and -80 - self.pan_y <= y <= h + 80 - self.pan_y):
+                return
+            if shadow:
+                d = self._fw_icon_draw(shadow, x, y, anchored=not centred, centred=centred)
+                if d:
+                    shadows.append(d)
+            d = self._fw_icon_draw(icon, x, y, anchored=not centred, centred=centred)
+            if d:
+                icons.append(d)
+        st = self.hmi.settings
+        if st.get("vip_symbols", True):
+            for e in self.hmi.memory:
+                put("VIP_None", None, e["lon"], e["lat"])
+            if self.hmi.home:
+                put("VIP_Private", None, self.hmi.home["lon"], self.hmi.home["lat"])
+        for k, e in enumerate(getattr(self, "hmi_poi_pins", [])[:10]):
+            put("GooglePin_%s_UL" % "ABCDEFGHIJ"[k], "GooglePin_Shadow2D_UL", e["lon"], e["lat"])
+        sel = getattr(self, "hmi_poi_selected", None)
+        if sel:
+            put("google_blue", "google_blue_shadow", sel["lon"], sel["lat"], centred=True)
+        if self.tmc_highlight and self.show_traffic_var.get():
+            lon, lat = self.tmc_highlight[0][0]
+            put("DEFAULT_G", "TMC_SHADOW_TYPE1_2D", lon, lat)
+        for e in self.hmi.stopovers:
+            put("ZWISCHENZIEL", "ZWISCHENZIEL_SCHATTEN_2D", e["lon"], e["lat"])
+        dest = self.hmi.destination
+        if dest:
+            n = map_scale_step(self.scale, w, h)[0]
+            if n >= 1000000:
+                put("DestMarker_UL", None, dest["lon"], dest["lat"])
+            else:
+                put("Zielflagge", "ZIELFLAGGE_SCHATTEN_2D", dest["lon"], dest["lat"])
+        car = {"Touareg": "can_tch", "HighLine": "can_h"}.get(self.hmi_skin_name().split("/")[0], "can_sh_3")
+        put(car + "_UL", car + "_shadow_2D", self.center_lon, self.center_lat, centred=True)
+        return shadows, icons
 
     def _redraw(self):
         """Full redraw of the map view.
@@ -7941,7 +8112,7 @@ class App:
 
         # Destination flag (NAV menus): a pole with a red pennant.
         dest = self.hmi.destination
-        if dest:
+        if dest and not fwm.available(self):
             x, y = self._to_canvas_nopan(dest["lon"], dest["lat"])
             pole = lines.setdefault(_hex_to_rgb01(DEST_FLAG_POLE_COLOR) + (3,), [])
             pole.extend((x, y, x, y - 26))
@@ -8025,16 +8196,41 @@ class App:
         # exactly on the POI's (px, py) -- same anchoring this method's
         # docstring already described.
         icons = []
+        shadows = []
+        rules = self._fw_poi_rules()
+        partitions = self.data.poi_cache["partitions"] if self.data.poi_cache else {}
         for partition_id, px, py in icon_draws:
             img = self._get_poi_icon(partition_id)
             entry = self.data.poi_icons.get(partition_id)
+            x0, y0 = px - entry["hotspot_x"], py - entry["hotspot_y"]
+            if rules:
+                # Firmware map/mappoiicons.prop: a shadow under every POI
+                # (per-category shapes) and the firmware's own 2D icon for
+                # city centres and motorway exits / intersections.
+                cat = (partitions.get(partition_id) or {}).get("category_id")
+                shadow = rules["shadows"].get(rules["category_shadow"].get(cat, 0))
+                if shadow and self._poi_icon_is_tile(partition_id, img):
+                    sh = self._fw_icon_draw(shadow[0], x0, y0)
+                    if sh:
+                        # Shadows are drawn for the firmware's 34x39 icons;
+                        # scale them to this icon's size.
+                        tex, sx, sy, sw, shh = sh
+                        shadows.append((tex, sx, sy, sw * entry["w"] / 34.0, shh * entry["h"] / 39.0))
+                special = rules["perspective"].get(cat)
+                if special:
+                    d = self._fw_icon_draw(special[0], x0, y0)
+                    if d:
+                        icons.append(d)
+                        continue
             tex_id = self._icon_gl_texture(partition_id, img, self._poi_icon_tex_cache)
-            icons.append((tex_id, px - entry["hotspot_x"], py - entry["hotspot_y"], entry["w"], entry["h"]))
+            icons.append((tex_id, x0, y0, entry["w"], entry["h"]))
         for partition_id, px, py in sirius_icon_draws:
             img = self._get_sirius_poi_icon(partition_id)
             entry = self.data.sirius_icons.get(partition_id)
             tex_id = self._icon_gl_texture(partition_id, img, self._sirius_poi_icon_tex_cache)
             icons.append((tex_id, px - entry["hotspot_x"], py - entry["hotspot_y"], entry["w"], entry["h"]))
+        marker_shadows, markers = self._fw_marker_draws(w, h)
+        icons = shadows + marker_shadows + icons + markers
 
         # One GL texture for every label collected above, replacing
         # whichever texture the LAST redraw uploaded -- OpenGL textures
@@ -8918,6 +9114,8 @@ class App:
         are keyed by palette, so they rebuild with the new colours)."""
         apply_palette(self.palette_var.get())
         self.canvas.set_bg_color(_hex_to_rgb01(BG_COLOR))
+        if hasattr(self, "skin_day_var"):
+            self.hmi_apply_skin()
         if self.data is None or self.center_lon is None:
             self.canvas.repaint()
             return
@@ -9139,6 +9337,8 @@ class AddressEntryDialog(tk.Frame):
         # "v12 -> v13") -- never a second OS-level window.
         self.place(relx=0, rely=0, relwidth=1, relheight=1)
         self.lift()
+        # The firmware's own Address entry screen on top, when available.
+        self.fw_panel = fwm.address_panel(self) if fwm.available(app) else None
 
     def destroy(self):
         """Dismiss this screen, returning to whatever was showing
@@ -9202,7 +9402,10 @@ class AddressEntryDialog(tk.Frame):
                 self.value_vars["number"].set(label)
                 self.status_var.set("Intersection chosen -- press Start to go there.")
 
-            self.active_speller = IntersectionDialog(self.app, street, result, on_pick)
+            if fwm.available(self.app):
+                self.active_speller = fwm.cross_list(self.app, street, result, on_pick)
+            else:
+                self.active_speller = IntersectionDialog(self.app, street, result, on_pick)
 
         BackgroundTask(self.app.root, lookup, lambda msg: None, done).start()
 
@@ -9305,7 +9508,8 @@ class AddressEntryDialog(tk.Frame):
         """POI: search POIs around the entered address."""
         entry = self._resolve(hmi.T(582))
         if entry is not None:
-            hmi.PoiLocationScreen(self.app, entry["lon"], entry["lat"], hmi.T(721, entry["name"]))
+            screen = fwm.poi_location if fwm.available(self.app) else hmi.PoiLocationScreen
+            screen(self.app, entry["lon"], entry["lat"], hmi.T(721, entry["name"]))
 
     def _on_map(self):
         """Map: show the address on the map with the Map/GPS crosshair, to
@@ -9316,7 +9520,10 @@ class AddressEntryDialog(tk.Frame):
         on_ok = self.on_done or self.app.hmi_go_to_destination
         self.app.hmi_close_all()
         self.app.hmi_show_on_map(entry["lon"], entry["lat"])
-        hmi.MapGpsScreen(self.app, on_ok=on_ok)
+        if fwm.available(self.app):
+            fwm.map_gps(self.app, on_ok)
+        else:
+            hmi.MapGpsScreen(self.app, on_ok=on_ok)
 
 
 class IntersectionDialog(tk.Frame):
@@ -9452,6 +9659,7 @@ class SpellerDialog(tk.Frame):
         tk.Label(self, textvariable=self.status_var, bg=hmi.HMI_BG, fg=hmi.HMI_FG_DIM,
                  font=("Segoe UI", 8), wraplength=320, justify="left").pack(fill="x", padx=10, pady=(0, 8))
 
+        self.fw_panel = None
         self._recompute()
 
         # Show this keyboard screen on top of the Address Entry panel
@@ -9459,6 +9667,9 @@ class SpellerDialog(tk.Frame):
         # screen area (README §10 "v12 -> v13") -- never a second window.
         self.place(relx=0, rely=0, relwidth=1, relheight=1)
         self.lift()
+        # The firmware's own speller on top, when available.
+        if fwm.available(app):
+            self.fw_panel = fwm.speller_panel(self)
 
     def _decorative(self, label):
         def handler():
@@ -9550,6 +9761,8 @@ class SpellerDialog(tk.Frame):
                     count_text = ("%d+" % len(words)) if len(words) >= 500 else str(len(words))
 
         self.count_var.set(count_text)
+        if getattr(self, "fw_panel", None) is not None:
+            self.fw_panel.refresh_keys()
         for key, btn in self.key_buttons.items():
             if key in SPELLER_DECORATIVE_KEYS:
                 btn.configure(state="normal")

@@ -435,6 +435,34 @@ def check_hmi_text():
     print(f'hmi text: OK ({len(hmi.HMI_TEXT)} labels match Language_EnglishUK.bgl)')
 
 
+def check_hmi_firmware():
+    """Firmware screen layouts, keyboards and skins (research/hmi_firmware.py)
+    from firmware 1500, when present."""
+    if not os.path.exists(A_HDD_1500):
+        print('hmi firmware: skipped (firmware 1500 not present)')
+        return
+    import hmi_firmware as h
+    fw = h.HmiFirmware(A_HDD_1500)
+    screens = fw.screens()
+    assert len(screens) == 865
+    addr = screens['Menu_NAV_DEST_INPUT_ADDRESS_MAIN_EU']
+    city = h.find_node(addr, 'Button_City_1')
+    assert city['Bounds'] == [10, 155, 200, 80] and city['Appearances'] == 51
+    assert h.find_node(city, 'LabelText_3')['LabelIdx'] == 575
+    assert h.find_node(addr, 'Close_Button_1')['Bounds'] == [700, 0, 100, 75]
+    keys = [k for k in fw.keyboards()['Upper_Match'] if not k['sub']]
+    assert (keys[0]['label'], keys[0]['x'], keys[0]['y'], keys[0]['w'], keys[0]['h']) == ('A', 10, 75, 97, 80)
+    assert [k['template'] for k in keys].count('ButtonDel') == 2
+    tpl = h.list_templates(fw, screens['Menu_SETUP_MAIN'], 'List_1')
+    assert len(tpl) == 10 and tpl[0]['Bounds'] == [0, 0, 390, 80]
+    skin = h.HmiSkin(fw, 'HighLine/Day')
+    assert skin.colors[59] == (24, 16, 72, 255)
+    img, hotspots = skin.render(addr, {'Text_1': 'BALGARIA'})
+    assert img.size == (800, 480) and hotspots[0][0] == 'Button_MAP_1'
+    assert skin.image(13727).size == (100, 74)
+    print(f'hmi firmware: OK ({len(screens)} screens, {len(fw.keyboards())} keyboards)')
+
+
 def check_map(path, catalog_offset=None, samples=10):
     cat = pr.read_catalog(path, catalog_offset)
     print(f'{path}: {cat["num_tiles"]} tiles, catalog @ {cat["table_offset"]:#x}')
@@ -477,6 +505,7 @@ def main(argv=None):
     check_node_rank()
     check_maplabel_styles()
     check_hmi_text()
+    check_hmi_firmware()
     if args.map:
         check_map(args.map, args.catalog_offset, args.samples)
     return 0

@@ -1680,6 +1680,9 @@ def main():
     # Keep the menus' saved destinations/settings out of the user's own
     # viewer_config.json.
     viewer.VIEWER_CONFIG_PATH = os.path.join(tempfile.mkdtemp(prefix="rns510_test_cfg_"), "viewer_config.json")
+    # These checks drive the simple menus; the firmware menus are checked
+    # by test_parcel_reader.py and the firmware smoke run.
+    viewer.FW_HMI_ENABLED = False
     try:
         app = viewer.App(root)
         root.update_idletasks()
@@ -1735,7 +1738,8 @@ def main():
                 yield from all_widgets(c)
         # The only dropdown allowed is the map Palette one (Day/Night/Custom).
         combo_texts = [str(w) for w in all_widgets(root) if isinstance(w, ttk.Combobox)
-                       and w is not app.palette_combo]
+                       and w is not app.palette_combo
+                       and tuple(w.cget("values")) != tuple(viewer.fwm.SKIN_NAMES)]
         assert not combo_texts, "a layer dropdown/Combobox is still present in the UI: %s" % combo_texts
         assert tuple(app.palette_combo.cget("values")) == viewer.PALETTE_NAMES
         assert not hasattr(app, "layer_var"), "App must not keep a user-facing layer selection variable"
