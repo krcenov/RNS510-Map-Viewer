@@ -1,330 +1,12 @@
-"""
-rns510_map_viewer.py -- read-only tkinter GUI that renders the decoded road
-network AND real road/city names from a VW RNS510 nav map ISO, styled like a
-light 2D "Google Maps but simple" view rather than the unit's own dark
-night-mode UI, to visually validate the reverse-engineered MAP_COMPRESSED
-tile/geometry format (research/map_compressed_reader.py), the road-naming
-join (research/road_naming.py) and the city catalog (research/city_reader.py)
-all at once, as an actually-usable map rather than raw unlabeled lines.
+"""rns510_map_viewer.py -- read-only tkinter/OpenGL map viewer for a VW RNS510
+navigation map ISO: renders the decoded road layers (eeuz.mp0/mg1-mg4), the
+eeuz.fea background map, road/city names, POIs, route badges and per-road data
+(speed limits, turn bans, signposts, lanes, TMC locations, junctions) with the
+head unit's own zoom steps and palettes. Never writes to the ISO.
 
-This is a SEPARATE tool from rns510_gui.py / rns510_core.py (the map
-EDITING tool) -- it never writes anything back to the ISO. It reuses:
-  - rns510_iso.open_tolerant() to read the ISO (same as the editor).
-  - rns510_core.MapProject's eeu.il/eeu.rd name search, for "search by
-    place/road name" (imported, not duplicated) -- one half of the unified
-    search box (see below).
-  - rns510_gui.BackgroundTask, so long operations (extracting a tile layer,
-    building its geo-index, decoding nearby tiles, rebuilding the road-name
-    index for a new area) run off the Tk main thread, same pattern as the
-    editor GUI.
-  - research/map_compressed_reader.py's read_directory() / build_geo_index()
-    / decode_features() to locate and decode MAP_COMPRESSED tiles
-    (eeuz.mg2/mg3/mg4/mp0).
-  - research/road_naming.py's RdCache/name_features()/summarize_named_ranges()
-    to attach real eeu.rd road names to decoded tile geometry.
-  - research/city_reader.py's CtyCache/search_cty() for city/town labels and
-    the other half of the unified search box.
-
-Core logic (MapData class, viewport/bbox math, label-placement decisions) is
-plain Python with no GUI dependency, so it can be exercised directly by a
-non-GUI test script (test_map_viewer.py) against the real ISO.
-
-Depends on numpy (already required) and, as of README §10 "v17 -> v18",
-Pillow (PIL) -- the road-point dots and connected-roads lines are rasterized
-into one Pillow image per redraw and shown as a single canvas.create_image()
-item, instead of tens of thousands of individual canvas.create_oval()/
-create_line() items (see App._redraw()'s own docstring/comments for the full
-rationale and before/after numbers). `py -m pip install Pillow` if missing.
-
-Run with:
-    py rns510_map_viewer.py
-
-Quick demo: File > Open Map ISO..., then type "TIRANE" (or "TIRANA") in the
-search box and double-click the "[City]" result -- this centers on a
-previously-validated real city (README §3.8) and loads enough tiles around
-it to show labeled roads converging on a labeled city center. Panning/
-zooming from there triggers loading more tiles for the new view in the
-background.
-
-============================================================================
-What changed vs. the v1 raw-lines viewer (see README §10 for full details)
-============================================================================
-1. Dynamic pan/zoom tile loading: MapData.ensure_area_loaded() replaces the
-   old fixed "K nearest tiles, loaded once" model. Tiles are decoded once
-   and cached forever, per layer, in MapData.tile_caches; MapData.covered_bbox
-   / covered_layers track the (padded) area and the set of layers currently
-   guaranteed loaded, and the GUI only triggers a new background load when
-   the visible viewport would extend outside it OR the set of available
-   layers has changed (debounced via Tk's `after`, see
-   App._schedule_viewport_check).
-2. Road name labels: every decoded feature is run through
-   road_naming.name_features() against a road_naming.RdCache built once per
-   ISO load and re-queried (not re-read from disk) per visible area (see
-   MapData.rd_index_for_bbox()) -- this is the caching layer road_naming.py's
-   own docstring flagged as missing for interactive use.
-3. City/town labels: city_reader.CtyCache loads the whole 939,351-record
-   eeu.cty into memory once as numpy arrays; each redraw queries it for
-   cities intersecting the visible viewport above a zoom-dependent
-   bounding-box-area threshold (see city_min_area_for_scale()).
-4. Unified search: MapData.search_combined() merges rns510_core.MapProject's
-   road search with city_reader's city search and (README §10 "v22 -> v23")
-   poi_db_reader.search_pois() into one result list, tagged
-   "[Road]"/"[City]"/"[POI]"; picking a city result centers and zooms to
-   roughly fit its bounding box, picking a road/POI result behaves like the
-   old jump.
-5. Light "Google Maps but 2D" theme: white/light-gray background, gray
-   road lines (thicker/darker for longer matched-name runs, a crude
-   importance proxy -- see the module docstring caveat that no reliable
-   road-class field exists), dark labels, city names bolder/larger than
-   road names, a distinct red pin-style marker for the current center.
-6. [v3, SUPERSEDED -- see 7] For one session this app auto-picked a SINGLE
-   tile layer (mg4/mg3/mg2/mg1/mp0) from the current view scale via
-   choose_layer_for_scale()/SCALE_LAYER_THRESHOLDS. Removed in v5 (see 7
-   below) at explicit user request in favor of showing every layer's points
-   at once -- those names are gone from this module now; see README §10
-   "v4 -> v5" for the full rationale.
-7. [v5, SUPERSEDED -- see 8] For one session the render/load path pooled
-   EVERY currently-available layer (MapData.available_layers()) regardless
-   of the current view scale, all the time. Replaced in v6 (see 8 below) at
-   explicit user request in favor of scale-stacking -- see README §10
-   "v4 -> v5" for the full rationale that motivated pooling multiple
-   generalization levels' points together safely (still true and still the
-   reason v6's stacking is safe too), and "v5 -> v6" for why unconditional
-   pooling was then narrowed to be scale-aware again.
-8. Cumulative scale-stacked layers (this session, v6): the render/load path
-   again depends on the current view scale, but additively, not via a
-   single-winner swap: `layers_for_scale(scale, available_layers())` returns
-   `FAST_LAYERS[:n]` for a scale-dependent `n` that only grows as the user
-   zooms in (starting at exactly `["mg4"]` fully zoomed out), plus `mp0`
-   once BOTH the scale is high enough AND its background geo-index has
-   finished (App._start_heavy_layer_load, unchanged). `ensure_area_loaded()`
-   takes the current `scale` again (removed in v4/v5, reinstated) and pools
-   tiles/features only from that cumulative set, not every available layer
-   unconditionally. This keeps the "pooling multiple generalization levels
-   is visually safe" property from v4/v5 (roads are still unconnected
-   per-vertex dots, see "v3 -> v4" below) while capping the worst-case
-   per-redraw point/oval count at whatever the CURRENT zoom actually needs,
-   rather than paying the full 5-layer cost even when fully zoomed out. See
-   README §10 "v5 -> v6" for the chosen thresholds' justification and real
-   point-count/timing measurements at increasing scale.
-9. Click-to-identify points (this session, v7): every rendered point can now
-   be right-clicked (App._on_point_pick, bound to <Button-3> -- left-click
-   is untouched, still pure pan, see _on_drag_start/_on_drag_move/
-   _on_drag_end) to find the nearest currently-rendered point within
-   POINT_PICK_RADIUS_PX screen pixels (find_nearest_point(), a GUI-free
-   function) and record its full identifying info: layer, tile_id, the
-   tile's own file offset/decompressed length, the feature's index within
-   that TILE's own decoded feature list, the feature's byte offset within
-   the decompressed tile, the point's index within that feature's own
-   "points" list, decoded (lon, lat), and any road_naming-matched name.
-   Every decoded feature carries "layer"/"tile_id"/"tile_offset"/
-   "tile_declen"/"feature_index" (today read from its TileSegments, see
-   MapData.decode_tile()) so this survives flat pooling across
-   layers/tiles. Each pick is numbered, drawn on the canvas as a small ring +
-   number (App._redraw()'s new picked-points pass, positioned in (lon,lat)
-   so marks stay correctly placed across pan/zoom), and appended as a
-   plain-text row to a new selectable/copyable `tk.Text` panel
-   (App.points_text) below the map, so the user can read/copy the exact
-   identifying info to report which real points are actually connected
-   (the still-open topology-table problem, README §3.6) in a later
-   session. A "Clear points" button resets the running list. This is a
-   pure ADDITION -- see README §10 "v6 -> v7" for the full design
-   rationale, the exact binding choice, and real-ISO test evidence that a
-   known point is picked correctly.
-10. Connected-roads rendering, checked by default (this session, v9 -> v10):
-    a "Draw connected roads" checkbox (App.connected_roads_var, default
-    CHECKED) makes _redraw() draw real canvas.create_line() edges -- from
-    map_compressed_reader.resolve_topology_adjacency()'s just-landed,
-    ground-truth-validated node-id<->coordinate mapping (README §3.6) --
-    for any feature whose resolved confidence is "high", replacing the
-    v3->v4 per-vertex dots for that specific feature only; every other
-    feature (confidence not high, or not yet resolved) still renders as
-    dots, unchanged. Unchecking the box reproduces the exact pre-existing
-    dot-only behavior. Adjacency is resolved once per tile and cached in
-    MapData.topo_caches (mirroring tile_caches' own cache-forever policy),
-    computed inline during decode_tile() for a newly-decoded tile
-    (MapData.decode_tile(..., want_adjacency=True), no extra decode pass)
-    or lazily via MapData.get_tile_adjacency() for a tile decoded before
-    connected-roads mode needed it. See README §10 "v9 -> v10" for the
-    full design, real ground-truth canvas-rendering evidence, and
-    measured performance numbers.
-11. Address entry / letter-keyboard (this session, v11 -> v12): the "NAV"
-    bezel button now opens AddressEntryDialog (Country/City/Street/Number,
-    reference photo #1), each of Country/City/Street opening SpellerDialog
-    (reference photo #2) -- a letter-by-letter keyboard whose keys are
-    LIVE enabled/disabled per keystroke from real cracked data: Country/
-    City via city_reader.PrefixNameIndex (exact, over eeu.ctr/eeu.cty),
-    Street via the real `.rt` character-trie (road_index_reader.rt_root()/
-    rt_enabled_next_chars(), fail-safe: an uncertain/incomplete walk never
-    disables a letter). "Start" resolves the typed address via
-    MapData.resolve_address() (reusing MapProject.search()/CtyCache.search()
-    -- NOT the tries, whose real coverage is only partial) and jumps the
-    map via the existing App._jump_to(). See README §10 "v11 -> v12" for
-    the full root-finding methodology/validation, the accented-character
-    and forest-not-single-tree findings, and a real thread-safety bug this
-    feature's own end-to-end test found and fixed in `_jump_to()` itself.
-12. Address entry hosted as an embedded screen PANEL, not a separate OS
-    window (this session, v12 -> v13): AddressEntryDialog/SpellerDialog
-    (item 11 above) are now `tk.Frame` panels parented directly to
-    `App.screen_frame` -- the SAME glossy-black inset that otherwise only
-    ever shows `canvas_frame`/`status_bar` -- shown via
-    `.place(relx=0, rely=0, relwidth=1, relheight=1)` + `.lift()` and
-    dismissed via plain `.destroy()`, instead of `tk.Toplevel` subclasses
-    that opened as separate, independently-floating OS windows. Prompted
-    by the user's explicit correction after seeing a screenshot: "this
-    shouldnt be a new window, instead it should show on the nav screen" --
-    a real head unit has exactly one screen, and UI states replace each
-    other WITHIN it. Pure presentation-layer change: none of item 11's
-    underlying logic (root-finding, live per-letter narrowing,
-    resolve_address()) was touched. See README §10 "v12 -> v13" for real
-    test evidence (zero new tk.Toplevel instances anywhere in the widget
-    tree at any point in the flow, map center/zoom/pan/feature-count
-    proven unchanged across showing/dismissing these panels, and the full
-    NAV -> City speller -> Start -> real-Sofia-jump flow re-verified
-    working unchanged through the new embedded presentation).
-13. Country -> City -> Street SCOPING, matching real nav UX (this session,
-    v13 -> v14): items 11/12's City and Street spellers used to search ALL
-    939,351 `eeu.cty` records / the WHOLE global `.rt` trie regardless of
-    what Country/City was already selected. Prompted by the user's explicit
-    correction: "the ways that real nav works is you select a country then
-    you select a city only from that country then you select an adress
-    only from that city sooo, dont display all cities and all streets."
-    Country -> City is scoped via a newly-cracked `eeu.cty` field
-    (`city_reader.build_country_tag_map()` -- bytes[57:59], previously
-    documented as "candidate coarser country/region tag, unresolved" in
-    README §3.8, now confirmed to partition the whole file into exactly the
-    35 real `eeu.ctr` countries, validated against 17 known real cities
-    across the Balkans/Central Europe). City -> Street is scoped via the
-    selected city's own `eeu.cty` bounding box (padded, `CITY_STREET_PAD_DEG`)
-    intersected against real `eeu.rd` coordinates (`MapData.
-    street_names_for_city()`, reusing the already-built `RdCache`) -- an
-    exact, always-correct name list, actually BETTER than the old global
-    `.rt`-trie narrowing (which only has partial forest coverage). Required
-    order, matching the real unit: City can't be opened before a valid
-    Country is selected, Street can't be opened before City has text (see
-    `AddressEntryDialog._open_speller()`); Street gracefully falls back to
-    the old global `.rt`-trie narrowing if the typed city doesn't resolve to
-    a real place. See README §10 "v13 -> v14" for the full crack
-    methodology, validation numbers, and real-ISO test evidence.
-14. Street's remaining fallback made EXHAUSTIVE, closing the last
-    documented coverage gap (this session, v14 -> v15): item 13's
-    "gracefully falls back to the old global `.rt`-trie narrowing" case
-    (a City that doesn't resolve, or resolves with zero nearby `.rd`
-    coverage) used to hand off to road_index_reader.rt_enabled_next_chars()
-    -- real, but a documented, ~5,100-leaf-string partial forest (README
-    S3.7), a tiny fraction of the real street-name universe. MapData.
-    street_name_index_global (a lazily-built city_reader.PrefixNameIndex
-    over EVERY distinct name in road_naming.RdCache -- i.e. every real
-    eeu.rd street name on the whole disc, not just one city's bbox) now
-    backs that one remaining fallback instead, so SpellerDialog.
-    _backing_index()'s "street" branch (street_name_index_for_city(...)
-    or street_name_index_global) NEVER falls through to the `.rt` trie any
-    more -- mirroring the exact city_name_index_for_country(...) or
-    city_name_index pattern item 13 already established for City.
-    road_index_reader.rt_enabled_next_chars()/MapData.
-    street_enabled_next_chars() are kept (still directly unit-tested, per
-    README S3.7) as a validated, standalone piece of reverse-engineering,
-    but are no longer reachable from the live UI's own narrowing path. See
-    README S10 "v14 -> v15" for the exhaustiveness proof (a real street
-    name confirmed unreachable via the old trie, reachable via the new
-    global index), the measured one-time build cost, and the eager-vs-lazy
-    load-timing decision.
-15. "Hide decode garbage" DEFAULT FLIPPED to unchecked -- the oscillation
-    filter is net negative for real dense-urban rendering (this session,
-    v15 -> v16). Prompted by the user's own first-hand observation
-    (verbatim): "unchecking hide decode garbage is producing more real
-    accurate roads then when i enable it, meaning its not usefull and the
-    garbage is not actually garbage." A direct, real-ISO, per-named-road
-    investigation (not just the old tile-name-match-count benchmark)
-    confirmed it: a real Sofia, Bulgaria `mg1` sample (9 tiles) lost 6
-    entire real named roads and had 13 more truncated -- including Sofia's
-    own ring road, "OKOLOVRASTEN PAT", losing 84.6% of its matched points --
-    while the filter removed only 5.74% of raw points. `MapData.
-    trim_oscillation` and `App.hide_garbage_var` both now default to
-    `False` (filter OFF); checking the box still re-enables the filter
-    exactly as before, for inspection/comparison. See README §10
-    "v15 -> v16" for the full investigation, including why the old 42/80
-    mg4 benchmark could not see this failure mode, real MAX_FEATURE_DRIFT_DEG
-    and geo-index-coverage checks that ruled out two OTHER "missing roads"
-    hypotheses at Sofia, and current connected-roads confidence numbers.
-    UI CHECKBOX REMOVED entirely in a later session (v25 -> v26, user
-    request: "remove the hide decode garbage mechanism, i keep it always
-    off because it doesnt help") -- nothing in the running app can toggle
-    this anymore, so real usage always gets the raw, unfiltered geometry.
-    `MapData.trim_oscillation`/`set_trim_oscillation()` are KEPT as a
-    programmatic-only API (still exercised by `test_map_viewer.py`
-    against the real ISO), just no longer reachable from the UI.
-16. Four user-requested debugging-workflow changes (this session, v16 -> v17):
-    (a) road-point dots are now a single, unambiguous red (DOT_COLOR,
-    "#d32f2f") instead of the old gray/gold ROAD_COLOR_* shades -- user's
-    verbatim request: "make the points red dots not gray ones". (b) dots
-    are now drawn for EVERY point even when connected-roads mode (v9 -> v10)
-    also draws real lines for a high-confidence feature -- previously a
-    high-confidence feature's dots were suppressed once its lines were
-    drawn; now both render together, so the raw point data stays visible
-    alongside the derived connectivity ("make the dots visible when roads
-    are visible also"). (c) connected-roads LINES are now clickable too:
-    find_nearest_line_segment()/_iter_high_confidence_edges() (new,
-    GUI-free pure functions) do a point-to-segment nearest-edge lookup, and
-    App._on_point_pick()'s right-click handler falls back to it whenever a
-    click misses every point -- a hit adds BOTH the edge's real endpoints
-    as a linked pick pair (App._add_edge_pick(), tagged with each other's
-    pick number as "edge_partner" so the picked-points panel/status clearly
-    show they came from one specific clicked edge, not two independent
-    point-clicks) -- for reporting exactly which two points a specific
-    drawn connection joins, to help debug the still-unsolved topology
-    resolution (§3.6). (d) layer visibility is now controlled ONLY by the
-    "Show layers" checkboxes -- MapData.ensure_area_loaded()/
-    App._maybe_reload_viewport() no longer also intersect with
-    layers_for_scale()'s scale-dependent cumulative set (the "v5 -> v6"
-    model): the pooled set is now exactly available_layers() intersected
-    with allowed_layers, independent of the current view scale.
-    layers_for_scale()/SCALE_LAYER_THRESHOLDS are UNCHANGED and still real,
-    tested, pure functions -- just no longer called to gate rendering.
-    mp0 specifically is still only ever pooled once its own background
-    geo-index build has actually finished (available_layers() including
-    it, unchanged since "v2 -> v3") -- this removes the SCALE gate on top
-    of that, not the availability one, so "Open Map ISO" still doesn't
-    block on mp0. Known, disclosed tradeoff: this reintroduces the exact
-    cost "v5 -> v6" was originally built to avoid -- a heavily zoomed-out
-    view with every box checked (including mp0, once ready) now pays mp0's
-    full point/redraw cost even far from street level; the user explicitly
-    asked for this, for debugging, understanding they can manually uncheck
-    heavier layers if a view feels sluggish. See README §10 "v16 -> v17"
-    for real test evidence and measured performance impact.
-
-Known v2 limitations (explicit, not oversights) -- see README §10:
-  - find_tile_for_coord() is still plain nearest-anchor (no consumer in
-    this file calls it). tile_ids_in_bbox() (a later session, README §8
-    item 3) now UNIONS that anchor-inside-box test with a real content-
-    bbox overlap test (mcr.build_bbox_index(), validated: median real
-    neighboring-tile gap 8-24m at full-layer scale) -- a real, measured
-    improvement (a small query box that returned only 1 tile via the old
-    test returned 4 via the new one, in a real check against CD_8555.ISO),
-    not exact tile-boundary containment either (still no per-tile
-    width/height FIELD was found, see map_compressed_reader.py), but a
-    strict superset of the old behavior, never worse.
-  - Road "importance" styling is a vertex/run-length proxy, not a real
-    road-class field (still unresolved, see README §3.1/§8).
-  - decode_features() still can't split one rendered chain back into
-    per-named-road segments at the geometry level (the topology table that
-    would allow this is still uncracked, README §3.6/§8) -- name_features()
-    only ATTACHES names to vertex ranges of the geometry as already
-    decoded, it doesn't re-cut the polyline.
-  - mp0's background-build window (unchanged since v3, its EFFECT changed in
-    v5 from "full layer swap" to "additive", and in v6 it's additionally
-    gated on the scale being high enough to want mp0 at all -- see
-    layers_for_scale()): if the user zooms to street level before mp0's
-    background geo-index finishes, they see whatever fast layers
-    layers_for_scale() already includes at that scale -- not an error, not
-    a block -- and mp0's own points are folded into the SAME view
-    automatically once ready (see App._start_heavy_layer_load). In a real
-    area that is sparse in every fast layer but only has content in mp0
-    (measured directly: a tight ~0.02 degree box around a real Sofia,
-    Bulgaria location has 0 tiles in mg1-mg4 but 1 tile/2 features/426
-    points in mp0), this can still mean a genuinely blank-looking map for
-    the few seconds/tens-of-seconds before mp0 is ready -- see README §10
-    for the full writeup.
+Readers live in research/ (map_compressed_reader, parcel_reader, feature_reader,
+tmc_reader, il_reader, ...). Formats and every finding behind this tool: the
+GitHub wiki (Map Viewer Tool page and the per-file pages).
 """
 
 import bisect
@@ -542,24 +224,7 @@ HEAVY_LAYER = "mp0"
 ALL_LAYERS = FAST_LAYERS + [HEAVY_LAYER]
 
 # Cumulative scale thresholds -- (scale_upper_bound_exclusive, n_fast_layers).
-# `scale` is pixels/degree, the same value App.scale already tracks for zoom.
-# Reuses the exact boundary VALUES this project already measured and
-# validated for v3's single-winner choose_layer_for_scale()/
-# SCALE_LAYER_THRESHOLDS (README §10 "v2 -> v3", removed in v4/v5, now
-# reinstated for v5 -> v6): those boundaries came from a real per-area
-# density comparison at the Sofia, Bulgaria bbox that motivated this whole
-# feature (0.1 degree-wide box, README §10) --
-#   mg4    141 points
-#   mg3    397 points  (2.8x mg4)
-#   mg2    952 points  (2.4x mg3)
-#   mg1  2,218 points  (2.3x mg2)
-#   mp0 11,821 points  (5.3x mg1)
-# i.e. each threshold step is a genuine, substantial (>2x, up to >5x for
-# mp0) upgrade in real drawn detail, not a cosmetic one, so the same
-# boundaries remain a sound place to ADD a layer even though what happens
-# at each boundary is now cumulative (add the next layer) rather than a
-# single-winner swap. Only the SELECTION RULE changed -- see
-# layers_for_scale() below.
+# (Details: wiki Map Viewer Tool.)
 SCALE_LAYER_THRESHOLDS = [
     (800.0, 1),      # regional overview: mg4 only
     (2500.0, 2),     # metro-area view: + mg3
@@ -990,11 +655,16 @@ ROAD_OUTLINE_UNNAMED = None
 ROAD_TIER_WIDTHS = {"arterial": (2.0, 3.6), "secondary": (1.6, 3.0),
                     "named": (1.6, 2.8), "unnamed": (1.0, 2.2)}
 
+# Shadow under city names (maplabel.cfg ".CT" style "shadow", colour 9 =
+# Labeling/Colors/Label_custom_09); None = no shadow (Custom).
+LABEL_SHADOW_COLOR = None
+
 # Map palettes ("Palette" dropdown). Day and Night are the head unit's own
 # colours from firmware 1500's mapconfig_day.xml / mapconfig_night.xml
 # (A_HDD.frg): RoadNetwork/Design/Class0-4 for the road tiers (highway,
 # arterial, secondary, named, unnamed), Feature/* for areas and lines,
-# Labeling/Colors/Label_custom_10/11/13 for city / road / area text.
+# Labeling/Colors/Label_custom_10/12/13/09 for city / road / area text and
+# the city-name shadow (maplabel.cfg .CT/.RD/.AR).
 # Custom is this viewer's own original look.
 def _day_night(bg, roads, ferry, water, city, wood, park, airport, airportroad,
                hospital, parking, industry, beach, river, border, railway,
@@ -1017,6 +687,7 @@ def _day_night(bg, roads, ferry, water, city, wood, park, airport, airportroad,
                        200: (railway, 1), 155: (airportroad, 1)},
         "AREA_LABEL_COLORS": {t: labels[2] for t in AREA_LABEL_COLORS},
         "ROAD_LABEL_COLOR": labels[1], "CITY_LABEL_COLOR": labels[0],
+        "LABEL_SHADOW_COLOR": labels[3],
         "CITY_DOT_COLOR": city_dot,
     }
 
@@ -1028,14 +699,14 @@ PALETTES = {
          ("#f8f8f8", "#787878"), ("#c8c8c8", "#787878")),
         "#30469e", "#80a8c8", "#c8b898", "#90c090", "#88a870", "#989898", "#b8b8b8",
         "#a8a8a8", "#a09070", "#b4b4b4", "#d0df93", "#80a8c8", "#484810", "#787878",
-        ("#000000", "#000000", "#3828b8"), "#503828"),
+        ("#000000", "#000000", "#3828b8", "#ffffff"), "#503828"),
     "Night": _day_night(
         "#101818",
         (("#b0b0c0", "#2848b0"), ("#a09000", "#c8c8c8"), ("#706840", "#a0a0a0"),
          ("#484848", "#888888"), ("#282828", "#585858")),
         "#183080", "#282848", "#383010", "#002818", "#002010", "#282828", "#404040",
         "#303030", "#181800", "#282828", "#303050", "#282848", "#283010", "#586464",
-        ("#f0f0f0", "#f0f0f0", "#a59cff"), "#908080"),
+        ("#f0f0f0", "#f0f0f0", "#a59cff", "#000000"), "#908080"),
 }
 # One-way arrows (firmware OneWaySymbols/Outlinecolor, Innercolor).
 ONEWAY_OUTLINE_COLOR = "#2048a8"
@@ -1115,22 +786,8 @@ TEAL_ACCENT_ACTIVE = "#3d9cae"
 TEAL_ACCENT_FG = "#f2fbfd"
 
 # Don't label a named run shorter than this on screen -- a cheap filter
-# for a genuinely degenerate (near-zero-length, e.g. duplicate-point)
-# run, NOT the real decluttering pass any more (that's MAX_ROAD_LABELS/
-# LABEL_DEDUP_PX/LABEL_MAX_SPAN_M_* below): see this constant's own
-# call site's comment for why the old value (26 -- sensible under the
-# OLD long-chained-polyline feature model) silently emptied the label
-# list almost entirely once "a feature" became one real, typically much
-# SHORTER segment instead (measured on a real dense Sofia viewport:
-# median segment length 2.3px, only 0.07% ever reached 26px). Kept
-# near-zero rather than any "reasonable-sounding" small constant like 8
-# -- a real SEGMENT's own on-screen length shrinks every time the view
-# zooms OUT (meters/pixel grows), so ANY fixed-pixel floor above a
-# couple pixels ends up silently re-starving the label list again at
-# the wider zoom levels LABEL_MAX_SPAN_M_ARTERIAL/_MOTORWAY are
-# specifically meant to keep labels visible at (caught directly:
-# measured zero road labels at a 10,000m arterial-tier test view with
-# the first value tried here, 8.0).
+# for a genuinely degenerate (near-zero-length, e.g. duplicate-point) ...
+# (Details: wiki Map Viewer Tool.)
 MIN_LABEL_PIXEL_LEN = 0.5
 LABEL_DEDUP_PX = 65          # don't draw a second same-name label within this many px
 # A real dense city viewport can have thousands of distinctly-named
@@ -2338,58 +1995,7 @@ class MapData:
     known performance tradeoff). Tile decoding is lazy and cached forever,
     per layer. Read-only -- never writes to the ISO.
 
-    ------------------------------------------------------------------
-    Caching design (this is the "Task 3" caching/optimization the whole
-    dynamic-loading feature depends on -- documented here per the task
-    brief's request to write down whatever granularity was chosen):
-    ------------------------------------------------------------------
-    - `tile_caches` {layer: {tile_id: TileSegments}} (decode_tile()) -- ONE
-      cache per layer, keyed separately, because tile_id numbering is
-      independent per layer (mg3's tile_id 100 and mp0's tile_id 100 are
-      unrelated tiles) -- pooling multiple layers together at once must not
-      let one layer's tile_ids collide with another's. Once a tile is
-      decoded it is NEVER re-decoded or evicted for the lifetime of this
-      MapData.
-    - `covered_bbox` + `covered_layers` -- the single padded bbox (see
-      AREA_PAD_FRAC) and the layer list (`available_layers() ∩
-      allowed_layers` at the time of the call -- README §10 "v16 -> v17":
-      no longer also intersected with a scale-dependent
-      `layers_for_scale()` set) that the tiles currently in
-      `active_tile_ids` are guaranteed to cover. ensure_area_loaded()
-      REPLACES both (does not union/accumulate) every time it runs: simpler
-      to reason about than incremental geometric union logic, and correct
-      because the new padded bbox always contains the visible viewport that
-      triggered the call. A reload is triggered when the viewport escapes
-      the covered bbox OR when `available_layers() ∩ allowed_layers` no
-      longer equals `covered_layers` -- which covers BOTH "mp0 just
-      finished building in the background" AND "the user (un)checked a
-      layer checkbox" in one check -- see App._maybe_reload_viewport(). A
-      layer that falls OUTSIDE the current set (e.g. the user unchecked it)
-      stays in its own `tile_caches` entry (so re-checking it is instant,
-      no re-decode) but is dropped from `active_tile_ids` (so it's not
-      pooled into what gets drawn while unchecked) -- deliberately NOT
-      evicted from `tile_caches` itself: keeping already-decoded tiles in
-      memory costs nothing extra to redraw (they're simply skipped, being
-      absent from `active_tile_ids`) and saves a full re-decode if the user
-      re-checks the box later.
-    - `rd_cache` (road_naming.RdCache) -- the whole 590MB eeu.rd file is
-      read and vectorized ONCE at load() time (this is the expensive part;
-      unavoidable, matches build_rd_index()'s own documented cost). Per-area
-      road-name indexes (`_rd_index`) are then rebuilt from that in-memory
-      cache, NOT from disk, whenever the requested bbox would extend past
-      the last-built index's own (margin-padded) bbox -- see
-      rd_index_for_bbox(). This satisfies the task's "build the index once
-      per loaded area, don't rebuild every frame" requirement while keeping
-      the code simple (rebuild-a-bigger-box beats true incremental-merge
-      logic here because RdCache.index_for_bbox() is already fast with no
-      file I/O involved). Shared across all layers -- eeu.rd is a separate
-      source file, unaffected by which tile layers are currently pooled.
-    - `cty_cache` (city_reader.CtyCache) -- similarly built ONCE from the
-      whole 74MB/939,351-record eeu.cty at load() time; NOT re-queried
-      lazily/cached per-area because its query() is already cheap enough
-      (a couple of numpy boolean masks over <1M floats) to just call fresh
-      on every redraw -- see App._redraw().
-    """
+    Details: wiki Map Viewer Tool."""
 
     def __init__(self, iso_path, workdir=None):
         self.iso_path = iso_path
@@ -2471,22 +2077,8 @@ class MapData:
         self.cty_cache = None       # city_reader.CtyCache
 
         # Oscillation-garbage filter STATE (README S10 "v10 -> v11",
-        # DEFAULT FLIPPED in "v15 -> v16" -- real-ISO testing found the
-        # filter net NEGATIVE for real dense-urban rendering, see that
-        # section for the full investigation). The UI CHECKBOX that
-        # exposed this was REMOVED entirely in a later session (user
-        # request: "remove the hide decode garbage mechanism, i keep it
-        # always off because it doesnt help") -- see `set_trim_
-        # oscillation()` below and the removed-checkbox note near
-        # `_build_widgets()`'s own call site in `App.__init__`. This
-        # attribute and its setter are KEPT (not fully deleted) as a
-        # legitimate `MapData`-level testing/programmatic API. It only
-        # affects the OLD decode_features() polyline model (see
-        # set_trim_oscillation()); decode_tile()'s real parcel/segment
-        # model, which the running app renders from, never reads it.
-        # Defaults to False (filter OFF / raw, unfiltered geometry, the
-        # measurably more complete real rendering) since nothing in the
-        # running app can ever change it now.
+        # DEFAULT FLIPPED in "v15 -> v16" -- real-ISO testing found the ...
+        # (Details: wiki Map Viewer Tool.)
         self.trim_oscillation = False
         self.tile_caches = {layer: {} for layer in ALL_LAYERS}  # per-layer decode cache
         # Per-layer REAL node-connectivity cache (a later session --
@@ -2517,20 +2109,7 @@ class MapData:
         # for the handful of unrelated experimental readers that still
         # need it (`get_tile_seg_prediction()`/`get_tile_district_names()`/
         # `get_tile_pronunciations()`/the mp0 zone2/zone3a summaries).
-        # **UPDATE, a later session**: `decode_tile()` no longer populates
-        # this unconditionally for every tile -- it was pure double-work on
-        # the normal pan/zoom path (the real parcel model does the actual
-        # rendering/naming/connectivity now, so running the OLD
-        # `decode_features()` too, on every single tile, just to keep this
-        # warm, cost roughly double the real per-tile decode time for no
-        # benefit in the common case). Each of the readers above already
-        # has its own defensive fallback that recomputes from raw bytes on
-        # a cache miss here, so they still work -- they just pay one extra
-        # decompress+decode the first time they're actually used on a
-        # given tile, instead of always hitting a warm cache. Only
-        # `decode_tile()`'s own `want_seg_predict` branch (mg4 only) still
-        # populates this eagerly, since it needs the OLD model's output
-        # right there anyway.
+        # (Details: wiki Map Viewer Tool.)
         self._predecode_caches = {layer: {} for layer in ALL_LAYERS}
         # Per-layer road-name-match cache (README §10 "v18 -> v19" perf
         # fix): {layer: {(tile_id, tol_m): [named_ranges per kept feature,
@@ -2546,45 +2125,13 @@ class MapData:
         # pan/zoom reload, only tiles genuinely new to `self` pay that cost.
         self.name_caches = {layer: {} for layer in ALL_LAYERS}
         # Whole-result cache for `ensure_area_loaded()`'s own "named"
-        # feature-list assembly (a later session, perf fix): {name_tol_m,
-        # frozenset of every (layer, tile_id) currently pooled} -> the
-        # exact `named` list already built for that tile set. Without
-        # this, EVERY call (every pan/zoom/resize, not just ones that
-        # decode a new tile) rebuilt the WHOLE pooled feature list from
-        # scratch -- at the time a `dict(feat)` copy of every pooled
-        # feature (now a FeatureList view over the tiles, no copies), plus
-        # re-scanning all of them for unresolved tiles -- even though
-        # `match_feature()` itself was already properly cached per-tile
-        # above. Measured: ~150-300ms on every redraw over an 80K-feature
-        # viewport, just for that bookkeeping, paid again even when zero
-        # new tiles were decoded. Safe to cache whole: a tile's own
-        # entries in `tile_caches`/`name_caches` are immutable once
-        # decoded (never evicted), so the assembled list is fully
-        # determined by WHICH tiles are pooled, at which `name_tol_m`.
-        # Reset alongside the caches above on `set_trim_oscillation()`.
+        # feature-list assembly (a later session, perf fix): {name_tol_m, ...
+        # (Details: wiki Map Viewer Tool.)
         self._named_features_cache_key = None
         self._named_features_cache_result = []
         # Per-layer seg_list divided/non-divided PREDICTION cache (this
-        # session, experimental): {layer: {tile_id: [per-feature dict or
-        # None, ...]}}, index-aligned with decode_tile()'s own
-        # "feature_index" tag, same lifetime policy as topo_caches. ONLY
-        # ever populated for layer == "mg4" (the only layer
-        # research/map_compressed_reader.py's parse_seg_tail_records()
-        # has been validated against this session -- mp0 is confirmed a
-        # different byte structure, and mg1-mg3 were never tried). Each
-        # per-feature dict is {"n8": int, "zero_rate": float,
-        # "prediction": "divided"|"non-divided"|"unknown"} or None if
-        # the feature's seg_list tail failed to parse within budget.
-        # This is a REAL, HUMAN-GROUND-TRUTH-DERIVED SIGNAL, NOT A
-        # CONFIRMED CRACK -- see map_compressed_reader.py's
-        # decode_topology() docstring, "A REAL, CLEAN, QUALITATIVE
-        # signal" section, for exactly what is and isn't validated (2
-        # precisely-matched ground-truth tiles show 0.0% zero_rate on
-        # CONFIRMED divided roads, nonzero on CONFIRMED non-divided
-        # roads -- promising, not yet proven as a general rule). Exposed
-        # in the GUI as an explicitly-labeled EXPERIMENTAL overlay so a
-        # human (who may have real local knowledge) can spot wrong
-        # predictions directly on the rendered map.
+        # session, experimental): {layer: {tile_id: [per-feature dict or ...
+        # (Details: wiki Map Viewer Tool.)
         self.seg_predict_caches = {layer: {} for layer in ALL_LAYERS}
         # Per-tile district/neighborhood NAME-TABLE cache (later session,
         # partially cracked): {layer: {tile_id: [dict, ...]}}, one dict
@@ -2784,7 +2331,9 @@ class MapData:
         validated per-tile data is available for a future, genuinely
         different use (e.g. combined with a second, independent signal)
         without needing to re-scan -- not dead weight, but also not
-        wired into any live filtering path today."""
+        wired into any live filtering path today.
+
+        Details: wiki Map Viewer Tool."""
         hints = mcr.scan_native_geo_hints_cached(self.layer_paths[layer], self.geo_index_cache_dir)
         self.native_hints[layer] = hints
         lon_ids = [t for t, (x, axis) in hints.items() if axis == "lon"]
@@ -2943,29 +2492,8 @@ class MapData:
                 progress("Street-level geo-index ready: %d/%d tiles resolved." % (
                     len(self.geo_indexes[layer]), self.directories[layer]["num_tiles"]))
             # mp0_ready flips True HERE, deliberately BEFORE the bbox index
-            # build below -- mp0 must stay exactly as fast to become usable
-            # as it always has been (README §8 item 3's bbox index adds a
-            # real extra ~6 minutes on the full 194,705-tile mp0, measured
-            # directly this session; nothing should wait on that). The bbox
-            # index is a pure quality improvement for tile_ids_in_bbox()'s
-            # UNION test (see that method's own docstring) that arrives
-            # later, picked up automatically the moment self.bbox_indexes
-            # gets an "mp0" entry -- no separate readiness flag needed.
-            #
-            # REVERTED, a still-later session (real user-reported
-            # regression): this briefly flipped mp0_ready right after the
-            # much-faster scan_native_geo_hints() instead (README's own
-            # v34->v35 entry), on the theory that geo_index's anchor test
-            # was a near-total subset of the bbox test and thus not worth
-            # blocking on. That reordering only made sense paired with
-            # tile_ids_in_bbox()'s 3rd (hint-based) union test, which was
-            # ALSO reverted in this same session (see that method's own
-            # docstring for why -- a real 4.5-10x pooled-tile-count
-            # inflation, confirmed structural, not a viewport-size edge
-            # case). Without that test, flipping mp0_ready before
-            # geo_index would leave mp0 "ready" but functionally EMPTY for
-            # the ~150s gap until geo_index itself finishes -- worse than
-            # the honest "still loading" state this reversion restores.
+            # build below -- mp0 must stay exactly as fast to become usable ...
+            # (Details: wiki Map Viewer Tool.)
             self.mp0_ready = True
             # scan_native_geo_hints() itself is unchanged and still built
             # here -- a real, validated capability (research/
@@ -3227,85 +2755,7 @@ class MapData:
         visible in the given viewport bbox -- the UNION of two tests,
         each vectorized with numpy over this layer's whole index:
 
-          1. (original test, kept as a floor) the tile's single geo-index
-             ANCHOR point falls inside the query bbox.
-          2. (README §8 item 3, a later session) the tile's own real
-             CONTENT bbox (`build_bbox_index()`, validated: neighboring
-             tiles' content generally touches within tens of meters --
-             see that function's docstring) OVERLAPS the query bbox.
-
-        Test 2 is a superset of test 1 whenever both indexes have an
-        entry for a tile (a tile's content bbox always contains its own
-        anchor by construction, so "anchor in query bbox" implies
-        "content bbox overlaps query bbox") -- it exists because test 1
-        ALONE can silently miss a tile whose single anchor point happens
-        to sit just outside the viewport while its real road content
-        still extends into it (a real, previously-unaddressed source of
-        roads going missing right at a viewport/tile edge during pan).
-        The union (not a plain replacement) is a deliberate safety
-        margin: it keeps working exactly as before for any tile whose
-        bbox index entry is missing (e.g. a layer whose bbox index
-        hasn't finished building yet, or an individual tile decode_
-        features() found no points for) rather than silently dropping
-        it. Returns [] if neither index has any entries for this layer
-        (e.g. mp0 before load_heavy_layer() finishes -- callers should
-        not normally hit this since available_layers() only includes
-        "mp0" once mp0_ready is True, but it's handled defensively
-        rather than raising).
-
-        **A THIRD test (README §8 item 1's `scan_native_geo_hints()`,
-        the tile's own single native geo-hint) was added here in a
-        later session and then REMOVED again in a still-later one, real
-        user-reported regression: it tested a hint coordinate against
-        the query bbox's lon range OR lat range independently (axis-
-        ambiguous by construction, since a hint alone doesn't say which
-        axis it is) -- measured directly against the real disc at a
-        realistic Sofia-area viewport, this inflated the pooled tile
-        count 4.5-10x over the anchor-only test (e.g. `mg1` 41->203,
-        `mp0` -- no anchor comparison available at that point in the
-        gap this was meant to help, but 563-683 hint-only tiles at the
-        same viewport), confirmed structural rather than a large-
-        viewport edge case (the SAME 4.5-10x range held at every box
-        size tested, from a ~170m box up to ~21km). Each spurious extra
-        tile costs a real `decode_tile()` call, which is exactly what
-        the user-reported "Finding tiles covering the visible area..."
-        slowdown (all layers enabled, first search at a location) turned
-        out to be. `scan_native_geo_hints()` itself is unchanged and
-        still a real, validated capability (research/
-        map_compressed_reader.py) -- it was specifically ITS USE HERE,
-        as a blind either-axis viewport filter, that didn't hold up.
-        See the matching revert of `load_heavy_layer()`'s `mp0_ready`
-        ordering (back to waiting on `build_geo_index()`, README's own
-        v35->v36 entry) -- without this test, flipping `mp0_ready` right
-        after the hint scan would have left mp0 "ready" but functionally
-        empty for the ~150s gap until `build_geo_index()` finishes.
-
-        **UPDATE, a still-later session: re-adding the 3rd test with the
-        axis ambiguity fixed was TRIED and MEASURED, not just reasoned
-        about -- and the fix alone does NOT solve the regression.**
-        `scan_native_geo_hints()` was extended to report WHICH axis each
-        hint is (a real, 100%-consistent byte tag, not a guess -- see
-        that function's own docstring), removing the exact ambiguity
-        named above. Wired in, axis-correct (`lon_min <= x <= lon_max`
-        for a lon-tagged hint, `lat_min <= x <= lat_max` for a lat-tagged
-        one -- never the other axis), and measured at the same kind of
-        Sofia-area viewport sweep (170m-21km) used to catch the original
-        regression: pooled tile count still inflated **4.5x-12.5x** over
-        tests 1+2 alone, on both `mg1` and `mp0` -- essentially the SAME
-        magnitude as the original, supposedly-fixed defect. **Root cause
-        was mis-diagnosed the first time**: axis ambiguity was A problem
-        (comparing a value against the wrong axis's range is obviously
-        wrong) but was never the MAIN source of inflation. The real
-        issue is structural and axis-correctness can't fix it: a hint is
-        ONE coordinate (a max edge on one axis), so a 1-D range test
-        against it has NO way to constrain the orthogonal axis at all --
-        a lon-tagged hint whose value sits inside the viewport's lon
-        range matches regardless of how far away that tile actually is
-        in latitude. Reverted this specific re-wiring again (kept OUT of
-        the live test below); `scan_native_geo_hints()`'s own axis-tag
-        improvement is kept, as a correct, independently useful fact
-        about the format, but using single-axis hints as a 2-D viewport
-        filter remains the wrong tool for this job either way."""
+        Details: wiki Map Viewer Tool."""
         result_ids = set()
 
         geo_arrays = self._geo_arrays.get(layer)
@@ -3694,41 +3144,7 @@ class MapData:
         own address-list `road_id`, no coordinate matching) come directly
         out of the parse, with no search/confidence/shift involved.
 
-        Tagged exactly like the old model (README §10 "v6 -> v7", click-
-        to-identify): "layer", "tile_id", "tile_offset"/"tile_declen",
-        "feature_index" (this segment's position within THIS tile's own
-        returned list). Also tagged "left_node"/"right_node" (real node
-        ids, for junction/cross-tile lookups), "road_id", "is_highway",
-        "seginfo_index" (this segment's own real index into
-        `self.si_records`/eeu.si -- rank/class/divided/paved/
-        route_num_type/urban, see App._redraw_process_chunk()'s own
-        motorway-tier comment; populated independently of "road_id", so
-        it's present even on a layer whose tiles carry no address-list
-        entries), and "topology_unresolved" (see below).
-
-        `want_adjacency`/`want_seg_predict` are KEPT as accepted (but
-        for `want_adjacency`, now ignored) parameters purely so existing
-        callers/tests don't hit a `TypeError` -- real connectivity is
-        computed unconditionally below now (it's part of parsing, not a
-        separate expensive resolve pass any more, so there is no
-        "lazy/later" case left to gate).
-
-        **No fallback**: on the rare tile whose real parcel fails to
-        parse (0/1,500+ real tiles sampled across all 5 layers this
-        session, but never assumed impossible), this tile simply
-        contributes zero features -- `topo_caches[layer][tile_id]
-        ["unresolved"]` is still set `True` so callers can tell the
-        difference from "no roads here", but there is no more old-
-        `decode_features()` polyline render fallback to fall back to.
-
-        `decode_features()` (the OLD model) is NOT run here any more.
-        It's only computed lazily, on demand, inside the few unrelated
-        experimental readers that still need it directly
-        (`get_tile_seg_prediction()`/`get_tile_district_names()`/
-        `get_tile_pronunciations()`/the mp0 zone2/zone3a summaries, each
-        with its own from-raw-bytes fallback) or in the `want_seg_predict`
-        branch below -- never unconditionally for every tile on the
-        normal pan/zoom path."""
+        Details: wiki Map Viewer Tool."""
         offset, declen, complen = self.directories[layer]["entries"][tile_id]
         with mcr._open(self.layer_paths[layer]) as f:
             f.seek(offset)
@@ -4332,93 +3748,7 @@ class MapData:
         features together, rebuild/reuse the road-name index for that area,
         and name every pooled feature.
 
-        `allowed_layers` (README §10 "v8 -> v9", CHECKBOX-ONLY CONTROL as of
-        "v16 -> v17"): optional iterable/set of layer names. **The layer set
-        actually pooled is now exactly `available_layers()` INTERSECTED with
-        `allowed_layers`** -- i.e. every layer that is both actually
-        available (fast layers always; `mp0` once its background geo-index
-        has finished, see `available_layers()`) and not excluded by a
-        checkbox, with NO further restriction based on the current view
-        `scale`. `None` (the default) means "no restriction at all" --
-        every layer `available_layers()` returns gets pooled, at every
-        scale. Order is `ALL_LAYERS`'s own coarsest-to-finest ordering (not
-        `allowed_layers`' own iteration order), since several call sites
-        (and tests) compare the returned `layers` list directly against
-        `ALL_LAYERS`.
-
-        **CHANGED (README §10 "v16 -> v17"), user's explicit request**: this
-        used to restrict `layers_for_scale(scale, available_layers())` (the
-        scale-dependent cumulative set from "v5 -> v6") down further by
-        `allowed_layers` -- i.e. the checkboxes only ever NARROWED an
-        automatic, zoom-based selection, they never had full control. The
-        user explicitly asked for checkbox-ONLY control, for debugging
-        purposes, understanding this removes the automatic "don't pool mp0
-        while zoomed way out" cost-saving gate `layers_for_scale()` existed
-        for in the first place (see "v5 -> v6"'s own writeup for why that
-        gate was added: `mp0` alone can be tens of thousands of points at a
-        dense real bbox) -- a user who wants that cost back can simply
-        uncheck the heavier layers manually. `layers_for_scale()` and
-        `SCALE_LAYER_THRESHOLDS` are UNCHANGED and still real, tested, pure
-        functions (see their own docstrings) -- they're just no longer
-        CALLED here to gate what's pooled. `scale` is still accepted (kept
-        for call-site/API compatibility -- every existing caller passes it
-        positionally) but is no longer used to choose which layers are
-        considered; it's effectively unused by this method now.
-
-        `mp0` specifically: still only ever appears in the pooled set once
-        `available_layers()` actually includes it (i.e. its background
-        geo-index build has finished, `load_heavy_layer()`/`mp0_ready`,
-        unchanged since "v2 -> v3") -- this method never requests/decodes a
-        layer that hasn't been geo-indexed yet, `allowed_layers` or not.
-
-        Returns a dict: {"bbox", "layers", "tile_ids", "new_tiles",
-        "features"}, where `layers` is the (checkbox-restricted, scale-
-        independent) set actually used, `tile_ids` is {layer: [tile_id,
-        ...]} (per-layer, since tile_id numbering isn't shared across
-        layers) and `new_tiles` is the total count of tiles freshly decoded
-        across all pooled layers this call. Tiles from a layer that falls
-        OUTSIDE this call's final layer set (i.e. a layer the user has
-        unchecked, or one not yet available) are simply not decoded/pooled
-        here -- any of that layer's tiles decoded by an EARLIER call stay in
-        that layer's own tile_caches entry rather than being evicted (see
-        this class's docstring), so re-checking a box never re-decodes them.
-
-        `want_adjacency` (README §10 "v9 -> v10", connected-roads mode):
-        when True, every tile pooled by this call also gets its
-        resolve_topology_adjacency() result computed and cached in
-        `topo_caches` -- for a NEWLY-decoded tile this happens inline
-        inside `decode_tile(..., want_adjacency=True)` (no extra
-        decode/read pass); for a tile that was already decoded by an
-        earlier call (so `decode_tile()` is skipped here) but doesn't have
-        a cached adjacency result yet, `get_tile_adjacency()` is called
-        separately to fill the gap. `False` (the default -- every
-        pre-existing caller/test that doesn't pass this) skips all of this
-        extra work entirely, so it costs nothing when connected-roads mode
-        is off. Either way this method always runs inside a background
-        `BackgroundTask` (see App._jump_to()/_maybe_reload_viewport()), so
-        the extra per-tile cost never blocks the Tk main thread.
-
-        **README §10 "v18 -> v19" performance fix**: road-name matching
-        (`road_naming.match_feature()`, a real per-vertex spatial-index
-        lookup) used to re-run over the FULL pooled feature list on every
-        single call -- including tiles a PREVIOUS call had already decoded
-        AND already named identically, since neither the tile's own
-        geometry nor the (monotonically growing) `rd_index` covering it
-        ever changes once computed. At a wide, long-panned-around viewport
-        with hundreds of thousands of already-cached points, this meant
-        every incremental pan/zoom paid full re-naming cost again, on top
-        of whatever was genuinely new -- a real, measured source of the
-        "still laggy after every pan" complaint once the "v17 -> v18"
-        rasterization fix already made RENDERING itself fast. Fixed the
-        same way `topo_caches` already handles adjacency: `name_caches`
-        (see `__init__`) caches each tile's own `match_feature()` results
-        by `(tile_id, tol_m)`, index-aligned with `feature_index`, computed
-        once and reused forever after (reset only by
-        `set_trim_oscillation()`, alongside `tile_caches`, since that
-        toggle changes the underlying geometry -- programmatic-only now,
-        see that attribute's own comment in `__init__`). A tile revisited
-        by a later overlapping call now costs one dict lookup instead of a
-        full re-match."""
+        Details: wiki Map Viewer Tool."""
         # README §10 "v16 -> v17": no more layers_for_scale(scale, ...) gate
         # here -- the pooled set is purely `available_layers()` (what's
         # actually geo-indexed/ready) restricted by `allowed_layers` (the
@@ -4477,21 +3807,7 @@ class MapData:
         # see its own docstring) already names almost every feature
         # directly and exactly, via its own segment's real `eeu.rd`
         # `road_id` -- no spatial matching, no tolerance, no ambiguity.
-        # `rdn.match_feature()`'s nearest-coordinate guessing below is only
-        # needed for ANY feature on a layer other than `mp0` -- confirmed
-        # directly against the real
-        # disc (parcel_reader's own address-list sections): `mg1`-`mg4`
-        # carry NO address records AT ALL (0 found across random samples
-        # on every generalized layer), so a segment's `road_id` there is
-        # always `None`, not a real "this road has no name" negative the
-        # way it is on `mp0` (which DOES have real, dense address data --
-        # `road_id is None` there is trusted as-is, NOT re-guessed, since
-        # doing so would reintroduce the exact nearest-coordinate
-        # inaccuracy the new model was adopted to remove). Still CACHED
-        # per (layer, tile_id, tol_m) in `self.name_caches` (README §10
-        # "v18 -> v19") for whichever tiles actually need it; `mp0`'s own
-        # fully-resolved, fully-addressed common case still pays
-        # match_feature() ZERO times.
+        # (Details: wiki Map Viewer Tool.)
         tile_set = frozenset((layer, tid) for layer in layers for tid in per_layer_tile_ids[layer])
         cache_key = (name_tol_m, tile_set)
         if cache_key == self._named_features_cache_key:
@@ -4580,31 +3896,31 @@ class MapData:
         keyboard feature needs (README §10 "v11 -> v12"), run lazily (in its
         own BackgroundTask, see App.on_bezel_nav()) the first time that
         screen is opened rather than at "Open Map ISO" time:
-          - `eeu.ctr` (country list, research/ctr_reader.py -- CRACKED this
-            session, small/fast: 35 records) -> self.countries +
-            self.country_name_index (a city_reader.PrefixNameIndex, exact
-            live per-letter narrowing over a closed 35-country list).
-          - `eeuz.rt` (street-name character-trie, research/
-            road_index_reader.py) -> extracted + FLAT_COMPRESSED-
-            decompressed (research/flat_compressed_reader.py) into
-            self.rt_body. This is the slow part -- the reference disc's
-            eeuz.rt is ~62MB compressed / 245,698,715 bytes decompressed,
-            comparable in cost to extracting one of the FAST_LAYERS map
-            tiles -- which is why this whole method is lazy/background
-            rather than part of load().
-          - self.city_name_index: a city_reader.PrefixNameIndex built from
-            the ALREADY-loaded self.cty_cache's own real names (no extra
-            file I/O) -- used for the City field's live keyboard narrowing
-            INSTEAD OF the `.ct` trie (`city_reader.ct_root()`). This is a
-            deliberate choice, not an oversight: `ct_root()`'s own
-            docstring documents a direct, real negative finding this
-            session -- "SOFIA" is a confirmed real `eeuz.cl` entry but is
-            NOT reachable from any found `.ct` shard -- so `.ct`'s coverage,
-            while real (`ct_root()` is fully cracked and separately unit-
-            tested), cannot be trusted as the sole source of truth for a
-            feature whose whole point is "never wrongly disable a real
-            option". `eeu.cty` has no such gap (939,351 real records, the
-            same data this viewer's own city search/labels already use).
+        - `eeu.ctr` (country list, research/ctr_reader.py -- CRACKED this
+        session, small/fast: 35 records) -> self.countries +
+        self.country_name_index (a city_reader.PrefixNameIndex, exact
+        live per-letter narrowing over a closed 35-country list).
+        - `eeuz.rt` (street-name character-trie, research/
+        road_index_reader.py) -> extracted + FLAT_COMPRESSED-
+        decompressed (research/flat_compressed_reader.py) into
+        self.rt_body. This is the slow part -- the reference disc's
+        eeuz.rt is ~62MB compressed / 245,698,715 bytes decompressed,
+        comparable in cost to extracting one of the FAST_LAYERS map
+        tiles -- which is why this whole method is lazy/background
+        rather than part of load().
+        - self.city_name_index: a city_reader.PrefixNameIndex built from
+        the ALREADY-loaded self.cty_cache's own real names (no extra
+        file I/O) -- used for the City field's live keyboard narrowing
+        INSTEAD OF the `.ct` trie (`city_reader.ct_root()`). This is a
+        deliberate choice, not an oversight: `ct_root()`'s own
+        docstring documents a direct, real negative finding this
+        session -- "SOFIA" is a confirmed real `eeuz.cl` entry but is
+        NOT reachable from any found `.ct` shard -- so `.ct`'s coverage,
+        while real (`ct_root()` is fully cracked and separately unit-
+        tested), cannot be trusted as the sole source of truth for a
+        feature whose whole point is "never wrongly disable a real
+        option". `eeu.cty` has no such gap (939,351 real records, the
+        same data this viewer's own city search/labels already use).
         Deliberately does NOT build `self.street_name_index_global` (README
         §10 "v14 -> v15") -- that exhaustive global street-name index is
         built lazily on first actual access instead (see its own docstring),
@@ -4613,7 +3929,9 @@ class MapData:
         `numpy.unique()` pass over all 8.8M `eeu.rd` records, not something
         worth paying on every "NAV" screen open.
         Idempotent: a second call is a silent no-op once
-        `self.address_data_ready` is True."""
+        `self.address_data_ready` is True.
+
+        Details: wiki Map Viewer Tool."""
         if self.address_data_ready:
             return
         if progress:
@@ -4798,49 +4116,7 @@ class MapData:
         PrefixNameIndex -- README §10 "v14 -> v15", the fix for this
         project's last documented Street-search coverage gap.
 
-        Before this: when `street_name_index_for_city()` above returns
-        `None` (no City selected yet, a City that doesn't resolve to a
-        real `eeu.cty` record, or one that resolves but has zero nearby
-        `eeu.rd` coverage), `SpellerDialog._backing_index()` fell through
-        to `street_enabled_next_chars()`'s real `.rt` character-trie walk
-        -- a genuinely CRACKED structure (§3.7), but one with documented,
-        provable partial coverage: `.rt` is a forest of independent
-        per-letter shards reaching only ~5,100 real leaf strings total
-        (README §10 "v11 -> v12"'s own `rt_root()` validation numbers),
-        a tiny fraction of the real street-name universe (`.rl`/`.prl`,
-        the exhaustive validated name catalog covering the same real
-        names, has 46,432,934 entries). A real street whose `.rt` entry
-        happens to live in a shard `rt_root()` never found, or whose only
-        trie entry is a `;`-demoted sort-key form, could fail to narrow
-        correctly even though `resolve_address()` (which never used the
-        trie) would still resolve it fine on "Start".
-
-        This property closes that gap the same way City's own unscoped
-        fallback (`city_name_index`) already works: an exhaustive
-        `city_reader.PrefixNameIndex` (the identical, already-proven
-        live-narrowing structure used for Country/City/City-scoped-Street),
-        built here from EVERY distinct real name in `road_naming.RdCache`
-        (`RdCache.distinct_names()` -- the whole disc's `eeu.rd`, not one
-        city's bbox) instead of a trie walk. `PrefixNameIndex` does its own
-        case-insensitive dedup, so `distinct_names()`'s already-deduplicated
-        list is not required to be perfectly clean going in.
-
-        Built LAZILY, on first actual access, not eagerly at
-        `load_address_entry_data()` time: the common case (a City has
-        already been selected and resolves, which is the whole point of
-        the required Country->City->Street order this UI enforces) never
-        reaches this fallback at all, so paying its one-time build cost
-        (see the measured number in this project's README §10 "v14 -> v15"
-        entry -- dominated by `RdCache.distinct_names()`'s single
-        `numpy.unique()` pass over all 8,809,081 `eeu.rd` records) on
-        every "NAV" screen open would be pure waste for that common case.
-        Cached forever on `self._street_name_index_global` once built, same
-        "build once, reuse for the rest of the session" policy every other
-        lazy index in this class already follows. Returns `None` (instead
-        of building anything) only in the defensive case `self.rd_cache` is
-        somehow not yet built (i.e. `load()` itself hasn't run) -- not
-        expected to occur in normal use, since Address Entry is only
-        reachable after a map ISO is already open."""
+        Details: wiki Map Viewer Tool."""
         if self._street_name_index_global is None and self.rd_cache is not None:
             self._street_name_index_global = cty.PrefixNameIndex(self.rd_cache.distinct_names())
         return self._street_name_index_global
@@ -4869,27 +4145,7 @@ class MapData:
         Returns `(enabled: set[str], confident: bool)`. Requires
         `load_address_entry_data()` to have been called first.
 
-        **No longer reachable from SpellerDialog's own live narrowing
-        (README §10 "v14 -> v15") -- kept as a validated, standalone
-        piece of reverse-engineering, not dead code.** From "v13 -> v14"
-        through "v14 -> v15" this was `_backing_index()`'s last-resort
-        fallback for the Street field (used whenever
-        `street_name_index_for_city()` returned `None`); "v14 -> v15"
-        replaced that fallback with the exhaustive `street_name_index_global`
-        (a `PrefixNameIndex` over every real `eeu.rd` name, not a trie
-        walk), so `_backing_index()` now always returns a real index for
-        "street" and this method's own `else` branch in `SpellerDialog.
-        _recompute()` is never actually taken by the live UI any more.
-        This function (and `road_index_reader.rt_enabled_next_chars()`
-        underneath it) is intentionally NOT deleted: it remains real,
-        cracked, cross-validated (`.rt`'s node-format validation, README
-        §3.7) code, still directly exercised by `test_map_viewer.py`'s own
-        `.rt` fail-safe-design tests (the unconfident-empty-prefix case and
-        the genuine confident-dead-end case) independent of whether the
-        live UI happens to route through it -- keeping it importable/
-        testable on its own terms, exactly as `city_reader.ct_root()` was
-        already kept for City after `PrefixNameIndex` superseded it as
-        City's own load-bearing path (README §10 "v11 -> v12")."""
+        Details: wiki Map Viewer Tool."""
         if self.rt_body is None:
             return set(), False
         return rir.rt_enabled_next_chars(self.rt_body, prefix)
@@ -4906,24 +4162,7 @@ class MapData:
         "must actually find it" step; `.il`/`eeu.rd` search and
         `eeu.cty`/CtyCache have no such gap for names they do contain).
 
-        Looks up the city via `self.resolve_city_record()` (eeu.cty, exact
-        substring match against the SAME real, already-validated dataset
-        used for city labels -- now ALSO preferring a hit inside the given
-        Country when one resolves, README §10 "v13 -> v14", so a city name
-        that exists in more than one country doesn't silently resolve to the
-        wrong one), then the street via `self.search_project.search()`
-        (eeu.il/eeu.rd, the same search the unified search box's "[Road]"
-        results use) -- preferring whichever road result falls inside (a
-        generous margin around) the resolved city's own real bounding box,
-        if a city was found, so a common street name doesn't resolve to a
-        same-named street in a different country. Falls back to the city's
-        own representative point if no street result is found (or no street
-        was typed), and returns None if NEITHER city nor street resolves to
-        anything -- the caller (App._on_address_start()) shows this as an
-        ordinary status message, not a crash.
-
-        Returns `{"lon", "lat", "label", "matched_city", "matched_street"}`
-        or `None`."""
+        Details: wiki Map Viewer Tool."""
         country_rec = self.resolve_country(country_name) if country_name else None
         city_rec = self.resolve_city_record(city_name, country_rec=country_rec) if city_name else None
 
@@ -4979,32 +4218,7 @@ class MapGLFrame(OpenGLFrame):
     build (still real, ~0.3-1s on a dense viewport), so chunking is kept,
     now accumulating into GL vertex buckets instead of PIL draw calls.
 
-    A real `tk.Frame` subclass (via `pyopengltk`), so `winfo_width()`/
-    `winfo_height()`/`bind()`/`pack()` all work exactly like the old
-    Canvas -- every mouse-event binding in `App._build_widgets()` carries
-    over unchanged.
-
-    **Vertex data is built in PROJECTED-BUT-NOT-PANNED space** (`project_
-    point()`'s own `(x, y)` offset from the view center, NOT yet shifted
-    by `pan_x`/`pan_y`) -- panning (`App._on_drag_move()`) only needs to
-    update a GL_MODELVIEW translation and re-issue a draw using the SAME
-    already-built buffers, never a full rebuild, since the GPU draw itself
-    is cheap enough to run on every drag tick directly (replacing the old
-    Canvas's `canvas.move("all", ...)` pixel-shift hack with a REAL redraw
-    every tick -- more correct, since it's real vector data redrawn at the
-    new offset, not stale shifted pixels with blank edges).
-
-    `_render_data` (set via `set_render_data()`) is the one thing this
-    class reads every `redraw()` call: {"lines": {(r,g,b,width): [x,y,...]},
-    "dashed_lines": SAME shape as "lines", drawn with GL_LINE_STIPPLE
-    (unpaved roads -- real eeu.si `paved`, see App._redraw_process_
-    chunk()'s own UNPAVED_DASH_* comment), "dots": {(r,g,b,size):
-    [x,y,...]}, "icons": [(tex_id, x, y, w, h), ...],
-    "label_tex": a GL texture id (or None) for the text/label overlay
-    (built via PIL -- OpenGL has no built-in text rendering, see
-    App._build_label_texture()), "pan_x"/"pan_y": the current view's pan
-    offset, applied as a GL_MODELVIEW translate so it never needs the data
-    itself rebuilt. `None` renders an empty (cleared) frame."""
+    Details: wiki Map Viewer Tool."""
 
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
@@ -5584,22 +4798,8 @@ class App:
 
     def _build_widgets(self):
         # No layer picker -- per the explicit ask that started this whole
-        # feature ("instead of having many layers and me having to choose
-        # seems stupid"), and now taken even further per this session's ask
-        # ("keep all the points from all layers shown all the time", README
-        # §10 "v4 -> v5"): mg4/mg3/mg2/mg1/mp0 are all pooled together all
-        # the time, there is no single "current" layer at all any more. The
-        # only trace of this left in the UI is the subtle, non-blocking
-        # mp0-loading note in the status area below (self.mp0_status_var)
-        # -- never a user-facing CHOICE.
-        #
-        # Visual restyle (this session): every control below is the SAME
-        # widget kind/behavior the app already had (Entry/Button/Listbox/
-        # Canvas/Progressbar) -- this only changes colors/fonts/layout to
-        # evoke the real RNS510 unit's hardware bezel + on-screen UI (see
-        # the reference-photo description this session's task started
-        # from). Plain tk widgets (not ttk) are used wherever an explicit
-        # background/foreground color needs to actually take effect.
+        # feature ("instead of having many layers and me having to choose ...
+        # (Details: wiki Map Viewer Tool.)
 
         # ---- dark blue-gray "destination entry" style top panel (photo #2) ----
         search_panel = tk.Frame(self.root, bg=SEARCH_PANEL_BG)
@@ -5735,21 +4935,8 @@ class App:
         go_btn.grid(row=0, column=2, rowspan=2, padx=(10, 0))
 
         # ---- per-layer visibility checkboxes (README §10 "v8 -> v9") ----
-        # User request (verbatim): "add an option for me to see only
-        # selected layers, with checkboxes so i can do it more precisely" --
-        # their workflow need is isolating a SPECIFIC layer's points so a
-        # right-click for the ground-truth connectivity workflow (v6 -> v7 /
-        # v7 -> v8) lands on the intended layer's dot, not a coarser/finer
-        # layer's dot rendered at the same real-world spot. All 5 boxes
-        # default CHECKED (self.layer_visible, set up in __init__) so a
-        # fresh app instance is unchanged from v6 for anyone who never
-        # touches them -- unchecking a box RESTRICTS layers_for_scale()'s
-        # automatic cumulative set (see MapData.ensure_area_loaded()'s
-        # `allowed_layers` param), it never forces a layer to show
-        # regardless of zoom. Toggling ANY box triggers an immediate reload
-        # via the same _maybe_reload_viewport(force=True) path the mp0-ready
-        # fold-in and jump/search already use, so the visible layers update
-        # right away without needing a pan/zoom first.
+        # User request (verbatim): "add an option for me to see only ...
+        # (Details: wiki Map Viewer Tool.)
         layers_row = tk.Frame(search_panel, bg=SEARCH_PANEL_BG)
         layers_row.pack(fill="x", padx=10, pady=(0, 2))
         tk.Label(layers_row, text="Show layers:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
@@ -6990,26 +6177,7 @@ class App:
         # requested span so ensure_area_loaded() picks a sensible cumulative
         # layer set for the first paint, same chicken-and-egg workaround v3
         # used (README §10 "v2 -> v3"'s App._estimate_scale_for_span()).
-        # **Bug found and fixed (README §10 "v11 -> v12")**: this used to be
-        # computed INSIDE do_load_area() below, i.e. on the BackgroundTask's
-        # worker thread -- but _estimate_scale_for_span() calls
-        # self.canvas.winfo_width()/winfo_height(), and Tk widget calls from
-        # a non-main thread are not safe in general. This was never
-        # exercised by a prior automated end-to-end test (every existing
-        # GUI test drove ensure_area_loaded()/`_maybe_reload_viewport()`
-        # directly, with the scale already computed on the main thread, not
-        # through `_jump_to()`'s own BackgroundTask) -- it's the "NAV" ->
-        # "Start" address-entry feature's own end-to-end test that first
-        # exercised this exact path and reproducibly hung waiting for the
-        # worker thread's cross-thread winfo call. Fixed by computing
-        # `est_scale` HERE, on the main thread, before the worker thread
-        # ever starts -- `do_load_area()` now only touches `self.data`
-        # (already safe: every other BackgroundTask callsite in this file
-        # does the same). Any mismatch between this estimate and the real
-        # fitted scale is corrected for free by the
-        # _maybe_reload_viewport(force=True) call in done() below, which
-        # re-evaluates layers_for_scale() against the real self.scale once
-        # it's set -- unchanged from before this fix.
+        # (Details: wiki Map Viewer Tool.)
         est_scale = self._estimate_scale_for_span(span_deg)
 
         # Same cross-thread-Tk-call class of bug as `est_scale` above:
@@ -7018,7 +6186,12 @@ class App:
         # `Variable.get()` calls, which are just as unsafe to make from the
         # worker thread as a `winfo_*()` call. Evaluated here, on the main
         # thread, for the same reason.
-        allowed_layers = self._get_allowed_layers()
+        # Layers for the zoom the jump will end at (real zoom layers), not
+        # the current one -- otherwise a wide-to-close jump loads the coarse
+        # layer over the whole area first, then reloads.
+        allowed_layers = self._get_allowed_layers(scale_for_zoom_span_m(
+            zoom_span_m or DEFAULT_ZOOM_SPAN_M, max(self.canvas.winfo_width(), 1),
+            max(self.canvas.winfo_height(), 1)))
         want_adjacency = self.connected_roads_var.get()
         # "Show predicted divided" checkbox was removed (a later session,
         # user's explicit request) -- always False now, kept as a real
@@ -7547,50 +6720,7 @@ class App:
     def _redraw(self):
         """Full redraw of the map view.
 
-        **README §10 "v17 -> v18" rendering rework**: every road-point DOT
-        and connected-roads LINE used to be its own real Tkinter canvas
-        item -- at a dense real bbox, 30,000-60,000+ individual items,
-        which Tkinter's single-threaded Tcl canvas engine can't manage
-        ("Not Responding", ~4GB memory). Replaced with rasterizing
-        everything into one PIL bitmap shown as a single canvas image --
-        then, a later session, measured at ~2-3s even for that single
-        rasterization pass on a real dense viewport (80K+ features),
-        blocking the ENTIRE Tk event loop for that long on every drag-end
-        and every background tile load finishing (`App._on_drag_end()`/
-        `App._maybe_reload_viewport()`'s `done()` both call this method
-        directly) -- a real, reported freeze, not just "feels slow".
-
-        **UPDATE, a still-later session, user asked to swap the renderer
-        for something GPU-accelerated**: `self.canvas` is now a
-        `MapGLFrame` (`pyopengltk`, real OpenGL) instead of a `tk.Canvas`.
-        Measured on the real ISO: the actual GPU draw of a dense real
-        viewport (209K+ points, 128K+ line segments) takes **single-digit
-        milliseconds** -- 2-3 orders of magnitude faster than the old PIL
-        rasterization, verified visually identical in point/line density
-        character against the old renderer at the same real viewport
-        before this replaced it. OpenGL has no built-in text rendering,
-        so road/city/POI labels are still built via PIL -- but now as ONE
-        small RGBA texture (just the sparse text, not the bulk point/line
-        data) uploaded and alpha-blended over the GPU-drawn geometry
-        (`_build_label_texture()`), instead of real individual canvas
-        text items.
-
-        The CPU-side work of building the GL vertex buffers (still real,
-        ~0.3-1s on a dense viewport: per-point projection + per-feature
-        color bucketing) is still chunked across `root.after()` ticks via
-        `_redraw_process_chunk()`/`_redraw_finish()`, same reason and same
-        generation-token staleness guard as before (see `_redraw_process_
-        chunk()`'s own docstring) -- rendering is no longer the bottleneck,
-        but the data build still is, and chunking it costs nothing extra.
-
-        **Pan is decoupled from the vertex data** (see `MapGLFrame`'s own
-        docstring): buffers are built in "no-pan" (`pan_x=pan_y=0`)
-        projected space, and `pan_x`/`pan_y` are applied as a cheap
-        `glTranslatef()` at draw time -- so `App._on_drag_move()` no
-        longer needs the old `canvas.move("all", ...)` pixel-shift hack;
-        it just updates the pan offset and triggers a real (GPU-cheap)
-        redraw on every drag tick, more accurate than shifted stale
-        pixels since it's real vector data at the correct new position."""
+        Details: wiki Map Viewer Tool."""
         self._redraw_gen += 1
         gen = self._redraw_gen
         if self.center_lon is None:
@@ -8345,22 +7475,8 @@ class App:
         motorway_midpoints = state["motorway_midpoints"]
 
         # Real POIs (README §10 "v19 -> v20"/"v20 -> v21", EDB/POI/POI.DB3)
-        # -- rasterized into the SAME `img` bitmap as the road dots above,
-        # for the exact same reason (README §10 "v17 -> v18"): a wide,
-        # zoomed-out-enough viewport where a broad category like "gas
-        # station" (zoom_level_m 400,000) still qualifies could plausibly
-        # cover thousands of real POIs, and drawing that many as individual
-        # canvas items would risk reintroducing the exact "Not Responding"
-        # freeze the v17->v18 rework fixed for road dots. Each POI's own
-        # real category icon (research/poi_db_reader.py's cracked PNG data,
-        # "v20 -> v21") is pasted in with alpha compositing, anchored at its
-        # own real HotSpotX/HotSpotY -- measured at ~0.0056ms/paste, so even
-        # the widest realistic view (100k+ POIs) stays well under a second.
-        # Falls back to a plain colored dot only if no icon is available for
-        # that partition (should not happen on the reference disc, but not
-        # assumed impossible). Text LABELS are still real canvas items
-        # (added below, like road/city labels) but capped at MAX_POI_LABELS
-        # regardless of how many markers were drawn.
+        # -- rasterized into the SAME `img` bitmap as the road dots above, ...
+        # (Details: wiki Map Viewer Tool.)
         poi_label_candidates = []
         # Click-to-identify for POIs (README §10 "v21 -> v22") reads THIS
         # list, not a fresh pois_for_bbox() query -- so a click can only
@@ -8421,18 +7537,7 @@ class App:
         # same-session follow-up: SIRIUS.DB3 turns out to share POI.DB3's
         # own Image_BaseAttributes/ImageBlob_BaseAttributes/
         # Image_ImageBlob_Relation icon chain too -- poi_db_reader.
-        # load_poi_icons() works UNCHANGED against it, real 34x39 PNGs,
-        # e.g. partition 1 "Fuel Station" decodes to a real gas-pump icon).
-        # Falls back to a plain SIRIUS_POI_DOT_COLOR dot only if no icon
-        # resolves for a partition (e.g. a future, differently-schemed
-        # Sirius disc). Own SEPARATE declutter grid from regular POIs --
-        # a Sirius POI never suppresses (or gets suppressed by) a regular
-        # POI in the same cell, simplest correct behavior for 2
-        # independently-toggleable layers. Appended into the SAME
-        # rendered_pois list so click-to-identify (find_nearest_poi())
-        # picks up Sirius markers with no extra code -- each dict's own
-        # "source": "sirius" key (sirius_pois_for_bbox()) is enough to
-        # tell them apart later if ever needed.
+        # (Details: wiki Map Viewer Tool.)
         if self.show_sirius_var.get() and self.data is not None and self.data.sirius_ready:
             vb = self._visible_bbox()
             if vb is not None:
@@ -8626,6 +7731,9 @@ class App:
                     area = (lon_max_b - lon_min_b) * (lat_max_b - lat_min_b)
                     is_big = area >= BIG_CITY_AREA_DEG2
                     font = self._gl_font(11 if is_big else 9, bold=is_big)
+                    if LABEL_SHADOW_COLOR:
+                        # maplabel.cfg ".CT" "shadow" style: text over a 1 px shadow
+                        label_entries.append((cx + 7, cy + 1, c.name, LABEL_SHADOW_COLOR, font, "lm"))
                     label_entries.append((cx + 6, cy, c.name, CITY_LABEL_COLOR, font, "lm"))
                     placed.append((c.name, cx, cy))
 
@@ -8727,30 +7835,7 @@ class App:
 
         # Real bug caught after this migration first shipped (user-reported
         # "very laggy" dragging + "missing street names"):
-        #
-        # (1) Laggy dragging -- every bucket's vertex list was being
-        # converted list -> numpy array INSIDE MapGLFrame.redraw() itself,
-        # i.e. on EVERY single draw call, including every drag-tick's
-        # cheap set_pan()-triggered repaint() -- defeating the entire
-        # point of decoupling pan from the vertex data (see that class's
-        # own docstring): panning was supposed to cost one matrix update,
-        # but was still paying the FULL list-to-array conversion cost
-        # (profiled: real, non-trivial time at this point count) on every
-        # single mouse-move tick. Fixed by converting ONCE here, right
-        # before handing the data to the GL frame -- redraw()'s own
-        # np.asarray() call on an already-float32 array is then a free
-        # no-op view, not a real conversion.
-        #
-        # (2) Missing labels -- gl_texture_from_rgba_image()/
-        # glDeleteTextures() below make raw GL calls (glGenTextures/
-        # glTexImage2D/glDeleteTextures) with NO GUARANTEE the GL context
-        # is current at this point -- this method runs via root.after()
-        # scheduling (chunked redraw), never through MapGLFrame's own
-        # _display() (which calls tkMakeCurrent() itself). Calling
-        # tkMakeCurrent() explicitly here is the fix; it happened to work
-        # often enough in isolated testing (this same thread's last-bound
-        # context was frequently still valid) to not get caught there,
-        # but is not something to rely on.
+        # (Details: wiki Map Viewer Tool.)
         self.canvas.tkMakeCurrent()
         road_parts = state["road_parts"]
         lines_arr = _bucket_arrays(lines, road_parts[0])
@@ -8829,20 +7914,7 @@ class App:
         # view with the OLD per-item Tk canvas -- unusably choppy for a
         # continuous drag gesture. The old fix (kept for the PIL-rasterized
         # canvas era, README §10 "v17 -> v18") was `canvas.move("all", ...)`:
-        # shift the one pre-rendered bitmap by the mouse's pixel delta
-        # instead of re-rendering, accepting stale pixels at the revealed
-        # edges until the drag actually stopped.
-        #
-        # **UPDATE, a still-later session, pyopengltk migration**: the GL
-        # frame's actual draw call is cheap enough (single-digit ms, see
-        # MapGLFrame's own docstring) to just do a REAL redraw on every
-        # drag tick instead -- `MapGLFrame.set_pan()` reuses the SAME
-        # already-built vertex buffers (pan is a separate GL_MODELVIEW
-        # translate, never baked into the data, see that class's own
-        # docstring), so this costs a cheap matrix update + GPU draw, not
-        # a data rebuild. Strictly more correct than the old hack: real
-        # vector data at the exact new position every tick, never a
-        # stale/blank edge.
+        # (Details: wiki Map Viewer Tool.)
         if self._drag_start is None:
             return
         sx, sy, px, py = self._drag_start
@@ -8889,20 +7961,8 @@ class App:
         self.scale = new_scale
 
         # User-reported, after the GL migration shipped: zooming was
-        # laggy -- this used to call the full (chunked, but still real)
-        # _redraw() on EVERY wheel tick. A fast scroll (several ticks
-        # within the ~1-2s a full rebuild takes on a dense viewport)
-        # meant each new tick's _redraw() superseded the previous one
-        # still in flight (the generation-token guard, see _redraw_
-        # process_chunk()'s own docstring) before any of them finished --
-        # the view stayed frozen at the OLD scale for the whole gesture,
-        # only catching up once scrolling actually stopped. Fixed the
-        # same way dragging was: an instant, EXACT GPU-only preview
-        # (MapGLFrame.set_zoom_preview() -- see its own docstring for why
-        # scaling the existing buffers is exact, not approximate, since
-        # projected position is linear in `scale`) on every tick, with
-        # the real rebuild (picks up new tiles/labels at the new scale)
-        # debounced to fire once scrolling actually settles.
+        # laggy -- this used to call the full (chunked, but still real) ...
+        # (Details: wiki Map Viewer Tool.)
         self.canvas.set_zoom_preview(self.scale, self.pan_x, self.pan_y)
         self._schedule_zoom_redraw()
         self._schedule_viewport_check()
@@ -8941,23 +8001,7 @@ class App:
         picked-points text panel, and redraw so the new ring+number shows
         immediately.
 
-        README §10 "v16 -> v17": if nothing is within POINT_PICK_RADIUS_PX
-        of a POINT, this now falls back to find_nearest_line_segment() --
-        a click on (or very near) a rendered connected-roads LINE identifies
-        the specific EDGE it landed on and adds BOTH its real endpoints as a
-        linked pair (see _add_edge_pick() below), for debugging the
-        topology/connectivity resolution (§3.6): the user can click a
-        specific drawn line and get exactly which two points it connects,
-        to report back whether that connection is right or wrong. Only a
-        click that misses BOTH a point and a rendered edge is a true miss
-        (plain status message, not an error -- clicking empty map space is
-        an ordinary, expected outcome).
-
-        README §10 "v21 -> v22": a real POI icon is checked FIRST, before
-        road points/edges (see find_nearest_poi()) -- a POI hit just shows
-        its name/category in the status bar (no picked-points panel row --
-        that panel's columns are road-specific debugging fields a POI
-        doesn't have)."""
+        Details: wiki Map Viewer Tool."""
         if self.data is None or self.center_lon is None:
             self._set_status("No map loaded -- nothing to identify yet.")
             return
@@ -9600,7 +8644,7 @@ class App:
 
     # ------------------------------------------------- layer visibility (v8 -> v9)
 
-    def _get_allowed_layers(self):
+    def _get_allowed_layers(self, scale=None):
         """The set of layers currently CHECKED in the "Show layers:" row --
         passed as `allowed_layers` to every MapData.ensure_area_loaded()
         call so an unchecked layer is excluded from the pooled/rendered set
@@ -9618,7 +8662,7 @@ class App:
         # nearest usable one (coarser on a tie) stands in.
         w = max(self.canvas.winfo_width(), 1)
         h = max(self.canvas.winfo_height(), 1)
-        want = map_scale_step(self.scale, w, h)[2]
+        want = map_scale_step(scale if scale else self.scale, w, h)[2]
         usable = [lv for lv, name in ROAD_LAYER_BY_LEVEL.items()
                   if name in checked and name in self.data.available_layers()]
         if not usable:
@@ -9728,44 +8772,7 @@ class App:
         (b)/(c)'s own "did the layer SET change" check wouldn't otherwise
         notice a rendering-mode-only change.
 
-        **REMOVED in "v16 -> v17"**: this used to ALSO reload when the user
-        merely zoomed across a `SCALE_LAYER_THRESHOLDS` boundary (the old
-        "(c)" trigger, `layers_for_scale(self.scale, ...)` producing a
-        different cumulative set at the new scale) -- since
-        `MapData.ensure_area_loaded()` no longer varies its pooled layer set
-        by `scale` at all (user's explicit request: checkboxes are the ONLY
-        control now), a pure scale change can no longer change which layers
-        are wanted, so that trigger has nothing left to detect and was
-        removed rather than left as permanently-dead code. (b) and (c)
-        above are detected by the SAME check: recomputing
-        `data.available_layers()` restricted to `_get_allowed_layers()`,
-        and comparing it against `self._covered_layers` (the set the last
-        SUCCESSFULLY-APPLIED load actually used) -- mp0 newly appearing in `available_layers()`,
-        or the checked-layer set itself changing, can each make this
-        differ; a scale-only change cannot any more. `force=True` skips the
-        "already covered" short-circuit entirely (used right after a
-        jump/search, right after mp0 finishes, and on every checkbox
-        toggle, to re-check even when the bbox itself hasn't changed).
-
-        **Staleness guard**: the "already covered"/"what area is loaded"
-        check below uses `self._covered_bbox`/`self._covered_layers` (this
-        App instance's own record of its last SUCCESSFULLY-APPLIED load),
-        NOT `self.data.covered_bbox`/`covered_layers` -- those live on
-        MapData and are simply overwritten, unconditionally, by whichever
-        `ensure_area_loaded()` call happens to finish running most
-        recently, with no ordering guarantee across overlapping calls (e.g.
-        a debounced `_schedule_viewport_check()` reload left pending from
-        an earlier pan/zoom, still sitting in Tk's `after()` queue, firing
-        only once some MUCH LATER `root` event-loop turn finally drains it
-        -- entirely possible if the app was busy with other work for a
-        while). Trusting MapData's raw fields here would let that kind of
-        late, superseded completion silently revert the CURRENT view's
-        "what's loaded" bookkeeping to a stale, unrelated area. Guarding
-        with `self._load_token` (bumped every time a NEW load actually
-        starts below) and having `done()` discard its own result entirely
-        if a newer load has since started closes this: only the most
-        recently STARTED load's completion is ever applied, regardless of
-        which BackgroundTask happens to finish first."""
+        Details: wiki Map Viewer Tool."""
         self._viewport_check_id = None
         if self.data is None or self.center_lon is None or self.busy or self._area_loading:
             return
@@ -9838,41 +8845,8 @@ class App:
 
 
 # ---------------------------------------------------------------------------
-# Address entry / letter-keyboard feature (README §10 "v11 -> v12"; hosted
-# as embedded screen panels rather than separate OS windows as of "v12 ->
-# v13" -- see AddressEntryDialog/SpellerDialog's own docstrings below)
-# ---------------------------------------------------------------------------
-# Reference photos this was built from (ground truth for the UI, not
-# pixel-perfect -- see the task brief and README §10 "v11 -> v12" for the
-# full verbatim description):
-#   Photo 1 ("Address entry"): a screen with a back-arrow top-right, 4 rows
-#   (Country/City/Street/Number, each a lighter label box + a dark value
-#   box, Number's row also has an "Intersect." button), and a bottom row of
-#   4 buttons: Save / POI / Map / Start.
-#   Photo 2 (letter keyboard, shown for Country/City/Street): a growing
-#   text field with a live match-count badge and a back/undo arrow, then a
-#   QWERTY-ish-but-alphabetical letter grid ("A B C D E F G" / "H I J K L M
-#   N" / "O P Q R S T U" / "V W X Y Z -" plus a few accented letters), a
-#   numeric/symbol toggle, backspace, a keyboard-layout icon, an "ABC/ABV"
-#   (Cyrillic) toggle, and "OK" -- CRITICALLY, letters that cannot lead to
-#   any valid remaining match are greyed out/disabled, live, as the user
-#   types.
-#
-# What's functional vs. decorative here (same "some buttons are real, some
-# are just styled after the real unit" pattern this app already uses for
-# its RADIO/MEDIA/PHONE/TONE/TRAFFIC bezel buttons):
-#   FUNCTIONAL: Country/City/Street rows (open a live keyboard backed by
-#   real cracked data, see below), the Number field (plain text entry),
-#   the live per-letter enable/disable + match-count badge, OK/backspace/
-#   undo, and "Start" (resolves the typed address to real coordinates and
-#   jumps the main map there via App._jump_to() -- the same jump logic
-#   "search a place, double-click a result" already uses).
-#   DECORATIVE: "Save", "POI", "Map" (inside this dialog -- the bezel's own
-#   MAP button already does something real), "Intersect.", the numeric/
-#   symbol toggle, the keyboard-layout icon, and "ABC/ABV" (per the task's
-#   own explicit guidance not to implement real Cyrillic input) -- each
-#   reports what it is via the status bar/a small label rather than doing
-#   nothing silently, matching this app's established bezel-button pattern.
+# Address entry / letter-keyboard feature (README §10 "v11 -> v12"; hosted ...
+# (Details: wiki Map Viewer Tool.)
 
 # Keyboard rows, approximating reference photo #2's alphabetical (not true
 # QWERTY) layout. The reference photo's row 3 reads "Ö P Q R S T U" (no
@@ -9903,30 +8877,7 @@ class AddressEntryDialog(tk.Frame):
     """"Address entry" screen (reference photo #1), opened by the "NAV"
     bezel button (App.on_bezel_nav()).
 
-    **README §10 "v12 -> v13"**: this is an embedded PANEL living inside
-    the simulated unit's own screen area (`App.screen_frame` -- the same
-    glossy-black inset that otherwise only ever shows `canvas_frame` +
-    `status_bar`), NOT a separate OS-level window. The explicit user
-    correction that prompted this: *"this shouldnt be a new window,
-    instead it should show on the nav screen"* -- a real head unit has
-    exactly one screen, and different UI states (map / address entry /
-    letter keyboard) replace each other WITHIN it, matching all 4
-    reference photos this feature was built from (each shows ONE screen
-    area, never two overlapping windows). Shown by `.place(relx=0, rely=0,
-    relwidth=1, relheight=1)` + `.lift()` -- this overlays `canvas_frame`/
-    `status_bar` cleanly without disturbing their own `.pack()` geometry
-    (place() and pack() coexist fine in the same container; screen_frame's
-    own size is still driven entirely by the packed canvas/status-bar
-    children, unaffected by an overlay on top of them) -- and dismissed by
-    plain `.destroy()`: since the map view was never hidden or rebuilt,
-    only COVERED, destroying this overlay reveals it again immediately,
-    with its center/zoom/pan/loaded features completely untouched -- no
-    manual "restore the canvas" step is needed or performed.
-
-    GUI-only glue -- all the real logic (live per-letter narrowing,
-    address resolution) lives in MapData/road_index_reader.py/
-    city_reader.py so it can be exercised directly by test_map_viewer.py
-    without a display."""
+    Details: wiki Map Viewer Tool."""
 
     FIELDS = [("country", "Country"), ("city", "City/P.cd."), ("street", "Street")]
 
@@ -10078,17 +9029,7 @@ class AddressEntryDialog(tk.Frame):
         # user correction that real nav UX cascades Country -> City ->
         # Street, never showing an unscoped list. City is scoped to the
         # selected Country and Street to the selected City (see MapData.
-        # city_name_index_for_country()/street_name_index_for_city()), so
-        # each field requires the previous one to already hold real text --
-        # matching the real unit's own required entry order, which is easy
-        # here since the fields are already presented top-to-bottom in this
-        # exact order. Street only requires the City TEXT to be non-empty,
-        # not that it already resolves to a real eeu.cty record -- if it
-        # doesn't resolve, SpellerDialog._backing_index() degrades
-        # gracefully to MapData.street_name_index_global (README §10
-        # "v14 -> v15"), a still-EXACT/exhaustive global index, rather than
-        # blocking the field outright or (as before "v14 -> v15") falling
-        # back to the old, documented-partial `.rt`-trie walk.
+        # (Details: wiki Map Viewer Tool.)
         if field_key == "city" and not self.values.get("country", "").strip():
             self.status_var.set("Select a Country first.")
             return
@@ -10110,20 +9051,8 @@ class AddressEntryDialog(tk.Frame):
                 self.value_vars["number"].set("")
 
         # Stored on self (not just a local variable) so tests can reach the
-        # live panel without relying on Tk widget-tree introspection, and
-        # so this panel's own destroy() override (above) can tear it down
-        # too if it's somehow still open. SpellerDialog is built as a
-        # sibling tk.Frame in the SAME app.screen_frame (README §10
-        # "v12 -> v13"), not a child of this dialog -- it shows ON TOP of
-        # this panel (place()+lift(), same mechanism this panel itself
-        # used to show over the map) and, on its own destroy() (OK, or
-        # backspace-to-empty), simply reveals this Address Entry panel
-        # again underneath -- no explicit "return to address entry" call
-        # is needed, exactly mirroring how dismissing this panel itself
-        # reveals the map underneath it. `country_name`/`city_name` (the
-        # CURRENTLY confirmed values of the prior fields, README §10
-        # "v13 -> v14") are passed through so the City/Street spellers can
-        # scope their own live narrowing.
+        # live panel without relying on Tk widget-tree introspection, and ...
+        # (Details: wiki Map Viewer Tool.)
         self.active_speller = SpellerDialog(
             self.app, field_key, self.values.get(field_key, ""), on_confirm,
             country_name=self.values.get("country", ""),
@@ -10315,29 +9244,7 @@ class SpellerDialog(tk.Frame):
         method (see `_recompute()`'s own docstring for what's left of that
         old code path and why it's kept).
 
-        Country is always the full closed 35-entry list (nothing to scope
-        it BY -- it's the first field). City is scoped to the currently
-        selected Country via MapData.city_name_index_for_country() --
-        AddressEntryDialog._open_speller() already refuses to open the City
-        speller at all unless a real Country is selected (see its own
-        docstring), so this should always resolve here in practice; the
-        `or data.city_name_index` fallback is a defensive belt-and-suspenders
-        for the unexpected case, not the intended common path (it degrades
-        to the OLD, unscoped-but-still-exhaustive behavior rather than
-        crashing).
-
-        Street is scoped to the currently selected City via MapData.
-        street_name_index_for_city() -- a city that fails to resolve (or
-        resolves but has no nearby `.rd` coverage) returns None, and this
-        now falls back to `data.street_name_index_global` (README §10
-        "v14 -> v15"): a GLOBAL but still EXACT/exhaustive PrefixNameIndex
-        over every distinct real `eeu.rd` street name on the whole disc --
-        the exact same "no fallback to something merely best-effort" bar
-        City's own `or data.city_name_index` fallback already meets. This
-        replaces the old `.rt`-trie fail-safe path
-        (`MapData.street_enabled_next_chars()`), whose real, documented
-        partial coverage (README §3.7: a forest of shards reaching only
-        ~5,100 of the real leaf strings) is no longer needed here."""
+        Details: wiki Map Viewer Tool."""
         data = self.app.data
         if self.field_key == "country":
             return data.country_name_index
@@ -10392,18 +9299,7 @@ class SpellerDialog(tk.Frame):
         so the `if index is not None:` branch below is now unconditionally
         taken by the live UI.
 
-        The `else` branch below (calling `MapData.street_enabled_next_chars()`
-        -> `road_index_reader.rt_enabled_next_chars()`, the real `.rt`
-        character-trie walk) is DEFENSIVE dead code from the live UI's own
-        point of view now -- `_backing_index()` can only return `None` if
-        `street_name_index_global` itself returns `None`, which only happens
-        if `self.app.data.rd_cache` is somehow unbuilt (not expected: Address
-        Entry is only reachable once a map ISO, and therefore `rd_cache`, is
-        already loaded). Kept rather than removed, both as a real safety net
-        for that edge case and because `road_index_reader.
-        rt_enabled_next_chars()` is itself still real, cracked, validated
-        code (README §3.7) independently exercised by `test_map_viewer.py`'s
-        own direct `.rt` fail-safe-design tests."""
+        Details: wiki Map Viewer Tool."""
         prefix = self.text_var.get()
         index = self._backing_index()
         if index is not None:
