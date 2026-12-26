@@ -133,6 +133,8 @@ class HmiState:
         self.guidance = False      # route guidance running (NAV "Start" / "Stop")
         self.tours = []            # saved tours: {"name", "entries": [stopovers..., destination]}
         self.tour_name = None      # name of the loaded / saved tour, if any
+        self.wp_mode = False       # waypoint navigation (NAV ..._WPMODE screens)
+        self.wp_tours = []         # saved waypoint tours: {"name", "points": [{"lon", "lat"}]}
         self.settings = dict(self.DEFAULT_SETTINGS)
         self._load()
 
@@ -155,6 +157,8 @@ class HmiState:
         self.guidance = bool(h.get("guidance", self.destination is not None))
         self.tours = list(h.get("tours") or [])
         self.tour_name = h.get("tour_name")
+        self.wp_mode = bool(h.get("wp_mode", False))
+        self.wp_tours = list(h.get("wp_tours") or [])
         self.settings.update(h.get("settings") or {})
 
     def save(self):
@@ -162,6 +166,7 @@ class HmiState:
         data["hmi"] = {"home": self.home, "destination": self.destination, "memory": self.memory,
                        "last": self.last, "favourites": self.favourites, "stopovers": self.stopovers,
                        "guidance": self.guidance, "tours": self.tours, "tour_name": self.tour_name,
+                       "wp_mode": self.wp_mode, "wp_tours": self.wp_tours,
                        "settings": self.settings}
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:

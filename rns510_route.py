@@ -31,7 +31,10 @@ WALKWAY_CLASS = 10
 RAMP_CLASS = 5
 SNAP_MAX_M = 400.0
 MERGE_M = 40.0              # turns closer than this are merged into one manoeuvre
-LANE_LOOKBACK_M = 200.0     # how far back along the approach lanes are looked for          # farthest a start / destination may be from a road
+LANE_LOOKBACK_M = 200.0
+# A blocked stretch (congestion ahead) costs this many times its normal cost:
+# avoided whenever a detour exists, driven when it is the only way.
+BLOCK_PENALTY = 25.0     # how far back along the approach lanes are looked for          # farthest a start / destination may be from a road
 CELL = 1000                 # tile lookup cache cell, 1/100000 degree (0.01 deg)
 
 
@@ -151,10 +154,43 @@ class Router:
         self._max = max_tiles
         self._cells = {}
         self.lock = threading.Lock()
+        # Blocked stretches (congestion ahead): junction keys; a segment with
+        # both ends in the set is not used (crossing the stretch still is).
+        self.blocked_keys = set()
+        self.blocked_pts = None      # their points (lon, lat array), for the generalized layers
+        self._blocked_cache = {}
         recs = data.si_records
         l2r, r2l = data.si_drivable_arrays()
         toll = np.fromiter((bool(r.toll_road or r.toll_vignette) for r in recs), dtype=bool, count=len(recs))
         self.si = {"l2r": l2r, "r2l": r2l, "klass": data.si_class_array(), "toll": toll}
+
+    def set_blocks(self, keys, points):
+        """Blocked stretches: junction keys and their points."""
+        self.blocked_keys = set(keys)
+        self.blocked_pts = np.asarray(points, dtype=float) if len(points) else None
+        self._blocked_cache = {}
+
+    def _runs_along_block(self, tg, i):
+        """A generalized-layer segment running along a blocked stretch (two
+        or more of its points within 25 m of it; a road crossing it touches
+        it at one point)."""
+        bp = self.blocked_pts
+        if bp is None or tg.layer == "mp0":
+            return False
+        key = (tg.layer, tg.tile_id, i)
+        hit = self._blocked_cache.get(key)
+        if hit is None:
+            st = tg.ts.starts
+            pts = tg.ts.xy[st[i]:st[i + 1]]
+            lo, hi = pts.min(axis=0) - 0.0005, pts.max(axis=0) + 0.0005
+            near = bp[(bp[:, 0] >= lo[0]) & (bp[:, 0] <= hi[0]) & (bp[:, 1] >= lo[1]) & (bp[:, 1] <= hi[1])]
+            hit = False
+            if len(near):
+                k = math.cos(math.radians(float(pts[0, 1])))
+                d = np.hypot((pts[:, None, 0] - near[None, :, 0]) * k, pts[:, None, 1] - near[None, :, 1]) * 111320.0
+                hit = int((d.min(axis=1) < 25.0).sum()) >= 2
+            self._blocked_cache[key] = hit
+        return hit
 
     # tiles -------------------------------------------------------------------
     def tile(self, layer, tid):
@@ -356,13 +392,16 @@ class Router:
                     v = tg.b[i] if fwd else tg.a[i]
                     if v == u:
                         continue
+                    blocked = ((u in self.blocked_keys and v in self.blocked_keys)
+                               or (self.blocked_pts is not None and self._runs_along_block(tg, i)))
                     sig = (v, round(tg.length[i]))
                     if sig in seen:
                         continue          # the same segment stored in two tiles
                     seen.add(sig)
                     if pin is not None and pin[1] is tg and (pin[2], i) in tg.bans:
                         continue          # banned turn
-                    c = gcost + self._cost(tg.length[i], self.speed_kmh(tg, i, fwd), mode)
+                    c = gcost + self._cost(tg.length[i], self.speed_kmh(tg, i, fwd), mode) * \
+                        (BLOCK_PENALTY if blocked else 1.0)
                     if c < best.get(v, float("inf")):
                         best[v] = c
                         prev[v] = (u, tg, i, fwd)
@@ -447,13 +486,15 @@ class Router:
                 v = tg.b[i] if fwd else tg.a[i]
                 if v == u or key_dist_m(v, a) + key_dist_m(v, b) > limit_m:
                     continue
+                blocked = u in self.blocked_keys and v in self.blocked_keys
                 sig = (v, round(tg.length[i]))
                 if sig in seen:
                     continue
                 seen.add(sig)
                 if pin is not None and pin[1] is tg and (pin[2], i) in tg.bans:
                     continue
-                c = gcost + self._cost(tg.length[i], self.speed_kmh(tg, i, fwd), mode)
+                c = gcost + self._cost(tg.length[i], self.speed_kmh(tg, i, fwd), mode) * \
+                    (BLOCK_PENALTY if blocked else 1.0)
                 if c < best.get(v, float("inf")):
                     best[v] = c
                     prev[v] = (u, tg, i, fwd)
@@ -785,6 +826,22 @@ class Route:
         j = int(np.argmin(d))
         seg = cum[lo + j + 1] - cum[lo + j]
         return float(cum[lo + j] + seg * t[j]), float(d[j])
+
+    def stretch(self, a0, a1):
+        """(junction keys, points, first road name) of the route between a0
+        and a1 metres along it (for blocking a congestion)."""
+        keys, pts, name, acc = set(), [], "", 0.0
+        for leg in self.legs:
+            for st in leg.steps:
+                s0, s1 = acc, acc + st.length
+                acc = s1
+                if s1 < a0 or s0 > a1:
+                    continue
+                keys.add(key_of(*st.points[0]))
+                keys.add(key_of(*st.points[-1]))
+                name = name or st.name
+                pts.extend(st.points)
+        return keys, pts, name
 
     def point_at(self, along):
         """(lon, lat, heading) of the point `along` metres along the route."""

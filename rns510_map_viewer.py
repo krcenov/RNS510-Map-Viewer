@@ -195,6 +195,8 @@ SIM_ARRIVE_M = 40.0
 # counts as off the route, how long before a new route is calculated, and
 # from how far ahead the next manoeuvre's pictogram replaces "Follow".
 ROUTE_COLOR = "#3a5fd8"
+ALT_ROUTE_COLORS = ("#3a5fd8", "#2f9e57", "#c07a1c")   # fastest / shortest / economic (viewer's)
+BLOCKED_ROAD_COLOR = "#f03232"   # mapconfig Highlight/BlockedRoad/color (read with the firmware)
 ROUTE_OFF_M = 45.0
 ROUTE_REROUTE_S = 3.0
 GUIDANCE_FOLLOW_M = 1500.0
@@ -203,6 +205,9 @@ LANE_SHOW_M = 500.0          # the lane plate shows this close to a manoeuvre
 # Demo mode (Setup Navigation): the car drives the route at the speeds it was
 # costed with, slowing to DEMO_TURN_KMH for turns within DEMO_SLOW_M.
 DEMO_TURN_KMH, DEMO_SLOW_M = 25.0, 120.0
+# Waypoint navigation: a waypoint every WP_AUTO_M while recording; a waypoint
+# counts as reached within WP_REACHED_M (the viewer's figures).
+WP_AUTO_M, WP_REACHED_M = 250.0, 30.0
 # Spoken guidance: the viewer's own English sentences (the firmware's speech
 # files hold only voice-control prompts; the unit's engine composes the
 # guidance itself), spoken with Windows' speech synthesis.
@@ -4442,6 +4447,24 @@ class MapGLFrame(OpenGLFrame):
         GL.glLoadIdentity()
         GL.glOrtho(0, w, h, 0, -1, 1)
         GL.glMatrixMode(GL.GL_MODELVIEW)
+        data = getattr(self, "_render_data", None)
+        if data and data.get("screen_space") and self._splash_tex_id is None:
+            # 3D: icons and labels upright on the screen (placed through the tilt)
+            GL.glLoadIdentity()
+            GL.glEnable(GL.GL_TEXTURE_2D)
+            GL.glColor4f(1, 1, 1, 1)
+            quads = list(data.get("icons", ()))
+            if data.get("label_tex") is not None:
+                quads.append((data["label_tex"], 0, 0, w, h))
+            for tex, x0, y0, qw, qh in quads:
+                GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+                GL.glBegin(GL.GL_QUADS)
+                GL.glTexCoord2f(0, 0); GL.glVertex2f(x0, y0)
+                GL.glTexCoord2f(1, 0); GL.glVertex2f(x0 + qw, y0)
+                GL.glTexCoord2f(1, 1); GL.glVertex2f(x0 + qw, y0 + qh)
+                GL.glTexCoord2f(0, 1); GL.glVertex2f(x0, y0 + qh)
+                GL.glEnd()
+            GL.glDisable(GL.GL_TEXTURE_2D)
         if self._screen_overlays:
             GL.glLoadIdentity()
             GL.glEnable(GL.GL_TEXTURE_2D)
@@ -4589,7 +4612,7 @@ class MapGLFrame(OpenGLFrame):
             GL.glDrawArrays(GL.GL_POINTS, 0, len(verts) // 2)
         GL.glDisableClientState(GL.GL_VERTEX_ARRAY)
 
-        for tex_id, x, y, w, h in data.get("icons", ()):
+        for tex_id, x, y, w, h in (() if data.get("screen_space") else data.get("icons", ())):
             GL.glEnable(GL.GL_TEXTURE_2D)
             GL.glBindTexture(GL.GL_TEXTURE_2D, tex_id)
             GL.glColor4f(1, 1, 1, 1)
@@ -4602,7 +4625,7 @@ class MapGLFrame(OpenGLFrame):
             GL.glDisable(GL.GL_TEXTURE_2D)
 
         label_tex = data.get("label_tex")
-        if label_tex is not None:
+        if label_tex is not None and not data.get("screen_space"):
             # Deliberately NOT resetting the MODELVIEW matrix here -- the
             # label texture is built in the SAME no-pan (pan=0) convention
             # as the line/dot vertex data above (see App._build_label_
@@ -4675,6 +4698,15 @@ class MapGLFrame(OpenGLFrame):
         z = Y * s_
         k = D / max(1e-6, D - z)
         return w / 2.0 + (fx + X - w / 2.0) * k, h / 2.0 + (fy + Y * c - h / 2.0) * k
+
+    def tilt_scale(self, x, y):
+        """How much nearer (> 1) or farther (< 1) than the car's plane the
+        map point (x, y) appears in the tilted view."""
+        if not self._tilt:
+            return 1.0
+        w, h, t, fx, fy, D = self._tilt_params()
+        z = (y - fy) * math.sin(t)
+        return D / max(1e-6, D - z)
 
     def tilt_unproject(self, sx, sy):
         """The map-plane point under screen pixel (sx, sy) (inverse of
@@ -5025,6 +5057,19 @@ class App:
         # The cluster's screen page ("nav" / "trip", click to switch) and the
         # trip of the simulated drive.
         self.cluster_page = "nav"
+        # Temporary route blocks (congestion ahead): [{"name", "length",
+        # "keys", "points"}]; the stretch shown while its length is chosen.
+        self.blocks = []
+        self.congestion_preview = None
+        # Setup "Suggest 3 alternative routes": [(mode, Route)] to pick from.
+        self.route_alternatives = []
+        # Waypoint navigation: recording ({"points"}), the loaded tour and its
+        # guidance (target waypoint index, direction).
+        self.wp_recording = None
+        self.wp_tour = None
+        self.wp_guiding = False
+        self.wp_target = 0
+        self.wp_step = 1
         self.trip = {"time_s": 0.0, "dist_m": 0.0}
         self._announced = set()
         self._speech_proc = None
@@ -6237,7 +6282,7 @@ class App:
         self.hmi_close_all()
         self.hmi_show_on_map(entry["lon"], entry["lat"])
         self._set_status("NAV: destination %s." % entry["name"])
-        self.hmi_route_changed()
+        self.hmi_route_changed(offer_alternatives=True)
 
     def hmi_open_address_entry(self, on_done=None):
         if not self.data.address_data_ready:
@@ -6355,7 +6400,7 @@ class App:
         self.hmi_close_all()
         self.hmi_car_centre()
         self._set_status("NAV: guidance to %s." % self.hmi.destination["name"])
-        self.hmi_route_changed()
+        self.hmi_route_changed(offer_alternatives=True)
 
     def hmi_stop_guidance(self):
         """NAV "Stop": guidance ends; the destination stays for a restart."""
@@ -6479,6 +6524,95 @@ class App:
         # the end of the first leg is where the next stop meets the road
         self._sim_arrival(force=along >= r.leg_end[0] - 1.0)
 
+    # ------------------------------------------------------ waypoint tours
+
+    def wp_start_recording(self):
+        """Start recording a waypoint tour from the car's position."""
+        lon, lat = self.car_position()
+        self.wp_recording = {"points": [{"lon": round(lon, 6), "lat": round(lat, 6)}]}
+        self.wp_guiding = False
+        self._set_status("NAV: recording a waypoint tour.")
+
+    def wp_add_point(self):
+        """Save current position as waypoint (while recording)."""
+        if self.wp_recording is None:
+            return
+        lon, lat = self.car_position()
+        self.wp_recording["points"].append({"lon": round(lon, 6), "lat": round(lat, 6)})
+
+    def wp_stop_recording(self, name):
+        """Stop recording: store the tour under `name`."""
+        rec = self.wp_recording
+        self.wp_recording = None
+        if rec and len(rec["points"]) >= 2 and name:
+            self.hmi.wp_tours = [t for t in self.hmi.wp_tours if t["name"] != name]
+            self.hmi.wp_tours.append({"name": name, "points": rec["points"]})
+            self.hmi.wp_tours.sort(key=lambda t: t["name"].upper())
+            self.hmi.save()
+            self.wp_tour = self.hmi.wp_tours[[t["name"] for t in self.hmi.wp_tours].index(name)]
+        if self.center_lon is not None:
+            self._redraw()
+
+    def _wp_record_step(self):
+        rec = self.wp_recording
+        if rec is None:
+            return
+        lon, lat = self.car_position()
+        last = rec["points"][-1]
+        if rroute.dist_m(lon, lat, last["lon"], last["lat"]) >= WP_AUTO_M:
+            rec["points"].append({"lon": round(lon, 6), "lat": round(lat, 6)})
+
+    def wp_start_guidance(self, tour, start=0, step=1):
+        """Guide through `tour`'s waypoints from index `start`, forwards
+        (step 1) or turned around (step -1)."""
+        self.wp_tour = tour
+        self.wp_target = max(0, min(len(tour["points"]) - 1, start))
+        self.wp_step = step
+        self.wp_guiding = True
+        self.hmi_close_all()
+        self.hmi_car_centre()
+        self._set_status("NAV: waypoint tour %s." % tour["name"])
+
+    def wp_stop_guidance(self):
+        self.wp_guiding = False
+        if self.center_lon is not None:
+            self._redraw()
+
+    def wp_next(self, d=1):
+        if self.wp_tour is None:
+            return
+        self.wp_target = max(0, min(len(self.wp_tour["points"]) - 1, self.wp_target + d * self.wp_step))
+        if self.center_lon is not None:
+            self._redraw()
+
+    def wp_turn_around(self):
+        self.wp_step = -self.wp_step
+        if self.wp_tour is not None:
+            self.wp_target = len(self.wp_tour["points"]) - 1 if self.wp_step < 0 else 0
+
+    def wp_closest(self, tour):
+        lon, lat = self.car_position()
+        d = [rroute.dist_m(lon, lat, p["lon"], p["lat"]) for p in tour["points"]]
+        return int(np.argmin(d)) if d else 0
+
+    def _wp_guidance_step(self):
+        """Advance to the next waypoint within WP_REACHED_M; the last one
+        ends the tour."""
+        if not self.wp_guiding or self.wp_tour is None:
+            return
+        pts = self.wp_tour["points"]
+        tgt = pts[self.wp_target]
+        lon, lat = self.car_position()
+        if rroute.dist_m(lon, lat, tgt["lon"], tgt["lat"]) <= WP_REACHED_M:
+            nxt = self.wp_target + self.wp_step
+            if 0 <= nxt < len(pts):
+                self.wp_target = nxt
+            else:
+                self.wp_guiding = False
+                self.announce("You have reached the end of the waypoint tour.")
+            if self.center_lon is not None:
+                self._redraw()
+
     def _sim_after_move(self, now):
         dt = now - getattr(self, "_trip_t", now)
         self._trip_t = now
@@ -6577,7 +6711,7 @@ class App:
         return {"mode": mode, "avoid_motorways": bool(s.get("avoid_motorways")),
                 "avoid_ferries": bool(s.get("avoid_ferries")), "avoid_tolls": bool(s.get("avoid_tolls"))}
 
-    def hmi_route_changed(self, reroute=False):
+    def hmi_route_changed(self, reroute=False, offer_alternatives=False):
         """Calculate the route again (on a worker thread) from the car via
         the stopovers to the destination; no route without guidance."""
         if not (self.hmi.guidance and self.hmi.destination) or self.data is None or self.center_lon is None:
@@ -6596,14 +6730,37 @@ class App:
         pts = ([self.car_position()] + [(e["lon"], e["lat"]) for e in self.hmi.stopovers]
                + [(self.hmi.destination["lon"], self.hmi.destination["lat"])])
         opts = self.route_options()
+        router.set_blocks(set().union(*(b["keys"] for b in self.blocks)) if self.blocks else set(),
+                          [p for b in self.blocks for p in b["points"]])
         self._route_busy = True
         t0 = time.time()
 
+        alternatives = bool(offer_alternatives and self.hmi.settings.get("alt_routes") and fwm.available(self))
+
         def work(progress):
+            if alternatives:
+                out = []
+                for mode in ("fastest", "shortest", "economic"):
+                    r_ = router.route(pts, dict(opts, mode=mode))
+                    if r_ is not None:
+                        out.append((mode, r_))
+                return out
             return router.route(pts, opts)
 
         def done(result, error):
             self._route_busy = False
+            if alternatives and error is None and result:
+                # three routes to choose from (drawn together)
+                self.route_alternatives = result
+                self.route = result[0][1]
+                lon, lat = self.car_position()
+                self._route_along = self.route.locate(lon, lat, 0.0, window_m=1e9)[0]
+                if self.center_lon is not None:
+                    self._redraw()
+                fwm.alternative_routes(self)
+                return
+            if alternatives:
+                result = None
             if error is not None or result is None:
                 if not reroute:
                     self.route = None
@@ -6644,6 +6801,41 @@ class App:
                 self._redraw()
         BackgroundTask(self.root, lambda progress: router.refine(route, opts), lambda m: None, done).start()
 
+    def hmi_pick_route(self, k):
+        """One of the alternative routes becomes the route."""
+        if not (0 <= k < len(self.route_alternatives)):
+            return
+        mode, r = self.route_alternatives[k]
+        self.route_alternatives = []
+        self.route = r
+        lon, lat = self.car_position()
+        self._route_along = r.locate(lon, lat, 0.0, window_m=1e9)[0]
+        if self.center_lon is not None:
+            self._redraw()
+        self._refine_route(r, dict(self.route_options(), mode=mode))
+
+    def hmi_block_ahead(self, length_m):
+        """Congestion ahead: block the next `length_m` of the route and
+        calculate a new route around it."""
+        r = self.route
+        if r is None:
+            return False
+        a0 = self._route_along
+        keys, pts, name = r.stretch(a0, a0 + length_m)
+        if len(keys) < 2:
+            return False
+        self.blocks.append({"name": name or "—", "length": length_m, "keys": keys, "points": pts})
+        self.congestion_preview = None
+        self.hmi_route_changed()
+        return True
+
+    def hmi_remove_block(self, k):
+        if 0 <= k < len(self.blocks):
+            del self.blocks[k]
+            self.hmi_route_changed()
+            if self.center_lon is not None:
+                self._redraw()
+
     def wait_route(self, timeout=60.0):
         """Block (pumping Tk) until no route calculation runs (tests)."""
         end = time.time() + timeout
@@ -6662,6 +6854,15 @@ class App:
             steps = ("000", "022", "045", "067", "090", "112", "135", "157",
                      "180", "202", "225", "247", "270", "292", "315", "337")
             return "%s-%s" % (prefix, steps[int(round((deg % 360) / 22.5)) % 16])
+        if self.wp_guiding and self.wp_tour is not None and self.center_lon is not None:
+            # waypoint guidance: the arrow towards the next waypoint
+            lon, lat = self.car_position()
+            tgt = self.wp_tour["points"][self.wp_target]
+            b = rroute.bearing(lon, lat, tgt["lon"], tgt["lat"])
+            n = len(self.wp_tour["points"])
+            return {"pictogram": dir_name("Destination", b - self.car_heading),
+                    "distance": rroute.dist_m(lon, lat, tgt["lon"], tgt["lat"]),
+                    "street": "%d / %d" % (self.wp_target + 1, n), "dest": self.wp_tour["name"]}
         if not (self.hmi.guidance and self.hmi.destination) or self.center_lon is None:
             return {"pictogram": dir_name("Compass", self.car_heading), "distance": None,
                     "street": getattr(self, "road_info", {}).get("name", ""), "dest": ""}
@@ -6718,6 +6919,8 @@ class App:
                 self._route_off_since = time.time()
                 self.hmi_route_changed(reroute=True)
         self._update_road_info()
+        self._wp_record_step()
+        self._wp_guidance_step()
         self._announce_step()
         if self._split_screen is not None:
             self._split_screen.update()
@@ -6986,6 +7189,9 @@ class App:
                 self._fw_palettes_for = self.hmi_fw
                 if load_firmware_palettes(self.hmi_fw.fw) and self.palette_var.get() in ("Day", "Night"):
                     self._on_palette_changed()
+                global BLOCKED_ROAD_COLOR
+                BLOCKED_ROAD_COLOR = self.hmi_fw.fw.map_config("day").get("Highlight/BlockedRoad/color",
+                                                                          BLOCKED_ROAD_COLOR)
             if fwm.available(self) and self.center_lon is not None:
                 # Keep a map that sits on its centre point there when that
                 # point moves (firmware just read, canvas resized).
@@ -7950,6 +8156,38 @@ class App:
         else:
             draw.rectangle((x0, y0, x1, y1), fill=bg, outline=border, width=1)
         draw.text((x, y), text, fill=fg, font=font, anchor="mm")
+
+    TILT_MIN_SCALE = 0.42      # 3D: labels / icons farther than this are left out
+
+    def _to_screen_space(self, w, h, entries, shields, icons):
+        """3D: labels, badges and icons placed through the tilt onto the
+        screen (upright); icons scaled with their distance; those near the
+        horizon or off screen left out."""
+        cv = self.canvas
+        px, py = self.pan_x, self.pan_y
+
+        def place(x, y):
+            k = cv.tilt_scale(x + px, y + py)
+            sx, sy = cv.tilt_project(x + px, y + py)
+            ok = k >= self.TILT_MIN_SCALE and -40 <= sx <= w + 40 and -40 <= sy <= h + 40
+            return ok, sx, sy, k
+        ents = []
+        for e in entries:
+            ok, sx, sy, k = place(e[0], e[1])
+            if ok:
+                ents.append((sx, sy) + tuple(e[2:]))
+        shs = []
+        for sh in shields:
+            ok, sx, sy, k = place(sh[0], sh[1])
+            if ok:
+                shs.append((sx, sy) + tuple(sh[2:]))
+        ics = []
+        for tex, x0, y0, iw, ih in icons:
+            ok, sx, sy, k = place(x0 + iw / 2.0, y0 + ih)            # the icon's foot
+            if ok:
+                k = max(0.5, min(1.25, k))
+                ics.append((tex, sx - iw * k / 2.0, sy - ih * k, iw * k, ih * k))
+        return ents, shs, ics
 
     def _build_label_texture(self, w, h, entries, shields=(), oneway=()):
         """Render every text label this redraw needs (road/city/POI names,
@@ -9272,6 +9510,16 @@ class App:
         except Exception:
             oneway_symbols = []
 
+        # Alternative routes being chosen: each in its colour, under the route.
+        for ai, (_mode, alt) in enumerate(self.route_alternatives):
+            if alt is self.route or len(alt.np_pts) < 2:
+                continue
+            ak = min(w / 800.0, h / 480.0) if w > 1 and h > 1 else 1.0
+            axs, ays = self._to_canvas_nopan_vec(alt.np_pts[:, 0], alt.np_pts[:, 1])
+            av = np.empty(4 * (len(axs) - 1))
+            av[0::4], av[1::4], av[2::4], av[3::4] = axs[:-1], ays[:-1], axs[1:], ays[1:]
+            lines.setdefault(_hex_to_rgb01(ALT_ROUTE_COLORS[ai % 3]) + (max(3, int(round(6 * ak))),),
+                             []).extend(av.tolist())
         # The calculated route (rns510_route) over the roads.
         route = self.route
         if route is not None and self.hmi.guidance and len(route.np_pts) >= 2:
@@ -9280,6 +9528,42 @@ class App:
             verts = np.empty(4 * (len(rxs) - 1))
             verts[0::4], verts[1::4], verts[2::4], verts[3::4] = rxs[:-1], rys[:-1], rxs[1:], rys[1:]
             lines.setdefault(_hex_to_rgb01(ROUTE_COLOR) + (max(3, int(round(8 * rk))),), []).extend(verts.tolist())
+
+        # Waypoint tour (dashed, waypoints as dots) and the track being recorded.
+        wp_sets = []
+        if self.hmi.wp_mode and self.wp_tour is not None:
+            wp_sets.append((self.wp_tour["points"], ROUTE_COLOR))
+        if self.wp_recording is not None:
+            wp_sets.append((self.wp_recording["points"], POSITION_COLOR))
+        for pts_, col_ in wp_sets:
+            arr = np.asarray([(p_["lon"], p_["lat"]) for p_ in pts_], dtype=float)
+            if not len(arr):
+                continue
+            wx, wy = self._to_canvas_nopan_vec(arr[:, 0], arr[:, 1])
+            if len(wx) >= 2:
+                vv = np.empty(4 * (len(wx) - 1))
+                vv[0::4], vv[1::4], vv[2::4], vv[3::4] = wx[:-1], wy[:-1], wx[1:], wy[1:]
+                dashed_lines.setdefault(_hex_to_rgb01(col_) + (3,), []).extend(vv.tolist())
+            dk = dots.setdefault(_hex_to_rgb01(col_) + (9,), [])
+            for xx, yy in zip(wx.tolist(), wy.tolist()):
+                dk.extend((xx, yy))
+
+        # Blocked stretches (and the one being chosen) in the map's
+        # blocked-road colour (Highlight/BlockedRoad/color).
+        stretches = [b["points"] for b in self.blocks]
+        if self.congestion_preview:
+            stretches.append(self.congestion_preview)
+        if stretches:
+            bk = min(w / 800.0, h / 480.0) if w > 1 and h > 1 else 1.0
+            bkey = _hex_to_rgb01(BLOCKED_ROAD_COLOR) + (max(4, int(round(10 * bk))),)
+            for pts in stretches:
+                if len(pts) < 2:
+                    continue
+                arr = np.asarray(pts, dtype=float)
+                bx, by = self._to_canvas_nopan_vec(arr[:, 0], arr[:, 1])
+                vv = np.empty(4 * (len(bx) - 1))
+                vv[0::4], vv[1::4], vv[2::4], vv[3::4] = bx[:-1], by[:-1], bx[1:], by[1:]
+                lines.setdefault(bkey, []).extend(vv.tolist())
 
         # Highlighted TMC location (tmc_highlight): a wide bright line over
         # the roads, added last so it draws on top of them.
@@ -9435,6 +9719,10 @@ class App:
         # aren't reference-counted/GC'd the way a Tkinter PhotoImage is,
         # so the old one must be explicitly freed or every redraw leaks
         # one GL texture object.
+        screen_space = bool(self.canvas._tilt)
+        if screen_space:
+            label_entries, shields, icons = self._to_screen_space(w, h, label_entries, shields, icons)
+            oneway_symbols = []
         label_img = self._build_label_texture(w, h, label_entries, shields, oneway_symbols)
         old_tex = self._label_tex_id
         new_tex = gl_texture_from_rgba_image(label_img) if label_img is not None else None
@@ -9455,7 +9743,7 @@ class App:
         self.canvas.set_render_data({
             "lines": lines_arr, "dashed_lines": dashed_lines_arr, "dots": dots_arr, "icons": icons,
             "area_tex": area_quad,
-            "label_tex": new_tex, "pan_x": self.pan_x, "pan_y": self.pan_y,
+            "label_tex": new_tex, "pan_x": self.pan_x, "pan_y": self.pan_y, "screen_space": screen_space,
             # The scale these buffers were projected at -- see
             # MapGLFrame.set_zoom_preview()'s own docstring. zoom_ratio
             # isn't set here (defaults to 1.0 in redraw()): a FRESH build
@@ -9509,6 +9797,12 @@ class App:
         self.pan_x = px + (event.x - sx)
         self.pan_y = py + (event.y - sy)
         self.canvas.set_pan(self.pan_x, self.pan_y)
+        if self.canvas._tilt:
+            # 3D: labels and icons are placed on the screen; redraw shortly
+            if getattr(self, "_tilt_redraw_job", None) is not None:
+                self.root.after_cancel(self._tilt_redraw_job)
+            self._tilt_redraw_job = self.root.after(150, lambda: (setattr(self, "_tilt_redraw_job", None),
+                                                                  self._redraw()))
         self._schedule_viewport_check()
 
     def _within_tap(self, event, start):

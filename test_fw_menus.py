@@ -887,6 +887,101 @@ def check_demo_and_extras(t):
         "about the car (y 330), projection round trip -- OK" % len(announced))
 
 
+def check_route_extras(t):
+    """Congestion ahead, alternative routes, POIs along the route, waypoint
+    tours, upright 3D labels."""
+    import numpy as np
+    import rns510_route as rr
+    app = t.app
+    app.hmi_close_all()
+    app._map_bar_hidden = False
+    app.hmi_car_centre()
+    t.settle()
+    lon, lat = SOFIA
+    # alternative routes: three, pick one
+    app.hmi.settings["alt_routes"] = True
+    app.hmi_go_to_destination(hmi.HmiState.entry("ALT", 23.3800, 42.7100), ask=False)
+    app.wait_route()
+    t.settle()
+    assert len(app.route_alternatives) == 3, app.route_alternatives
+    assert any(getattr(w, "is_pushup", False) for w in app.hmi_widgets), "alternatives push-up"
+    second = app.route_alternatives[1][1]
+    app.hmi_pick_route(1)
+    app.wait_route()
+    assert app.route_alternatives == [] and app.route is not None
+    app.hmi_close_all()
+    app.hmi.settings["alt_routes"] = False
+    # congestion ahead: block 1 km, the new route avoids it; remove it
+    ov = fwm.congestion_ahead(app)
+    t.settle()
+    assert app.congestion_preview
+    t.press(ov, "FieldClickResolver_1")                    # 2 km
+    t.press(ov, "OK_Button_1")
+    app.wait_route()
+    t.settle()
+    assert len(app.blocks) == 1 and app.blocks[0]["length"] == 2000, app.blocks
+    assert app.route is not None, (app.status_var.get(), app.car_position(), app.route_options(),
+                                   app.blocks[0]["name"], len(app.blocks[0]["keys"]))
+    keys = app.blocks[0]["keys"]
+    used = sum(st.length for l in app.route.legs for st in l.steps
+               if rr.key_of(*st.points[0]) in keys and rr.key_of(*st.points[-1]) in keys)
+    assert used < 600, used                       # only what cannot be avoided (one-way exits)
+    assert "Overlay_PO_MAP_ROUTE_CHANGED_HINT" in t.screens(), t.screens()
+    app.hmi_close_all()
+    lst = fwm.block_list(app)
+    t.settle()
+    lst.handlers["List_1"](0)
+    t.settle(5)
+    t.press(t.top(), "Button1_1")
+    app.wait_route()
+    assert app.blocks == []
+    app.hmi_close_all()
+    # POIs along the route
+    idx, dist, corridor, rows = fwm.poi_search_route(app)
+    assert rows and len(idx) == len(dist) and (np.asarray(dist) >= 0).all(), rows[:2]
+    res = fwm.hmi_results(app, idx, dist, rows[1][1])
+    assert res == sorted(res, key=lambda r_: r_["dist_km"])
+    # upright labels in 3D
+    app.hmi_set_3d(True)
+    t.settle()
+    assert app.canvas._render_data.get("screen_space")
+    app.hmi_set_3d(False)
+    t.settle()
+    assert not app.canvas._render_data.get("screen_space")
+    app.hmi_stop_guidance()
+    app.hmi.destination = None
+    # waypoint tours: record, save, guide
+    app.hmi.wp_mode = True
+    assert fwm.nav_screen(app) == "Menu_NAV_MAIN_NOGUIDANCE_WPMODE"
+    app.wp_start_recording()
+    assert fwm.nav_screen(app) == "Menu_NAV_MAIN_RECORDING_WPMODE" and fwm.nav_variant(app) == "RecordWP_1"
+    for k in range(1, 5):
+        app._sim_pos = [lon + 0.004 * k, lat]                 # ~330 m apart
+        app._wp_record_step()
+    app.wp_add_point()
+    app._sim_pos = None
+    n = len(app.wp_recording["points"])
+    assert n >= 5, n
+    app.wp_stop_recording("TEST WP")
+    assert app.hmi.wp_tours[-1]["name"] == "TEST WP" and len(app.wp_tour["points"]) == n
+    app.wp_start_guidance(app.wp_tour, 0, 1)
+    assert fwm.nav_screen(app) == "Menu_NAV_MAIN_GUIDANCE_WPMODE" and fwm.nav_variant(app) == "GuidanceWP_1"
+    assert app.guidance_info()["pictogram"].startswith("Destination-")
+    p0 = app.wp_tour["points"][0]
+    app._sim_pos = [p0["lon"], p0["lat"]]
+    app._wp_guidance_step()
+    assert app.wp_target == 1, app.wp_target
+    app._sim_pos = None
+    app.wp_stop_guidance()
+    app.hmi.wp_tours = []
+    app.wp_tour = None
+    app.hmi.wp_mode = False
+    app.hmi_car_centre()
+    t.settle()
+    log("alternatives (3, pick one), congestion ahead 2 km blocked and removed, POIs along the route, "
+        "3D labels upright, waypoint tour recorded / saved / guided -- OK")
+
+
 def rroute_dist(a, b):
     import rns510_route as rr
     return rr.dist_m(a[0], a[1], b[0], b[1])
@@ -915,6 +1010,7 @@ def main():
     check_route(t)
     check_tours(t)
     check_demo_and_extras(t)
+    check_route_extras(t)
     t.root.destroy()
     log("ALL FIRMWARE MENU TESTS PASSED")
 

@@ -401,6 +401,11 @@ def nav_screen(app):
     """The NAV main screen for the route state: Menu_NAV_MAIN_<GUIDANCE|
     NOGUIDANCE>_<SINGLEDESTMODE|TOURMODE> (guidance running or not; tour
     mode with stopovers)."""
+    if app.hmi.wp_mode:
+        if getattr(app, "wp_recording", None) is not None:
+            return "Menu_NAV_MAIN_RECORDING_WPMODE"
+        return "Menu_NAV_MAIN_GUIDANCE_WPMODE" if getattr(app, "wp_guiding", False) else \
+            "Menu_NAV_MAIN_NOGUIDANCE_WPMODE"
     guid = "GUIDANCE" if (app.hmi.guidance and app.hmi.destination) else "NOGUIDANCE"
     mode = "TOURMODE" if (app.hmi.stopovers and app.hmi.destination) else "SINGLEDESTMODE"
     return "Menu_NAV_MAIN_%s_%s" % (guid, mode)
@@ -423,6 +428,8 @@ def nav_main(app):
     def texts():
         d = app.hmi.destination
         lon, lat = app.hmi_view_center()
+        if p.screen.endswith("WPMODE"):
+            return wp_texts(app, p.screen)
         if p.screen.endswith("TOURMODE"):
             t2 = tour_text(app, p.screen)
         else:
@@ -433,10 +440,18 @@ def nav_main(app):
         name = nav_screen(app)
         if name != p.screen:
             p.screen, p.tree = name, app.hmi_fw.screens[name]
-        p.set_content(texts(), {"Button_6": "normal" if app.hmi.destination else "disabled",
-                                "Button_Save_1": "normal" if app.hmi.destination else "disabled"})
+        wp = p.screen.endswith("WPMODE")
+        p.set_content(texts(), {"Button_6": "normal" if (wp or app.hmi.destination) else "disabled",
+                                "Button_Save_1": "normal" if (wp or app.hmi.destination) else "disabled"})
 
     def start_stop():
+        if p.screen == "Menu_NAV_MAIN_RECORDING_WPMODE":
+            return wp_save_recording(app)
+        if p.screen == "Menu_NAV_MAIN_GUIDANCE_WPMODE":
+            app.wp_stop_guidance()
+            return refresh()
+        if p.screen == "Menu_NAV_MAIN_NOGUIDANCE_WPMODE":
+            return wp_start_tour(app) if getattr(app, "wp_tour", None) else wp_load_list(app)
         if p.screen.startswith("Menu_NAV_MAIN_GUIDANCE"):
             app.hmi_stop_guidance()
             refresh()
@@ -448,7 +463,10 @@ def nav_main(app):
             tour_plan(app)
 
     def route_menu():
-        """Route: with guidance the manoeuvre list and route list too."""
+        """Route: with guidance the manoeuvre list and route list too; in
+        waypoint mode the "Waypoint tour" menu."""
+        if p.screen.endswith("WPMODE"):
+            return wp_tour_menu(app)
         if getattr(app, "route", None) is None or not p.screen.startswith("Menu_NAV_MAIN_GUIDANCE"):
             return route_options(app)
         fwh = app.hmi_fw
@@ -475,14 +493,33 @@ def nav_main(app):
                       bool(app.hmi.tours))])
 
     def extras():
+        wp_title = wp_mode_label(app)
+        if p.screen.endswith("WPMODE"):
+            def leave():
+                app.hmi.wp_mode = False
+                app.hmi.save()
+                app.wp_guiding = False
+                refresh()
+            pushup(app, [(T(327), leave, getattr(app, "wp_recording", None) is None),
+                         (T(817), lambda: curr_pos(app), True)])
+            return
+
+        def enter():
+            app.hmi.wp_mode = True
+            app.hmi.save()
+            refresh()
         pushup(app, [(T(817), lambda: curr_pos(app), True), (T(846), lambda: home(app), True),
-                     (T(2716), lambda: route_options(app), True)])
+                     (T(2716), lambda: route_options(app), True), (wp_title, enter, True)])
 
     p = FwPanel(app, nav_screen(app), handlers={
         "Button_1": lambda: dest_input(app), "Button_2": memory, "Button_4": route_menu,
         "Button_5": extras, "Button_6": start_stop, "Text_Area_BTNField_1": text_area,
         "Button_Act_Pos_1": lambda: curr_pos(app), "Button_Route_Opt_1": lambda: route_options(app),
-        "Button_Save_1": save})
+        "Button_Save_1": lambda: (app.wp_add_point(), refresh()) if p.screen == "Menu_NAV_MAIN_RECORDING_WPMODE"
+        else save(),
+        "Button_NextWP_1": lambda: (app.wp_next(1), refresh()), "Button_PrevWP_1": lambda: (app.wp_next(-1), refresh()),
+        "Button_Return_1": lambda: (app.wp_turn_around(), refresh()),
+        "Button_SelectWP_1": lambda: wp_select(app, app.wp_tour)})
     p.refresh_state = refresh
     refresh()
     return p
@@ -784,7 +821,7 @@ def route_options(app):
 
     def states():
         st = {b: "checked" if not s.get(k) else "normal" for b, k in boxes.items()}
-        st["BlockedRouts_1"] = "disabled"
+        st["BlockedRouts_1"] = "normal" if getattr(app, "blocks", None) else "disabled"
         return st
 
     def cycle(vals, key):
@@ -806,7 +843,9 @@ def route_options(app):
                 "ButtonRight_2": lambda: cycle(dyn_vals, "dynamic_route")}
     for b in boxes:
         handlers[b] = (lambda b=b: toggle(b))
+    handlers["BlockedRouts_1"] = lambda: block_list(app)
     p = FwPanel(app, "Menu_NAV_ROUTE_OPTIONS", handlers=handlers, texts=texts(), states=states())
+    p.refresh_state = lambda: p.set_content(states=states())
     return p
 
 
@@ -937,7 +976,10 @@ def poi_location(app, lon, lat, area_label):
         if app.data is None or not getattr(app.data, "poi_ready", False):
             app._set_status(T(658) + " (POI database)")
             return
-        poi_categories(app, state["lon"], state["lat"], state["label"])
+        if state["lon"] is None:            # along the route
+            poi_categories(app, None, None, state["label"], search=lambda: poi_search_route(app))
+        else:
+            poi_categories(app, state["lon"], state["lat"], state["label"])
     p = FwPanel(app, "Menu_NAV_DEST_INPUT_POI_LOCATION_MAIN", handlers={
         "Button_Category_1": categories, "Button_OK_1": categories,
         "Button_SearchArea_1": lambda: poi_area(app, set_area)},
@@ -965,19 +1007,21 @@ def poi_area(app, set_area):
         "Button_NearDest_1": lambda: choose(dest["lon"], dest["lat"], T(721, dest["name"])) if dest else None,
         "Button_NearCityCenter_1": lambda: choose(home_["lon"], home_["lat"], T(721, home_["name"]))
         if home_ else None,
-        "Button_PointInMap_1": point_on_map},
+        "Button_PointInMap_1": point_on_map,
+        "Button_Route_1": lambda: choose(None, None, T(712))},
         texts={"Text_1": dest["name"] if dest else "", "Text_2": app.hmi_place_name(lon, lat),
                "Text_3": home_["name"] if home_ else ""},
         states={"Button_NearDest_1": "normal" if dest else "disabled",
                 "Button_NearCityCenter_1": "normal" if home_ else "disabled",
-                "Button_Route_1": "disabled"})
+                "Button_Route_1": "normal" if getattr(app, "route", None) is not None else "disabled"})
     return p
 
 
-def poi_categories(app, lon, lat, area_label):
+def poi_categories(app, lon, lat, area_label, search=None):
     """Categories with POIs near the search point (radius widens until 20
-    are found), then POIs by distance, then details."""
-    idx, dist, radius, rows = poi_search(app, lon, lat)
+    are found) or along the route (`search`), then POIs by distance, then
+    details."""
+    idx, dist, radius, rows = search() if search else poi_search(app, lon, lat)
     if not rows:
         app._set_status("No POIs found.")
         return None
@@ -1019,6 +1063,56 @@ def poi_search(app, lon, lat):
         for name in sorted(names):
             rows.append(("%s (%d)" % (name, sum(n for _, n in names[name])), [p for p, _ in names[name]]))
     return idx, dist, radius, rows
+
+
+# Along the route: POIs this close to the route, this far ahead (the viewer's
+# choice).
+ROUTE_POI_CORRIDOR_KM, ROUTE_POI_AHEAD_KM = 1.0, 200.0
+
+
+def poi_search_route(app):
+    """POIs within ROUTE_POI_CORRIDOR_KM of the route ahead of the car
+    (next ROUTE_POI_AHEAD_KM), with the distance along the route to their
+    nearest point: (idx, dist km, corridor km, category rows) like
+    poi_search()."""
+    import numpy as np
+    r = getattr(app, "route", None)
+    c = app.data.poi_cache
+    if r is None or c is None:
+        return None, None, 0, []
+    along = app.route_along()
+    stops = np.arange(along, min(r.length, along + ROUTE_POI_AHEAD_KM * 1000.0), 250.0)
+    if not len(stops):
+        return None, None, 0, []
+    pts = np.array([r.point_at(a)[:2] for a in stops.tolist()])
+    named = np.array([pid for pid, m in c["partitions"].items() if m.get("category_name")])
+    pad = ROUTE_POI_CORRIDOR_KM / 111.0
+    k = np.cos(np.radians(pts[:, 1].mean()))
+    lo, hi = pts.min(axis=0) - (pad / k, pad), pts.max(axis=0) + (pad / k, pad)
+    cand = np.nonzero((c["lon"] >= lo[0]) & (c["lon"] <= hi[0]) & (c["lat"] >= lo[1]) & (c["lat"] <= hi[1]))[0]
+    cand = cand[np.isin(c["partition_id"][cand], named)] if len(cand) else cand
+    keep, along_km = [], []
+    for ch in range(0, len(cand), 4000):
+        part = cand[ch:ch + 4000]
+        dx = (c["lon"][part][:, None] - pts[None, :, 0]) * k
+        dy = c["lat"][part][:, None] - pts[None, :, 1]
+        d = np.hypot(dx, dy) * 111.32
+        j = d.argmin(axis=1)
+        ok = d[np.arange(len(part)), j] <= ROUTE_POI_CORRIDOR_KM
+        keep.append(part[ok])
+        along_km.append((stops[j[ok]] - along) / 1000.0)
+    idx = np.concatenate(keep) if keep else np.zeros(0, int)
+    dist = np.concatenate(along_km) if along_km else np.zeros(0)
+    rows = []
+    if len(idx):
+        pids, counts = np.unique(c["partition_id"][idx], return_counts=True)
+        names = {}
+        for pid, n in zip(pids.tolist(), counts.tolist()):
+            names.setdefault(c["partitions"][pid]["category_name"], []).append((pid, n))
+        rows = [(T(714) + " (%d)" % len(idx), None)]
+        for name in sorted(names):
+            rows.append(("%s (%d)" % (name, sum(n for _, n in names[name])), [p for p, _ in names[name]]))
+    return idx, dist, ROUTE_POI_CORRIDOR_KM, rows
 
 
 def hmi_results(app, idx, dist, pids):
@@ -1550,6 +1644,10 @@ def _walk(tree):
 
 def nav_variant(app):
     """The map bar's Navigation button variant (ControlBar_Map)."""
+    if app.hmi.wp_mode:
+        if getattr(app, "wp_recording", None) is not None:
+            return "RecordWP_1"
+        return "GuidanceWP_1" if getattr(app, "wp_guiding", False) else "NoGuidanceWP_1"
     if not (app.hmi.guidance and app.hmi.destination):
         return "NoGuidance_1"
     return "GuidanceTour_1" if app.hmi.stopovers else "GuidanceSingle_1"
@@ -1561,6 +1659,14 @@ def guidance_summary(app):
     display), as Nav_Guidance_DistanceToDestination /
     Nav_Guidance_EstimatedTimeOfArrival."""
     from rns510_route import format_distance
+    if app.hmi.wp_mode:
+        if getattr(app, "wp_recording", None) is not None:
+            return "%d" % len(app.wp_recording["points"])
+        info = app.guidance_info()
+        t = getattr(app, "wp_tour", None)
+        if getattr(app, "wp_guiding", False) and t and info.get("distance") is not None:
+            return "%s\n%d / %d" % (format_distance(info["distance"]), app.wp_target + 1, len(t["points"]))
+        return ""
     r = getattr(app, "route", None)
     if r is None:
         return ""
@@ -1583,6 +1689,9 @@ NAV_PUSHUP_ITEMS = {
                          "GUIDANCE_NAV_SINGLE_4"),
     "GuidanceTour_1": ("GUIDANCE_NAV_TOUR_1", "GUIDANCE_NAV_TOUR_3", "GUIDANCE_NAV_TOUR_6",
                        "GUIDANCE_NAV_TOUR_4", "GUIDANCE_NAV_TOUR_5"),
+    "GuidanceWP_1": ("GUIDANCE_NAV_WP_1", "GUIDANCE_NAV_WP_2", "GUIDANCE_NAV_WP_3"),
+    "RecordWP_1": ("RECORD_NAV_WP_1", "RECORD_NAV_WP_2"),
+    "NoGuidanceWP_1": ("NOGUIDANCE_NAV_WP",),
 }
 
 
@@ -1611,7 +1720,8 @@ def _pushup_labels(app):
             blob = None
         if not blob or blob[:4] != b"\xca\xfe\xba\xbe":
             continue
-        ids = set(m.group(1).decode() for m in re.finditer(rb"((?:NO)?GUIDANCE_NAV_[A-Z0-9_]+)", blob))
+        ids = set(m.group(1).decode() for m in re.finditer(
+            rb"((?:NO)?GUIDANCE_NAV_[A-Z0-9_]+|RECORD_NAV_WP_[0-9]+)", blob))
         if not ids:
             continue
         cp, methods = hfw.parse_class(blob)
@@ -1644,14 +1754,16 @@ def nav_pushup(app):
         "NOGUIDANCE_NAV_3": (lambda: route_options(app), True),
         "GUIDANCE_NAV_SINGLE_1": (app.hmi_stop_guidance, True),
         "GUIDANCE_NAV_SINGLE_2": (stopover, len(app.hmi.stopovers) < hmi.STOPOVER_LIMIT),
-        "GUIDANCE_NAV_SINGLE_3": (None, False),
+        "GUIDANCE_NAV_SINGLE_3": (lambda: congestion_ahead(app), getattr(app, "route", None) is not None),
         "GUIDANCE_NAV_SINGLE_4": (lambda: route_options(app), True),
         "GUIDANCE_NAV_TOUR_1": (app.hmi_stop_guidance, True),
-        "GUIDANCE_NAV_TOUR_3": (None, False),
+        "GUIDANCE_NAV_TOUR_3": (lambda: congestion_ahead(app), getattr(app, "route", None) is not None),
         "GUIDANCE_NAV_TOUR_6": (lambda: tour_plan(app), True),
         "GUIDANCE_NAV_TOUR_4": (lambda: route_options(app), True),
         "GUIDANCE_NAV_TOUR_5": (lambda: save_tour(app), True),
     }
+    if variant in ("GuidanceWP_1", "RecordWP_1", "NoGuidanceWP_1"):
+        return pushup(app, _wp_pushup_items(app, variant, text), bottom=480 - 94)
     items = []
     for item in NAV_PUSHUP_ITEMS[variant]:
         fn, ok = acts[item]
@@ -1661,6 +1773,29 @@ def nav_pushup(app):
         items.insert(1, (text("GUIDANCE_NAV_TOUR_1", 1, "Stopover"), stopover,
                          len(app.hmi.stopovers) < hmi.STOPOVER_LIMIT))
     return pushup(app, items, bottom=480 - 94)
+
+
+def _wp_pushup_items(app, variant, text):
+    """The waypoint push-up items (GUIDANCE_NAV_WP_1: Stop route guidance;
+    _2: Next / Previous; _3: Turn around waypoint tour; NOGUIDANCE_NAV_WP:
+    Start waypoint tour). The recording items hold no texts: the recording
+    screen's own buttons give them."""
+    if variant == "GuidanceWP_1":
+        return [(text("GUIDANCE_NAV_WP_1", 0, "Stop"), app.wp_stop_guidance, True),
+                (text("GUIDANCE_NAV_WP_2", 0, "Next"), lambda: app.wp_next(1), True),
+                (text("GUIDANCE_NAV_WP_2", 1, "Previous"), lambda: app.wp_next(-1), True),
+                (text("GUIDANCE_NAV_WP_3", 0, "Turn around"), app.wp_turn_around, True)]
+    if variant == "RecordWP_1":
+        tree = app.hmi_fw.screens.get("Menu_NAV_MAIN_RECORDING_WPMODE", {})
+
+        def label(button, fallback):
+            lab = next((n for n in _walk(hfw.find_node(tree, button) or {}) if isinstance(n.get("LabelIdx"), int)),
+                       None)
+            return app.hmi_fw.text(lab["LabelIdx"]).replace("\n", " ") if lab else fallback
+        return [(label("Button_Save_1", "Save waypoint"), app.wp_add_point, True),
+                (label("Button_6", "Stop recording"), lambda: wp_save_recording(app), True)]
+    return [(text("NOGUIDANCE_NAV_WP", 0, "Start"),
+             lambda: wp_start_tour(app) if app.wp_tour else wp_load_list(app), bool(app.hmi.wp_tours))]
 
 
 def map_bar_open(app):
@@ -2920,3 +3055,224 @@ def tour_memory(app):
                 texts=texts(), states=states())
     p.refresh_state = refresh
     return p
+
+
+# ------------------------------------------------------- congestion ahead
+
+CONGESTION_LENGTHS_M = (500, 1000, 2000, 3000, 5000, 10000, 20000)
+
+
+def congestion_ahead(app):
+    """Menu_MAP_ROUTE_CONGESTION_AHEAD "Set length of congestion": the
+    stretch ahead on the route shown in the blocked-road colour; tapping the
+    length field steps the length, OK blocks it and calculates a new route
+    (Overlay_PO_MAP_ROUTE_CHANGED_HINT)."""
+    from rns510_route import format_distance
+    if getattr(app, "route", None) is None:
+        return None
+    k = [1]
+
+    def preview():
+        r = app.route
+        if r is None:
+            return
+        a0 = app.route_along()
+        app.congestion_preview = r.stretch(a0, a0 + CONGESTION_LENGTHS_M[k[0]])[1]
+        app._redraw()
+        ov.set_content({"Text_1": format_distance(CONGESTION_LENGTHS_M[k[0]])})
+
+    def step():
+        k[0] = (k[0] + 1) % len(CONGESTION_LENGTHS_M)
+        preview()
+
+    def ok():
+        L = CONGESTION_LENGTHS_M[k[0]]
+        ov.destroy()
+        if app.hmi_block_ahead(L):
+            popup(app, "Overlay_PO_MAP_ROUTE_CHANGED_HINT")
+
+    def closed():
+        app.congestion_preview = None
+        if app.center_lon is not None:
+            app._redraw()
+    ov = FwOverlay(app, "Menu_MAP_ROUTE_CONGESTION_AHEAD",
+                   [(0, 0, 800, 75), (10, 75, 100, 160), (10, 315, 100, 160), (110, 395, 590, 80),
+                    (700, 315, 100, 160)],
+                   handlers={"FieldClickResolver_1": step, "OK_Button_1": ok,
+                             "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1),
+                             "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
+                             "RocketZoom_Button_1": app.hmi_overview,
+                             "CenterPosition_Button_1": app.hmi_car_centre})
+    ov._on_destroy = [closed]
+    preview()
+    return ov
+
+
+def block_list(app):
+    """Menu_NAV_ROUTE_DEL_TEMP_CONGESTION_LIST "Remove exclusion": the
+    blocked stretches; a row asks to delete it (confirmation pop-up)."""
+    from rns510_route import format_distance
+    blocks = app.blocks
+
+    def rows():
+        return ["%s  %s" % (format_distance(b["length"]), b["name"]) for b in blocks]
+
+    def pick(r):
+        idx = app.hmi_fw.rule_text("Overlay_PO_NAV_ROUTE_DEL_TEMP_CONGESTION_CONFIRM", 1)
+
+        def ok():
+            app.hmi_remove_block(r)
+            if lst.winfo_exists():
+                lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=rows())})
+        pop = popup(app, "Overlay_PO_NAV_ROUTE_DEL_TEMP_CONGESTION_CONFIRM", {"Button1_1": ok})
+        pop.set_content({"Text_1": app.hmi_fw.text(idx, rows()[r]) if idx is not None else rows()[r]})
+    lst = single_list(app, "Menu_NAV_ROUTE_DEL_TEMP_CONGESTION_LIST", None, rows(), pick)
+    return lst
+
+
+def alternative_routes(app):
+    """Setup "Suggest 3 alternative routes": a push-up of the fastest,
+    shortest and most economic routes with length and time (the firmware's
+    route-type texts); the one picked becomes the route. The firmware has no
+    screen of its own for this."""
+    from rns510_route import format_distance, format_duration
+    names = {"fastest": T(957), "shortest": T(959), "economic": T(956)}
+    items = []
+    for k, (mode, r) in enumerate(app.route_alternatives):
+        label = "%s: %s, %s" % (names.get(mode, mode), format_distance(r.length), format_duration(r.time))
+        items.append((label, lambda k=k: app.hmi_pick_route(k), True))
+    if not items:
+        return None
+    ov = pushup(app, items)
+    if ov is not None:
+        # closing without a choice keeps the fastest
+        # (deferred: a choice runs after the push-up closes)
+        ov._on_destroy = [lambda: app.root.after(50, lambda: app.route_alternatives and app.hmi_pick_route(0))]
+    return ov
+
+
+# -------------------------------------------------------------- waypoints
+
+def wp_mode_label(app):
+    """"Waypoint navigation": the waypoint NAV screen's own title."""
+    node = hfw.find_node(app.hmi_fw.screens.get("Menu_NAV_MAIN_NOGUIDANCE_WPMODE", {}), "Titel_1") or {}
+    return app.hmi_fw.text(node["LabelIdx"]) if isinstance(node.get("LabelIdx"), int) else "Waypoints"
+
+
+def wp_texts(app, screen):
+    """The waypoint NAV screens' texts: tour, from, to, next waypoint (the
+    %F beside the firmware's "Tour: / From: / To: / Next Waypoint:"), or the
+    recording's waypoints."""
+    if screen == "Menu_NAV_MAIN_RECORDING_WPMODE":
+        rec = getattr(app, "wp_recording", None) or {"points": []}
+        last = rec["points"][-1] if rec["points"] else None
+        where = app.hmi_place_name(last["lon"], last["lat"]).split(" (")[0] if last else ""
+        return {"Text_1": "%s\n%d\n%s" % (wp_mode_label(app), len(rec["points"]), where)}
+    t = getattr(app, "wp_tour", None)
+    if not t or not t["points"]:
+        return {"Text2_1": "—\n—\n—\n—"}
+    pts = t["points"]
+    name = lambda q: app.hmi_place_name(q["lon"], q["lat"]).split(" (")[0]
+    nxt = "%d / %d" % (app.wp_target + 1, len(pts)) if getattr(app, "wp_guiding", False) else "—"
+    first, last = (pts[0], pts[-1]) if getattr(app, "wp_step", 1) > 0 else (pts[-1], pts[0])
+    return {"Text2_1": "%s\n%s\n%s\n%s" % (t["name"], name(first), name(last), nxt)}
+
+
+def wp_tour_menu(app):
+    """"Waypoint tour": start recording, load a tour, tour memory (the
+    screens' own titles)."""
+    return pushup(app, [
+        (screen_title(app, "Menu_NAV_WP_START_REC_MAIN"), lambda: (app.wp_start_recording(), refresh_all(app)),
+         getattr(app, "wp_recording", None) is None),
+        (screen_title(app, "Menu_NAV_WP_LOAD_TOUR_LIST"), lambda: wp_load_list(app), bool(app.hmi.wp_tours)),
+        (screen_title(app, "Menu_NAV_WP_TOUR_MEM_MANAGE_MAIN"), lambda: wp_memory(app), bool(app.hmi.wp_tours))])
+
+
+def wp_save_recording(app):
+    """Stop recording: the tour's name (Menu_NAV_WP_TOUR_NAME speller)."""
+    def ok(name):
+        app.wp_stop_recording(name)
+        refresh_all(app)
+    n = len(app.hmi.wp_tours) + 1
+    return text_speller(app, "Menu_NAV_WP_TOUR_NAME", "TOUR %d" % n, ok)
+
+
+def wp_load_list(app):
+    """Menu_NAV_WP_LOAD_TOUR_LIST: the saved waypoint tours."""
+    tours = app.hmi.wp_tours
+    return single_list(app, "Menu_NAV_WP_LOAD_TOUR_LIST", None, [t["name"] for t in tours],
+                       lambda r: wp_tour_detail(app, r))
+
+
+def wp_tour_detail(app, k):
+    """Menu_NAV_WP_LOAD_TOUR_DETAIL: a tour (its waypoints) with Next /
+    Previous / Select (to the start choice)."""
+    tours = app.hmi.wp_tours
+    cur = [k]
+
+    def texts():
+        t = tours[cur[0]]
+        pts = t["points"]
+        name = lambda q: app.hmi_place_name(q["lon"], q["lat"]).split(" (")[0]
+        return {"Text_1": "%s\n%d\n%s\n%s" % (t["name"], len(pts), name(pts[0]), name(pts[-1]))}
+
+    def states():
+        return {"Button_Prev_1": "normal" if cur[0] > 0 else "disabled",
+                "Button_Next_1": "normal" if cur[0] < len(tours) - 1 else "disabled"}
+
+    def step(d):
+        cur[0] = max(0, min(len(tours) - 1, cur[0] + d))
+        p.set_content(texts(), states())
+
+    def select():
+        app.wp_tour = tours[cur[0]]
+        app.hmi_close_all()
+        wp_start_tour(app)
+    p = FwPanel(app, "Menu_NAV_WP_LOAD_TOUR_DETAIL", handlers={
+        "Button_Prev_1": lambda: step(-1), "Button_Next_1": lambda: step(1), "Button_Select_1": select},
+        texts=texts(), states=states())
+    return p
+
+
+def wp_start_tour(app):
+    """Menu_NAV_WP_START_TOUR_MAIN "Start from which waypoint tour?": from
+    the first, from the closest, turned around, or a chosen waypoint."""
+    t = app.wp_tour
+    if t is None:
+        return None
+    return FwPanel(app, "Menu_NAV_WP_START_TOUR_MAIN", handlers={
+        "Button_22_1": lambda: app.wp_start_guidance(t, 0, 1),
+        "Button_11_1": lambda: app.wp_start_guidance(t, app.wp_closest(t), 1),
+        "Button_12_1": lambda: app.wp_start_guidance(t, len(t["points"]) - 1, -1),
+        "Button_21_1": lambda: wp_select(app, t)},
+        texts={"Text_1": "%s\n%d" % (t["name"], len(t["points"]))})
+
+
+def wp_select(app, t):
+    """Menu_NAV_WP_SEL_NEXT_WP: pick the next waypoint."""
+    if t is None:
+        return None
+    rows = ["%d  %s" % (i + 1, app.hmi_place_name(q["lon"], q["lat"]).split(" (")[0])
+            for i, q in enumerate(t["points"])]
+    return single_list(app, "Menu_NAV_WP_SEL_NEXT_WP", None, rows,
+                       lambda r: app.wp_start_guidance(t, r, getattr(app, "wp_step", 1)))
+
+
+def wp_memory(app):
+    """Menu_NAV_WP_TOUR_MEM_MANAGE_MAIN-like: the tours, a row asks to
+    delete it (Overlay_PO_NAV_WP_TOUR_DELETE_CONFIRM)."""
+    tours = app.hmi.wp_tours
+
+    def pick(r):
+        t = tours[r]
+
+        def ok():
+            tours.remove(t)
+            if app.wp_tour is t:
+                app.wp_tour = None
+            app.hmi.save()
+            lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=[x["name"] for x in tours])})
+        pop = popup(app, "Overlay_PO_NAV_WP_TOUR_DELETE_CONFIRM", {"Button1_1": ok})
+        pop.set_content({"Text_1": t["name"]})
+    lst = single_list(app, "Menu_NAV_WP_TOUR_MODIFY_LIST", None, [t["name"] for t in tours], pick)
+    return lst
