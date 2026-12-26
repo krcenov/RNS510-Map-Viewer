@@ -6,7 +6,9 @@ menus are the fallback.
 
 Details: wiki Map Viewer Tool."""
 
+import math
 import os
+import re
 import threading
 import time
 import tkinter as tk
@@ -53,6 +55,31 @@ class FwHmi:
 
     def row_template(self):
         return self.templates(ROW_TEMPLATE_SCREEN)
+
+    def text(self, idx, *args):
+        """Firmware text `idx` with %1, %2 ... replaced by `args`."""
+        if not hasattr(self, "_texts"):
+            self._texts = self.fw.texts()
+        t = self._texts[idx] if 0 <= idx < len(self._texts) else ""
+        for i in range(len(args), 0, -1):          # %10 before %1
+            t = t.replace("%%%d" % i, str(args[i - 1]))
+        return t
+
+    def rule_text(self, screen, nargs, k=0, need=None):
+        """The k-th text a screen's Rules class formats that takes exactly
+        %1..%nargs (and contains `need`, if given), or None."""
+        if not hasattr(self, "_texts"):
+            self._texts = self.fw.texts()
+        cache = self.__dict__.setdefault("_rule_ids", {})
+        if screen not in cache:
+            cache[screen] = self.fw.rule_text_ids(screen)
+        hits = []
+        for i in cache[screen]:
+            t = self._texts[i] if 0 <= i < len(self._texts) else ""
+            n = len(set(re.findall(r"%(\d+)", t)))
+            if n == nargs and all("%%%d" % j in t for j in range(1, nargs + 1)) and (need is None or need in t):
+                hits.append(i)
+        return hits[k] if k < len(hits) else None
 
 
 def start_loading(app, path=None, skin=DEFAULT_DAY_SKIN):
@@ -228,9 +255,17 @@ class FwOverlay(_Dispatch):
             sw, sh = max(1, int(round(w * sx))), max(1, int(round(h * sy)))
             items.append((img.crop((x, y, x + w, y + h)).resize((sw, sh), Image.LANCZOS),
                           int(round(x * sx)), int(round(y * sy)), sw, sh))
-        if self.extra:
-            items.extend(self.extra(cw, ch))
-        cv.set_screen_overlay(id(self), items)
+        self._region_items = items
+        cv.set_screen_overlay(id(self), items + (self.extra(cw, ch) if self.extra else []))
+
+    def refresh_extra(self):
+        """Redraw only the extra quads (a moving crosshair), reusing the
+        rendered screen regions."""
+        if not (self._alive and self._shown) or not hasattr(self, "_region_items"):
+            return self.refresh()
+        cv = self.app.canvas
+        cw, ch = max(cv.winfo_width(), 1), max(cv.winfo_height(), 1)
+        cv.set_screen_overlay(id(self), self._region_items + (self.extra(cw, ch) if self.extra else []))
 
     def canvas_hit(self, cx, cy):
         """A click at canvas pixel (cx, cy): dispatch it if it falls on one
@@ -257,6 +292,17 @@ class FwOverlay(_Dispatch):
             self.app.hmi_widgets.remove(self)
         for fn in getattr(self, "_on_destroy", []):
             fn()
+        # The screen now on top shows the current state (NAV main after the
+        # route changed in a sub-screen, the tour plan after a delete ...).
+        top = next((w for w in reversed(self.app.hmi_widgets)
+                    if isinstance(w, FwOverlay) and w.winfo_exists() and not getattr(w, "is_map_bar", False)),
+                   None)
+        fn = getattr(top, "refresh_state", None)
+        if fn is not None:
+            try:
+                fn()
+            except Exception:
+                pass
 
 
 class FwPanel(FwOverlay):
@@ -351,16 +397,55 @@ def _label_of(tree, button):
 
 # --------------------------------------------------------------------- NAV
 
+def nav_screen(app):
+    """The NAV main screen for the route state: Menu_NAV_MAIN_<GUIDANCE|
+    NOGUIDANCE>_<SINGLEDESTMODE|TOURMODE> (guidance running or not; tour
+    mode with stopovers)."""
+    guid = "GUIDANCE" if (app.hmi.guidance and app.hmi.destination) else "NOGUIDANCE"
+    mode = "TOURMODE" if (app.hmi.stopovers and app.hmi.destination) else "SINGLEDESTMODE"
+    return "Menu_NAV_MAIN_%s_%s" % (guid, mode)
+
+
+def tour_text(app, screen):
+    """Text_2 of a tour-mode NAV main screen: the screen's own "Tour: %1 /
+    Destination: %2 / Next stopover destination: %3" text (Rules)."""
+    fwh = app.hmi_fw
+    d, stops = app.hmi.destination, app.hmi.stopovers
+    idx = fwh.rule_text(screen, 3)
+    if idx is None:
+        return T(1048, d["name"])
+    return fwh.text(idx, "—", d["name"], stops[0]["name"] if stops else "—")
+
+
 def nav_main(app):
-    """Menu_NAV_MAIN_NOGUIDANCE_SINGLEDESTMODE."""
+    """The NAV main screen (nav_screen): Start / Stop guidance, the tour
+    text (tap it: the tour plan), memory, route, extras."""
     def texts():
         d = app.hmi.destination
         lon, lat = app.hmi_view_center()
-        return {"Text_2": T(1048, d["name"]) if d else T(1048, "—"), "Text_3": app.hmi_place_name(lon, lat)}
+        if p.screen.endswith("TOURMODE"):
+            t2 = tour_text(app, p.screen)
+        else:
+            t2 = T(1048, d["name"]) if d else T(1048, "—")
+        return {"Text_2": t2, "Text_3": app.hmi_place_name(lon, lat)}
 
     def refresh():
+        name = nav_screen(app)
+        if name != p.screen:
+            p.screen, p.tree = name, app.hmi_fw.screens[name]
         p.set_content(texts(), {"Button_6": "normal" if app.hmi.destination else "disabled",
-                           "Button_Save_1": "normal" if app.hmi.destination else "disabled"})
+                                "Button_Save_1": "normal" if app.hmi.destination else "disabled"})
+
+    def start_stop():
+        if p.screen.startswith("Menu_NAV_MAIN_GUIDANCE"):
+            app.hmi_stop_guidance()
+            refresh()
+        else:
+            app.hmi_start_guidance()
+
+    def text_area():
+        if p.screen.endswith("TOURMODE"):
+            tour_plan(app)
 
     def save():
         if app.hmi.destination:
@@ -376,13 +461,131 @@ def nav_main(app):
         pushup(app, [(T(817), lambda: curr_pos(app), True), (T(846), lambda: home(app), True),
                      (T(2716), lambda: route_options(app), True)])
 
-    p = FwPanel(app, "Menu_NAV_MAIN_NOGUIDANCE_SINGLEDESTMODE", handlers={
+    p = FwPanel(app, nav_screen(app), handlers={
         "Button_1": lambda: dest_input(app), "Button_2": memory, "Button_4": lambda: route_options(app),
-        "Button_5": extras, "Button_6": lambda: app.hmi_go_to_destination(app.hmi.destination),
+        "Button_5": extras, "Button_6": start_stop, "Text_Area_BTNField_1": text_area,
         "Button_Act_Pos_1": lambda: curr_pos(app), "Button_Route_Opt_1": lambda: route_options(app),
-        "Button_Save_1": save}, texts=texts())
+        "Button_Save_1": save})
     p.refresh_state = refresh
     refresh()
+    return p
+
+
+# ---------------------------------------------------------------- tour plan
+
+def tour_plan(app):
+    """Menu_NAV_TP_MAIN "Tour plan": the starting point (current position),
+    the stopovers and the destination; a row opens its details."""
+    fwh = app.hmi_fw
+    title_idx = fwh.rule_text("Menu_NAV_TP_MAIN", 1)
+
+    def rows():
+        lon, lat = app.hmi_view_center()
+        return [app.hmi_place_name(lon, lat).split(" (")[0]] + [e["name"] for e in app.hmi.tour()]
+
+    def reload():
+        if not p.winfo_exists():
+            return
+        if not app.hmi.destination:
+            p.destroy()
+            return
+        p.set_content(lists={"List_1": dict(p.lists["List_1"], rows=rows())})
+    p = single_list(app, "Menu_NAV_TP_MAIN", fwh.text(title_idx, "—") if title_idx is not None else None,
+                    rows(), lambda r: tour_detail(app, r, reload))
+    p.refresh_state = reload
+    return p
+
+
+def tour_detail(app, k, on_change=None):
+    """Menu_NAV_TP_MAIN_DETAIL for row k of the tour plan (0 = starting
+    point): Prev / Next, show on map, delete (with confirmation), move to
+    another position, new stopover, start guidance. The stopover type
+    (direct / nearby) needs routing and stays greyed out."""
+    fwh = app.hmi_fw
+    screen = "Menu_NAV_TP_MAIN_DETAIL"
+    cur = [k]
+
+    def items():
+        lon, lat = app.hmi_view_center()
+        start = hmi.HmiState.entry(app.hmi_place_name(lon, lat).split(" (")[0], lon, lat)
+        return [start] + app.hmi.tour()
+
+    def body(e):
+        return "%s\n%s  %s" % (e["name"], hmi.format_dms(e["lat"], "N", "S"), hmi.format_dms(e["lon"], "E", "W"))
+
+    def texts():
+        its = items()
+        i = cur[0]
+        e = its[i]
+        if i == 0:
+            idx = fwh.rule_text(screen, 1, 1)                      # "Tour starting point:\n%1"
+            return {"Text_2": fwh.text(idx, body(e)) if idx is not None else body(e)}
+        if i == len(its) - 1:
+            idx = fwh.rule_text(screen, 1, 0)                      # "Destination:\n%1"
+            return {"Text_2": fwh.text(idx, body(e)) if idx is not None else body(e)}
+        idx = fwh.rule_text(screen, 2, 0)                          # "Stopover destination %1 (direct):\n%2"
+        return {"Text_2": fwh.text(idx, i, body(e)) if idx is not None else body(e)}
+
+    def states():
+        n = len(items())
+        st = {"PrevBtn_1": "normal" if cur[0] > 0 else "disabled",
+              "NextBtn_1": "normal" if cur[0] < n - 1 else "disabled", "Type_1": "disabled"}
+        for b in ("Delete_1", "Move_1"):
+            st[b] = "disabled" if cur[0] == 0 else "normal"
+        st["Move_1"] = "disabled" if cur[0] == 0 or n < 3 else "normal"
+        return st
+
+    def update():
+        if not app.hmi.destination:
+            p.destroy()
+        else:
+            cur[0] = max(0, min(cur[0], len(items()) - 1))
+            p.set_content(texts(), states())
+        if on_change:
+            on_change()
+
+    def step(d):
+        cur[0] = max(0, min(len(items()) - 1, cur[0] + d))
+        p.set_content(texts(), states())
+
+    def delete():
+        e = items()[cur[0]]
+
+        def ok():
+            tour = app.hmi.tour()
+            del tour[cur[0] - 1]
+            app.hmi.set_tour(tour)
+            app._redraw()
+            update()
+        pop = popup(app, "Overlay_PO_NAV_TP_INTDEST_DELETE_CONFIRM", {"Button1_1": ok})
+        idx = fwh.rule_text("Overlay_PO_NAV_TP_INTDEST_DELETE_CONFIRM", 1)
+        pop.set_content({"Text_1": fwh.text(idx, e["name"]) if idx is not None else e["name"]})
+
+    def move():
+        tour = app.hmi.tour()
+        src = cur[0] - 1
+
+        def pick(r):
+            e = tour.pop(src)
+            tour.insert(r, e)
+            app.hmi.set_tour(tour)
+            cur[0] = r + 1
+            sel.destroy()
+            app._redraw()
+            update()
+        sel = single_list(app, "Menu_NAV_TP_INTDEST_MOVE_SEL", None, [e["name"] for e in tour], pick)
+
+    def show():
+        e = items()[cur[0]]
+        preview_map(app, "Menu_NAV_TOURPLAN_INFO_MAP", e, e["name"])
+
+    def start():
+        app.hmi_start_guidance()
+    p = FwPanel(app, screen, handlers={
+        "PrevBtn_1": lambda: step(-1), "NextBtn_1": lambda: step(1), "Delete_1": delete, "Move_1": move,
+        "Map_1": show, "New_1": lambda: dest_input(app), "Start_1": start},
+        texts=texts(), states=states())
+    p.refresh_state = update
     return p
 
 
@@ -565,7 +768,9 @@ def route_options(app):
 
 def map_gps(app, on_ok, title=None):
     """Menu_NAV_DEST_INPUT_MAP_GPS_MAIN over the live map, with a crosshair;
-    drag the map to place it."""
+    drag the map to place it, or (the viewer's "Map/GPS joystick" option)
+    hold the crosshair away from the centre to scroll, as the unit's WMap
+    MAPType 1 does (App._joy_*)."""
     regions = [(0, 0, 800, 75), (10, 75, 100, 80), (10, 315, 100, 160), (700, 75, 100, 400)]
     tree = app.hmi_fw.screens["Menu_NAV_DEST_INPUT_MAP_GPS_MAIN"]
     title_lab = _label_of(tree, "Title_2")
@@ -599,11 +804,13 @@ def map_gps(app, on_ok, title=None):
         "OK_Button_1": ok, "Save_Button_1": save, "GPS_Button_1": gps,
         "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1), "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
         "RocketZoom_Button_1": app.hmi_overview}, texts=texts,
-        extra=lambda cw, ch: _crosshair(app, getattr(app, "_drag_start", None) is not None))
+        extra=lambda cw, ch: _crosshair(app, getattr(app, "_drag_start", None) is not None
+                                        or getattr(app, "_joy", None) is not None))
     # This screen's map has its own centre point (400, 265): the crosshair
     # sits there while it is open.
     app.set_map_focus(MAP_GPS_SCREEN)
-    ov._on_destroy = [lambda: app.set_map_focus(MAP_SCREEN)]
+    app._map_gps_overlay = ov
+    ov._on_destroy = [lambda: app.set_map_focus(MAP_SCREEN), lambda: setattr(app, "_map_gps_overlay", None)]
     ov.refresh()
     last = [None, False]
 
@@ -611,7 +818,7 @@ def map_gps(app, on_ok, title=None):
         if not ov.winfo_exists():
             return
         t = pos_text()
-        dragging = getattr(app, "_drag_start", None) is not None
+        dragging = getattr(app, "_drag_start", None) is not None or getattr(app, "_joy", None) is not None
         if t != last[0]:
             last[0] = t
             ov.set_content({"Text_1": t})
@@ -626,7 +833,8 @@ def map_gps(app, on_ok, title=None):
 def _crosshair(app, pressed=False):
     """The Map/GPS graticule at the map's centre point (one GL quad): the
     skin image its WMap names (GraticuleAppearanceUp, or ...Pressed while
-    the map is dragged), scaled with the screen."""
+    the map is dragged), scaled with the screen; moved by the joystick
+    offset while it is held."""
     node = hfw.find_node(app.hmi_fw.screens[MAP_GPS_SCREEN], "Map_1") or {}
     img = app.hmi_fw.skin.image(node.get("GraticuleAppearancePressed" if pressed else "GraticuleAppearanceUp",
                                          11006 if pressed else 11007))
@@ -636,8 +844,37 @@ def _crosshair(app, pressed=False):
     sx, sy = max(cv.winfo_width(), 1) / 800.0, max(cv.winfo_height(), 1) / 480.0
     w, h = max(1, int(round(img.width * sx))), max(1, int(round(img.height * sy)))
     fx, fy = app.map_focus_px()
-    return [(img.convert("RGBA").resize((w, h), Image.LANCZOS), int(round(fx - w / 2.0)), int(round(fy - h / 2.0)),
-             w, h)]
+    joy = getattr(app, "_joy", None)
+    if joy:
+        fx += joy["off"][0] * sx
+        fy += joy["off"][1] * sy
+    key = (id(img), w, h)
+    cache = app.__dict__.setdefault("_crosshair_cache", {})
+    if key not in cache:
+        cache.clear()
+        cache[key] = img.convert("RGBA").resize((w, h), Image.LANCZOS)
+    return [(cache[key], int(round(fx - w / 2.0)), int(round(fy - h / 2.0)), w, h)]
+
+
+def joystick_spec(app, screen):
+    """The joystick of a WMap with MAPType 1 (Map/GPS), from its properties
+    and WMap$MouseInputHandler: a press on the graticule ("size", its image)
+    moves it with the finger up to "max" (MaxRange) from the centre point;
+    while it is outside the "neutral" box (Neutral) the map scrolls at
+    "speed" (SpeedFactorX/Y, taken as screen pixels per second); released,
+    it returns to the centre after "timeout" ms (TimeoutCenter). All in
+    800x480 screen pixels. None for any other map."""
+    n = map_node(app, screen)
+    if n.get("MAPType") != 1:
+        return None
+
+    def pair(v):
+        return (v[0], v[1]) if isinstance(v, list) and len(v) >= 2 else (0, 0)
+    img = app.hmi_fw.skin.image(n.get("GraticuleAppearanceUp", 11007))
+    return {"max": pair(n.get("MaxRange")), "neutral": pair(n.get("Neutral")),
+            "speed": (n.get("SpeedFactorX", 0), n.get("SpeedFactorY", 0)),
+            "size": (img.width, img.height) if img is not None else (0, 0),
+            "timeout": n.get("TimeoutCenter", 10)}
 
 
 # --------------------------------------------------------------------- POI
@@ -884,14 +1121,32 @@ def map_clicked(app, cx, cy):
     open their options screen (one), Menu_MAP_SEL_OBJECT (several) or
     Overlay_PO_MAP_CLICKED_NO_OBJECTS (none)."""
     objs = app.hmi_map_objects(cx, cy)
-    if not objs:
-        return popup(app, "Overlay_PO_MAP_CLICKED_NO_OBJECTS")
-    if len(objs) == 1:
-        return object_options(app, objs[0])
+    state = {"cancelled": False}
 
-    def pick(r):
-        object_options(app, objs[r])
-    return single_list(app, "Menu_MAP_SEL_OBJECT", None, [o["name"] for o in objs], pick)
+    def cancel():
+        state["cancelled"] = True
+        popup(app, "Overlay_PO_MAP_CLICKED_CANCELLED")
+    # Overlay_PO_MAP_CLICKED_WAIT ("Collecting information ...", Cancel)
+    # stays up until the search has finished (SystemEvent_MAP_CLICKED_
+    # SEARCH_FINISHED); the viewer's search is instant, so it shows briefly.
+    wait = popup(app, "Overlay_PO_MAP_CLICKED_WAIT", {"Button1_1": cancel})
+
+    def finished():
+        if state["cancelled"] or not wait.winfo_exists():
+            return
+        wait.destroy()
+        if not objs:
+            popup(app, "Overlay_PO_MAP_CLICKED_NO_OBJECTS")
+        elif len(objs) == 1:
+            object_options(app, objs[0])
+        else:
+            single_list(app, "Menu_MAP_SEL_OBJECT", None, [o["name"] for o in objs],
+                        lambda r: object_options(app, objs[r]))
+    app.root.after(MAP_CLICK_WAIT_MS, finished)
+    return wait
+
+
+MAP_CLICK_WAIT_MS = 350   # how long the "Collecting information" pop-up shows
 
 
 def popup(app, screen, handlers=None):
@@ -949,7 +1204,27 @@ def object_options(app, o):
                     texts={"Text_2": "%s\n\n%s" % (o["name"], _object_text(app, o))},
                     states={"PrevBtn_1": "disabled", "NextBtn_1": "disabled"})
         return p
-    screen = "Menu_MAP_OBJECT_OPTIONS_%s_NOGUIDANCE" % ("FAV" if o["type"] == "fav" else "POI")
+    kind = "FAV" if o["type"] == "fav" else "POI"
+    if app.hmi.destination:
+        # A route is set: the _TOUR screen, "Stopover" or "As dest.".
+        screen = "Menu_MAP_OBJECT_OPTIONS_%s_TOUR" % kind
+
+        def stopover():
+            p.destroy()
+            app.hmi_add_stopover(entry())
+
+        def as_dest():
+            p.destroy()
+            app.hmi_go_to_destination(entry(), ask=False)
+        idx = app.hmi_fw.rule_text(screen, 1)          # "POI: %1" / "Favourite: %1"
+        full = len(app.hmi.stopovers) >= hmi.STOPOVER_LIMIT
+        p = FwPanel(app, screen, handlers={"ButtonInermDest_1": stopover, "ButtonDestination_1": as_dest,
+                                           "ButtonSave_1": save},
+                    texts={"LabelText_1": app.hmi_fw.text(idx, o["name"]) if idx is not None else o["name"],
+                           "Text_2": _object_text(app, o)},
+                    states={"ButtonDial_1": "disabled", "ButtonInermDest_1": "disabled" if full else "normal"})
+        return p
+    screen = "Menu_MAP_OBJECT_OPTIONS_%s_NOGUIDANCE" % kind
     p = FwPanel(app, screen, handlers={"ButtonGuidance_1": start, "ButtonSave_1": save},
                 texts={"LabelText_1": o["name"], "Text_2": _object_text(app, o)},
                 states={"ButtonDial_1": "disabled"})
@@ -1020,19 +1295,32 @@ class MapBar:
                              texts=self.texts(), hidden=hidden, shown={"Text_Clock_1", "NoGuidance_1"},
                              origin=(0, bar_y))
         self.bar.is_map_bar = True
-        self.north = FwOverlay(app, "Menu_MAP_MAIN", [(700, 5, 100, 80)], handlers={
-            "MapOrientation_Button_1": lambda: app._set_status("Map is north up.")},
+        self.north_tree = copy.deepcopy(app.hmi_fw.screens["Menu_MAP_MAIN"])
+        self.north_icon = compass_image(app)
+        _set_compass(self.north_tree, self.north_icon)
+
+        def toggle():
+            app.hmi_toggle_orientation()
+            self._update_compass()
+        self.north = FwOverlay(app, self.north_tree, [(700, 5, 100, 80)], handlers={
+            "MapOrientation_Button_1": toggle},
             hidden={"CarCenter_Button_1", "Control_LaneGuidance_1", "Text_1"})
         self.north.is_map_bar = True
         self.carc = None
         self._tick()
 
+    def _update_compass(self):
+        icon = compass_image(self.app)
+        if icon != self.north_icon and self.north.winfo_exists():
+            self.north_icon = icon
+            _set_compass(self.north_tree, icon)
+            self.north.refresh()
+
     def _car_centre_button(self):
         """CarCenter_Button_1 under the north button, shown while the map is
         moved away from the current position; it re-centres the map."""
         app = self.app
-        hx, hy = app.home_pan()
-        off = abs(app.pan_x - hx) > 2 or abs(app.pan_y - hy) > 2
+        off = app.map_is_moved()
         if off and self.carc is None:
             def centre():
                 app.hmi_car_centre()
@@ -1071,6 +1359,7 @@ class MapBar:
         if t != {k: self.bar.texts.get(k) for k in t}:
             self.bar.set_content(t)
         self._car_centre_button()
+        self._update_compass()
         self.app.root.after(300, self._tick)
 
     def extras(self):
@@ -1094,6 +1383,29 @@ class MapBar:
             self.carc = None
 
 
+# Menu_MAP_MAINRules: north up shows image 14263; heading up one of 16
+# compass images, 14243 + the first of these limits above the direction of
+# north on the screen (degrees clockwise, Nav_PositionInfo_NorthDirectionValue).
+COMPASS_NORTH_UP = 14263
+COMPASS_FIRST = 14243
+COMPASS_LIMITS = (23, 45, 67, 90, 112, 135, 157, 180, 202, 225, 247, 270, 292, 315, 337, 360)
+
+
+def compass_image(app):
+    """The MapOrientation_Button_1 image for the map's orientation."""
+    if app.hmi.settings.get("north_up", True):
+        return COMPASS_NORTH_UP
+    north = int(app.north_direction()) % 360
+    return COMPASS_FIRST + next((k for k, lim in enumerate(COMPASS_LIMITS) if north < lim), 0)
+
+
+def _set_compass(tree, image):
+    btn = hfw.find_node(tree, "MapOrientation_Button_1") or {}
+    for c in btn.get("children", []):
+        if c.get("name", "").startswith("LabelBitmap"):
+            c["Image"] = image
+
+
 def map_bar_open(app):
     return any(getattr(w, "is_map_bar", False) for w in app.hmi_widgets)
 
@@ -1115,12 +1427,19 @@ def position_map_options(app):
         app.hmi.settings["auto_zoom"] = not app.hmi.settings.get("auto_zoom")
         app.hmi.save()
         p.set_content(states=states())
-    tree = app.hmi_fw.screens["Menu_MAP_POSITIONMAP_OPT"]
+    import copy
+    tree = copy.deepcopy(app.hmi_fw.screens["Menu_MAP_POSITIONMAP_OPT"])
+    _set_compass(tree, compass_image(app))
     title = _label_of(tree, "Title_2")
-    p = FwPanel(app, "Menu_MAP_POSITIONMAP_OPT", handlers={
+
+    def orientation():
+        app.hmi_toggle_orientation()
+        _set_compass(tree, compass_image(app))
+        p.refresh()
+    p = FwPanel(app, tree, handlers={
         "Button_2": topo, "Button_5": auto, "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1),
         "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
-        "MapOrientation_Button_1": lambda: app._set_status("Map is north up.")},
+        "MapOrientation_Button_1": orientation},
         texts={title: T(366) + " - " + T(955)} if title else {}, states=states(),
         hidden={"CarCenter_Button_1", "Text_1"})
     return p

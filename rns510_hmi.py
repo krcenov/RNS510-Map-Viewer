@@ -129,6 +129,7 @@ class HmiState:
         self.last = []
         self.favourites = []
         self.stopovers = []
+        self.guidance = False      # route guidance running (NAV "Start" / "Stop")
         self.settings = dict(self.DEFAULT_SETTINGS)
         self._load()
 
@@ -148,13 +149,14 @@ class HmiState:
         self.last = list(h.get("last") or [])
         self.favourites = list(h.get("favourites") or [])
         self.stopovers = list(h.get("stopovers") or [])
+        self.guidance = bool(h.get("guidance", self.destination is not None))
         self.settings.update(h.get("settings") or {})
 
     def save(self):
         data = self._read_config()
         data["hmi"] = {"home": self.home, "destination": self.destination, "memory": self.memory,
                        "last": self.last, "favourites": self.favourites, "stopovers": self.stopovers,
-                       "settings": self.settings}
+                       "guidance": self.guidance, "settings": self.settings}
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=1)
@@ -167,6 +169,7 @@ class HmiState:
 
     def set_destination(self, entry):
         self.destination = entry
+        self.guidance = True
         self.last = [e for e in self.last if (e["lon"], e["lat"]) != (entry["lon"], entry["lat"])]
         self.last.insert(0, entry)
         del self.last[LAST_DEST_LIMIT:]
@@ -182,6 +185,19 @@ class HmiState:
             self.memory.append(entry)
             self.memory.sort(key=lambda e: e["name"].upper())
             self.save()
+
+    def tour(self):
+        """Stopovers in order, then the destination."""
+        return list(self.stopovers) + ([self.destination] if self.destination else [])
+
+    def set_tour(self, entries):
+        """Store a reordered / shortened tour: the last entry becomes the
+        destination, the others the stopovers."""
+        self.stopovers = list(entries[:-1])
+        self.destination = entries[-1] if entries else None
+        if not entries:
+            self.guidance = False
+        self.save()
 
     def list_named(self, which):
         return {"memory": self.memory, "last": self.last, "fav": self.favourites}[which]

@@ -117,7 +117,12 @@ class Node:
         return d
 
 
+_GEOMETRY = ("java/awt/Point", "java/awt/Dimension", "java/awt/Rectangle")
+
+
 def _plain(v):
+    if isinstance(v, Node) and v.cls in _GEOMETRY:
+        return [_plain(x) for x in v.init]   # x, y[, w, h]
     if isinstance(v, Node):
         return v.init[0] if v.init and not isinstance(v.init[0], Node) else v.cls.rsplit("/", 1)[-1]
     if isinstance(v, list):
@@ -493,6 +498,37 @@ class HmiFirmware:
             elif section == "TrafficInfo" and len(line) >= 4:
                 out["traffic"].append(tuple(int(x) for x in line[:4]))
         return out
+
+    def map_config(self, which="day"):
+        """map/mapconfig_<day|night>.xml (Java preferences): {setting path
+        under Map/MapConfig, e.g. "RoadNetwork/Design/Class0/Linecolor":
+        "#rrggbb"}; {} if the file is missing."""
+        import xml.etree.ElementTree as ET
+        path = "map/mapconfig_%s.xml" % which
+        if path not in self.files():
+            return {}
+        out = {}
+
+        def walk(node, parts):
+            for e in node.findall("map/entry"):
+                v = e.get("value") or ""
+                if e.get("key") == "CurrentValue" and v.lower().startswith("0x") and len(v) == 10:
+                    out["/".join(parts[2:])] = "#" + v[4:].lower()   # 0xAARRGGBB
+            for c in node.findall("node"):
+                walk(c, parts + [c.get("name")])
+        root = ET.fromstring(self.file(path)).find("root")
+        if root is not None:
+            walk(root, [])
+        return out
+
+    def rule_text_ids(self, screen):
+        """Text indexes a screen's Rules class formats into its widgets (the
+        numeric strings of its constant pool, in order)."""
+        data = self.zip_entry("vdo/rns/ui/%sRules.class" % screen)
+        if not data:
+            return []
+        cp, _ = parse_class(data)
+        return [int(e[1]) for e in cp if e and e[0] == "U" and e[1].isdigit()]
 
     def static_int_arrays(self, cls_name):
         """The int[] arrays a plugin class's <clinit> builds, in order."""
@@ -909,7 +945,12 @@ class HmiSkin:
             if isinstance(img_id, int) and img_id != -1:
                 im = self.scaled(img_id, w, h)
                 if im is not None:
-                    if im.size != (w, h) and img_id >= 0:
+                    if im.size != (w, h) and img_id >= 0 and (im.width > w or im.height > h):
+                        # larger than its box: drawn from the box's top-left at
+                        # its own size and clipped to the box (NewImagePainter.
+                        # drawNoTexture, AWT component clip)
+                        img.alpha_composite(im.crop((0, 0, min(w, im.width), min(h, im.height))), (X, Y))
+                    elif im.size != (w, h) and img_id >= 0:
                         # plain images keep their size, centred in the box
                         img.alpha_composite(im, (X + (w - im.width) // 2, Y + (h - im.height) // 2))
                     else:

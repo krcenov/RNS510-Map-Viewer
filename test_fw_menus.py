@@ -95,10 +95,18 @@ class Harness:
         w, h = self.app.canvas.winfo_width(), self.app.canvas.winfo_height()
         return ux * w / 800.0, uy * h / 480.0
 
-    def tap(self, cx, cy):
+    def tap(self, cx, cy, wait=True):
         self.app._on_drag_start(Ev(cx, cy))
         self.app._on_drag_end(Ev(cx, cy))
         self.settle(5)
+        if wait:
+            self.wait_search()
+
+    def wait_search(self):
+        """Let the map-touch "Collecting information" pop-up finish."""
+        end = time.time() + 5
+        while "Overlay_PO_MAP_CLICKED_WAIT" in self.screens() and time.time() < end:
+            self.settle(3)
 
     def top(self):
         w = self.app.hmi_widgets[-1]
@@ -203,7 +211,8 @@ def check_map_tap(t):
             break
     assert single, "no lone POI icon on screen to tap"
     t.tap(single[0], single[1])
-    assert t.screens()[-1] == "Menu_MAP_OBJECT_OPTIONS_POI_NOGUIDANCE", t.screens()
+    # a destination is set: the _TOUR screen (Stopover / As dest.)
+    assert t.screens()[-1] == "Menu_MAP_OBJECT_OPTIONS_POI_TOUR", t.screens()
     assert t.top().texts["LabelText_1"] not in ("POI", None, ""), t.top().texts
     t.press(t.top(), "ButtonSave_1")
     # entries keep 6 decimals (HmiState.entry)
@@ -220,7 +229,7 @@ def check_map_tap(t):
     assert len(rows) == 2, rows
     t.top().handlers["List_1"](0)
     t.settle(5)
-    assert t.screens()[-1] == "Menu_MAP_OBJECT_OPTIONS_FAV_NOGUIDANCE", t.screens()
+    assert t.screens()[-1] == "Menu_MAP_OBJECT_OPTIONS_FAV_TOUR", t.screens()
     app.hmi_close_all()
     t.settle()
 
@@ -275,6 +284,7 @@ def check_threshold_and_tmc(t):
     assert (app.pan_x, app.pan_y) == pan0, "the map must not move inside DragDetectionThreshold"
     app._on_drag_end(Ev(empty[0] + thr_px - 2, empty[1]))
     t.settle(5)
+    t.wait_search()
     assert t.screens()[-1] == "Overlay_PO_MAP_CLICKED_NO_OBJECTS", t.screens()
     app.hmi_widgets[-1].destroy()
     # past it: a drag, no tap
@@ -398,6 +408,243 @@ def check_spellers(t):
     log("spellers: house number 12 + 2 -> 122; GPS latitude round-trips -- OK")
 
 
+def check_palettes(t):
+    """Day / Night map colours come from the firmware's mapconfig XMLs."""
+    app = t.app
+    day = app.hmi_fw.fw.map_config("day")
+    night = app.hmi_fw.fw.map_config("night")
+    assert viewer.PALETTE_REV >= 1, "the firmware palettes were loaded"
+    assert viewer.PALETTES["Day"]["BG_COLOR"] == day["Feature/Background/Areacolor"]
+    assert viewer.PALETTES["Night"]["BG_COLOR"] == night["Feature/Background/Areacolor"]
+    assert viewer.PALETTES["Day"]["HIGHWAY_BORDER_COLOR"] == day["RoadNetwork/Design/Class0/Outlinecolor"]
+    assert viewer.PALETTES["Night"]["ROAD_LABEL_COLOR"] == night["Labeling/Colors/Label_custom_12"]
+    log("palettes: Day / Night read from mapconfig_day/night.xml (%d / %d settings) -- OK" % (len(day), len(night)))
+
+
+def check_wait_popup(t):
+    app = t.app
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+    W, H = app.canvas.winfo_width(), app.canvas.winfo_height()
+    empty = next((x, y) for y in range(int(H * 0.25), int(H * 0.7), 9) for x in range(int(W * 0.1), int(W * 0.6), 9)
+                 if not app.hmi_map_objects(x, y))
+    t.tap(*empty, wait=False)
+    assert t.screens()[-1] == "Overlay_PO_MAP_CLICKED_WAIT", t.screens()
+    t.wait_search()
+    assert t.screens()[-1] == "Overlay_PO_MAP_CLICKED_NO_OBJECTS", t.screens()
+    app.hmi_close_all()
+    # Cancel while it waits: "cancelled", and no result afterwards
+    t.tap(*empty, wait=False)
+    t.press(app.hmi_widgets[-1], "Button1_1")
+    assert t.screens()[-1] == "Overlay_PO_MAP_CLICKED_CANCELLED", t.screens()
+    t.settle(30)
+    assert "Overlay_PO_MAP_CLICKED_NO_OBJECTS" not in t.screens(), t.screens()
+    app.hmi_close_all()
+    log("map touch: 'Collecting information' pop-up first, then the result; Cancel -> cancelled -- OK")
+
+
+def check_nav_screens(t):
+    """NAV main variants (guidance / tour), the tour plan, its details."""
+    app = t.app
+    app.hmi_close_all()
+    lon, lat = SOFIA
+    app.hmi.destination, app.hmi.stopovers, app.hmi.guidance = None, [], False
+    p = fwm.nav_main(app)
+    t.settle()
+    assert p.screen == "Menu_NAV_MAIN_NOGUIDANCE_SINGLEDESTMODE", p.screen
+    dest = hmi.HmiState.entry("TOUR DEST", lon + 0.01, lat)
+    app.hmi_go_to_destination(dest, ask=False)
+    t.settle()
+    assert app.hmi.guidance
+    p = fwm.nav_main(app)
+    t.settle()
+    assert p.screen == "Menu_NAV_MAIN_GUIDANCE_SINGLEDESTMODE", p.screen
+    t.press(p, "Button_6")                       # Stop
+    assert not app.hmi.guidance and p.screen == "Menu_NAV_MAIN_NOGUIDANCE_SINGLEDESTMODE", p.screen
+    t.press(p, "Button_6")                       # Start: guidance, back to the map
+    assert app.hmi.guidance and not app.hmi_widgets or all(getattr(w, "is_map_bar", False)
+                                                              for w in app.hmi_widgets), t.screens()
+    # a stopover -> tour mode, with the tour text
+    app.hmi_add_stopover(hmi.HmiState.entry("STOP ONE", lon + 0.005, lat))
+    app.hmi_add_stopover(hmi.HmiState.entry("STOP TWO", lon + 0.007, lat))
+    t.settle()
+    p = fwm.nav_main(app)
+    t.settle()
+    assert p.screen == "Menu_NAV_MAIN_GUIDANCE_TOURMODE", p.screen
+    assert "TOUR DEST" in p.texts["Text_2"] and "STOP ONE" in p.texts["Text_2"], p.texts["Text_2"]
+    t.press(p, "Text_Area_BTNField_1")
+    tp = t.top()
+    assert tp.screen == "Menu_NAV_TP_MAIN", tp.screen
+    rows = tp.lists["List_1"]["rows"]
+    assert rows[1:] == ["STOP ONE", "STOP TWO", "TOUR DEST"], rows
+    # details of STOP TWO: move it first, then delete it
+    tp.handlers["List_1"](2)
+    t.settle(5)
+    det = t.top()
+    assert det.screen == "Menu_NAV_TP_MAIN_DETAIL" and "STOP TWO" in det.texts["Text_2"], det.texts
+    t.press(det, "Move_1")
+    t.top().handlers["List_1"](0)
+    t.settle(5)
+    assert [e["name"] for e in app.hmi.tour()] == ["STOP TWO", "STOP ONE", "TOUR DEST"], app.hmi.tour()
+    assert "STOP TWO" in det.texts["Text_2"], det.texts
+    t.press(det, "Delete_1")
+    assert t.screens()[-1] == "Overlay_PO_NAV_TP_INTDEST_DELETE_CONFIRM", t.screens()
+    assert "STOP TWO" in t.top().texts["Text_1"]
+    t.press(t.top(), "Button1_1")
+    assert [e["name"] for e in app.hmi.tour()] == ["STOP ONE", "TOUR DEST"], app.hmi.tour()
+    assert tp.lists["List_1"]["rows"][1:] == ["STOP ONE", "TOUR DEST"], tp.lists["List_1"]["rows"]
+    # the map tap options now offer Stopover / As dest.
+    o = {"type": "poi", "name": "X", "lon": lon, "lat": lat, "category": ""}
+    opt = fwm.object_options(app, o)
+    t.settle()
+    assert opt.screen == "Menu_MAP_OBJECT_OPTIONS_POI_TOUR" and opt.texts["LabelText_1"].endswith("X")
+    t.press(opt, "ButtonInermDest_1")
+    assert [e["name"] for e in app.hmi.stopovers] == ["STOP ONE", "X"], app.hmi.stopovers
+    app.hmi.destination, app.hmi.stopovers, app.hmi.guidance = None, [], False
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+    log("NAV: no guidance -> guidance (Start/Stop) -> tour mode text; tour plan rows, move, delete with "
+        "confirmation; Stopover from the map -- OK")
+
+
+def check_joystick(t):
+    app = t.app
+    app._map_bar_hidden = True
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+    spec = fwm.joystick_spec(app, fwm.MAP_GPS_SCREEN)
+    assert spec["max"] == (178, 65) and spec["neutral"] == (172, 59) and spec["speed"] == (300, 400), spec
+    assert spec["size"] == (245, 270) and fwm.joystick_spec(app, fwm.MAP_SCREEN) is None
+    app.joystick_var.set(True)
+    ov = fwm.map_gps(app, lambda e: None)
+    t.settle()
+    fx, fy = app.map_focus_px()
+    pan0 = (app.pan_x, app.pan_y)
+    app._on_drag_start(Ev(fx, fy))
+    assert app._joy is not None, "a press on the graticule grabs it"
+    W = app.canvas.winfo_width()
+    app._on_drag_move(Ev(fx + 300 * W / 800.0, fy))
+    assert app._joy["off"] == [178, 0.0], app._joy["off"]
+    img, x, y, w, h = app.canvas._screen_overlays[id(ov)][-1]
+    assert abs(x + w / 2.0 - (fx + 178 * W / 800.0)) <= 1, "graticule follows the finger up to MaxRange"
+    t0 = time.time()
+    while time.time() - t0 < 0.6:
+        t.root.update()
+        time.sleep(0.02)
+    assert app.pan_x < pan0[0] - 20 and abs(app.pan_y - pan0[1]) < 1e-6, (app.pan_x, pan0)
+    app._on_drag_end(Ev(fx + 300 * W / 800.0, fy))
+    t.settle(10)
+    assert app._joy is None
+    img, x, y, w, h = app.canvas._screen_overlays[id(ov)][-1]
+    assert abs(x + w / 2.0 - fx) <= 1, "graticule back on the centre point after release"
+    # inside the neutral box the map stays (compared by the place under the
+    # centre point: a viewport reload may re-base the pan)
+    t.settle(30)
+    view1 = app.hmi_view_center()
+
+    def same_view():
+        v = app.hmi_view_center()
+        return abs(v[0] - view1[0]) < 1e-7 and abs(v[1] - view1[1]) < 1e-7
+    app._on_drag_start(Ev(fx, fy))
+    app._on_drag_move(Ev(fx + 100 * W / 800.0, fy))
+    t.settle(15)
+    app._on_drag_end(Ev(fx + 100 * W / 800.0, fy))
+    t.settle(5)
+    assert same_view(), (app.hmi_view_center(), view1)
+    # a press off the graticule is a touch: the map does not move
+    ox, oy = t.canvas_xy(200, 150)      # off the graticule, no button there
+    app._on_drag_start(Ev(ox, oy))
+    app._on_drag_move(Ev(ox + 60, oy + 40))
+    assert same_view()
+    app._on_drag_end(Ev(ox + 60, oy + 40))
+    t.settle(5)
+    assert "Overlay_PO_MAP_CLICKED_WAIT" in t.screens(), t.screens()
+    t.wait_search()
+    app.joystick_var.set(False)
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+    log("joystick: firmware MaxRange 178x65 / Neutral 172x59 / speed 300x400; graticule follows, map "
+        "scrolls outside neutral, springs back; off the graticule = touch -- OK")
+
+
+def check_driving(t):
+    app = t.app
+    app._map_bar_hidden = False
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+
+    class K:
+        def __init__(self, keysym):
+            self.keysym, self.widget = keysym, app.canvas
+
+    def hold(keys, secs):
+        for k in keys:
+            app._sim_key_press(K(k))
+        end = time.time() + secs
+        while time.time() < end:
+            t.root.update()
+            time.sleep(0.01)
+        for k in keys:
+            app._sim_key_release(K(k))
+
+    def stop():
+        end = time.time() + 30
+        while (app.car_speed or app._sim_pos is not None) and time.time() < end:
+            hold(["Down"], 0.1) if app.car_speed > 0 else t.settle(3)
+        t.settle()
+
+    lat0, lon0 = app.center_lat, app.center_lon
+    app.car_heading = 0.0
+    hold(["Up"], 1.5)
+    assert app.car_speed > 15, app.car_speed
+    stop()
+    assert app.center_lat > lat0 + 1e-5 and abs(app.center_lon - lon0) < 1e-6, (app.center_lat, lat0)
+    assert near(t.unit_xy(app.center_lon, app.center_lat), (400, 330)), "the map follows the car"
+    car = app.canvas._car
+    assert car is not None and abs(car[2]) < 1e-6, car
+    # steer right: heading changes, the arrow turns with it (north up)
+    hold(["Up", "Right"], 1.0)
+    stop()
+    assert 20 < app.car_heading < 120, app.car_heading
+    assert abs(app.canvas._car[2] - app.car_heading) < 1e-6
+    assert fwm.compass_image(app) == fwm.COMPASS_NORTH_UP
+    # heading up: the map turns so that the heading points up
+    app.hmi_toggle_orientation()
+    t.settle()
+    assert abs(app.map_rotation - (-app.car_heading) % 360) < 1e-6
+    assert abs(app.canvas._car[2] % 360) < 1e-6, "arrow points up heading up"
+    north = (360 - app.car_heading) % 360
+    k = next(i for i, lim in enumerate(fwm.COMPASS_LIMITS) if north < lim)
+    assert fwm.compass_image(app) == fwm.COMPASS_FIRST + k
+    # projection round trip with the map turned
+    lon, lat = app.center_lon + 0.003, app.center_lat - 0.002
+    cx, cy = app._to_canvas(lon, lat)
+    back = app._canvas_to_lonlat(cx, cy)
+    assert abs(back[0] - lon) < 1e-9 and abs(back[1] - lat) < 1e-9, back
+    assert near(t.unit_xy(app.center_lon, app.center_lat), (400, 330))
+    app.hmi_toggle_orientation()
+    t.settle()
+    assert app.map_rotation == 0.0
+    # arriving at the destination ends guidance
+    app.car_heading = 0.0
+    dest = hmi.HmiState.entry("NEAR", app.center_lon, app.center_lat + 0.0006)    # ~67 m north
+    app.hmi.destination, app.hmi.stopovers, app.hmi.guidance = dest, [], True
+    hold(["Up"], 4.0)
+    stop()
+    assert not app.hmi.guidance, "guidance ends on arrival"
+    app.hmi.destination = None
+    app.car_heading = 0.0
+    app.hmi_car_centre()
+    t.settle()
+    log("driving: arrow keys move / steer the car, the map follows; heading up turns the map and the "
+        "compass; arrival ends guidance -- OK")
+
+
 def main():
     if not os.path.exists(fwm.DEFAULT_FIRMWARE) or not os.path.exists(ISO_PATH):
         print("SKIPPED: needs %s and %s" % (fwm.DEFAULT_FIRMWARE, ISO_PATH))
@@ -413,6 +660,11 @@ def main():
     check_map_gps(t)
     check_preview_maps(t)
     check_spellers(t)
+    check_palettes(t)
+    check_wait_popup(t)
+    check_nav_screens(t)
+    check_joystick(t)
+    check_driving(t)
     t.root.destroy()
     log("ALL FIRMWARE MENU TESTS PASSED")
 

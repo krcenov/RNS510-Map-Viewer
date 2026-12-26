@@ -179,6 +179,16 @@ TMC_HIGHLIGHT_COLOR = "#00b8d9"   # highlighted TMC location roads
 TMC_HIGHLIGHT_WIDTH = 5
 DEST_FLAG_COLOR = "#e0201b"       # destination flag pennant
 POSITION_COLOR = "#e8461e"        # current-position ring
+# Driving simulation (arrow keys): acceleration / braking / rolling
+# deceleration in km/h per second, speed limits, steering rate, the tick, how
+# often the map is rebuilt while driving, and the distance that counts as
+# arriving at a stopover or the destination.
+SIM_ACCEL, SIM_BRAKE, SIM_DRAG = 15.0, 30.0, 4.0
+SIM_MAX_KMH, SIM_MAX_REVERSE_KMH = 200.0, -30.0
+SIM_TURN_DEG_S = 60.0
+SIM_TICK_MS = 40
+SIM_REDRAW_MS = 400
+SIM_ARRIVE_M = 40.0
 DEST_FLAG_POLE_COLOR = "#202020"
 TMC_MIN_JUMP_SPAN_DEG = 0.003     # TMC-code search loads at least this much around the stretch
 TMC_MIN_ZOOM_SPAN_M = 600         # ... and zooms to fit it, no closer than this
@@ -740,6 +750,52 @@ PALETTES["Custom"] = {k: (dict(v) if isinstance(v, dict) else v)
 PALETTE_NAMES = ("Day", "Night", "Custom")
 DEFAULT_PALETTE = "Day"
 CURRENT_PALETTE = "Custom"
+# Bumped when Day / Night are re-read from a firmware image, so cached render
+# plans built with the old colours are not reused.
+PALETTE_REV = 0
+
+
+def palette_from_mapconfig(cfg, night=False):
+    """A Day / Night palette from a firmware map/mapconfig_<day|night>.xml
+    ({setting path: "#rrggbb"}, HmiFirmware.map_config()), or None if a
+    setting it needs is missing."""
+    f = lambda name, kind="Areacolor": cfg["Feature/%s/%s" % (name, kind)]
+    road = lambda k: (cfg["RoadNetwork/Design/Class%d/Linecolor" % k],
+                      cfg["RoadNetwork/Design/Class%d/Outlinecolor" % k])
+    lab = lambda k: cfg["Labeling/Colors/Label_custom_%02d" % k]
+    try:
+        pal = _day_night(
+            f("Background"), tuple(road(k) for k in range(5)), f("Ferry", "Linecolor"), f("Ocean"),
+            f("City"), f("Wood"), f("Citypark"), f("Airport"), f("Airportroad", "Linecolor"),
+            f("Hospital"), f("Parkinglot"), f("Industry"), f("Beach"), f("River", "Linecolor"),
+            f("Countryborder", "Linecolor"), f("Railway", "Outlinecolor"),
+            (lab(10), lab(12), lab(13), lab(9)),
+            # The city square is drawn in one colour: the symbol's dark part
+            # on each background (outline by day, fill at night).
+            f("Citysymbol", "Linecolor" if night else "Outlinecolor"))
+        pal.update(ONEWAY_OUTLINE_COLOR=cfg["OneWaySymbols/Outlinecolor"],
+                   ONEWAY_INNER_COLOR=cfg["OneWaySymbols/Innercolor"])
+    except KeyError:
+        return None
+    return pal
+
+
+def load_firmware_palettes(fw):
+    """Replace the Day / Night palettes with the colours of firmware image
+    `fw` (hmi_firmware.HmiFirmware). True if both were read."""
+    global PALETTE_REV
+    new = {}
+    for name in ("Day", "Night"):
+        try:
+            pal = palette_from_mapconfig(fw.map_config(name.lower()), night=(name == "Night"))
+        except Exception:
+            pal = None
+        if pal is None:
+            return False
+        new[name] = pal
+    PALETTES.update(new)
+    PALETTE_REV += 1
+    return True
 
 
 def apply_palette(name):
@@ -4249,6 +4305,12 @@ class MapGLFrame(OpenGLFrame):
         # buttons floating on the map): {key: [(PIL RGBA, x, y, w, h)]}.
         self._screen_overlays = {}
         self._overlay_tex = {}
+        # The car (current position) marker, drawn with the map in no-pan
+        # space: (x, y, angle in degrees clockwise, size factor, rgb) or None.
+        self._car = None
+        # Turn applied on top of the built buffers until the next rebuild
+        # (driving with heading up): (degrees clockwise, pivot x, pivot y).
+        self._preview_rot = None
         # Fixed-screen-position "N" compass badge (reference photos --
         # user's explicit request, every one of them shows this in the
         # same top-right corner) -- built once, lazily, and reused every
@@ -4406,6 +4468,11 @@ class MapGLFrame(OpenGLFrame):
         GL.glMatrixMode(GL.GL_MODELVIEW)
         GL.glLoadIdentity()
         GL.glTranslatef(data.get("pan_x", 0.0), data.get("pan_y", 0.0), 0.0)
+        if self._preview_rot:
+            deg, px, py = self._preview_rot
+            GL.glTranslatef(px, py, 0.0)
+            GL.glRotatef(deg, 0.0, 0.0, 1.0)
+            GL.glTranslatef(-px, -py, 0.0)
         # Zoom preview (see App._on_zoom()/set_zoom_preview()): vertex
         # positions are LINEAR in `scale` (project_point()'s own x/y are
         # each a plain `* scale`), so scaling the already-built buffers by
@@ -4520,6 +4587,7 @@ class MapGLFrame(OpenGLFrame):
             GL.glTexCoord2f(0, 1); GL.glVertex2f(0, h)
             GL.glEnd()
             GL.glDisable(GL.GL_TEXTURE_2D)
+        self._draw_car()
 
     def set_screen_overlay(self, key, items):
         """Show `items` [(PIL RGBA image, x, y, w, h)] fixed on the screen
@@ -4547,6 +4615,40 @@ class MapGLFrame(OpenGLFrame):
         outside the normal Tk-driven sequence, silently produced a blank or
         stale frame)."""
         self._display()
+
+    def set_car(self, car, preview_rot=None, pan=None):
+        """Move the car marker (see _car) and set the preview turn
+        (_preview_rot) and pan, then repaint: one cheap frame while driving."""
+        self._car = car
+        self._preview_rot = preview_rot
+        if pan is not None and self._render_data is not None:
+            self._render_data["pan_x"], self._render_data["pan_y"] = pan
+        self.repaint()
+
+    def _draw_car(self):
+        """The car marker: the head unit's red ring with an arrow pointing
+        the way the car faces."""
+        if self._car is None:
+            return
+        x, y, angle, k, (r, g, b) = self._car
+        GL.glColor3f(r, g, b)
+        GL.glLineWidth(max(2.0, 5 * k))
+        GL.glBegin(GL.GL_LINE_LOOP)
+        for i in range(28):
+            a = 2 * math.pi * i / 28
+            GL.glVertex2f(x + 19 * k * math.cos(a), y + 19 * k * math.sin(a))
+        GL.glEnd()
+        a = math.radians(angle)
+        ca, sa = math.cos(a), math.sin(a)
+
+        def pt(dx, dy):
+            return x + (dx * ca - dy * sa) * k, y + (dx * sa + dy * ca) * k
+        # A notched arrowhead (tip, left wing, notch, right wing): it reads
+        # one way at any angle, unlike a plain triangle.
+        GL.glBegin(GL.GL_TRIANGLES)
+        for dx, dy in ((0, -13), (-8, 9), (0, 4), (0, -13), (0, 4), (8, 9)):
+            GL.glVertex2f(*pt(dx, dy))
+        GL.glEnd()
 
     def set_pan(self, pan_x, pan_y):
         """Cheap pan-only update for App._on_drag_move() -- mutates the
@@ -4791,6 +4893,26 @@ class App:
         # "One-way arrows" checkbox: chevrons along roads that eeu.si lets
         # be driven in one direction only, at the detailed zoom steps.
         self.show_oneway_var = tk.BooleanVar(value=True)
+
+        # "Map/GPS joystick" checkbox: off (default) = the map is dragged in
+        # Map/GPS as everywhere else; on = the unit's joystick there
+        # (fwm.joystick_spec(), _joy_*).
+        self.joystick_var = tk.BooleanVar(value=False)
+        self._joy = None
+        self._joy_click = None
+        # Driving simulation (arrow keys, _sim_*): the car is the current
+        # position (center_lon/lat); heading in degrees clockwise from north,
+        # speed in km/h. Heading up (MapOrientation button) draws the map
+        # turned by map_rotation degrees (clockwise) around the car.
+        self.car_heading = 0.0
+        self.car_speed = 0.0
+        self.map_rotation = 0.0
+        self._sim_keys = set()
+        self._sim_job = None
+        self._sim_redraw_job = None
+        self._sim_last = None
+        self._sim_pos = None       # the car's live [lon, lat] while driving
+        self._follow_car = True    # the map keeps the car on its centre point
 
         # Last-opened-ISO path (this session), read once at startup from
         # VIEWER_CONFIG_PATH -- see that constant's own comment. None if
@@ -5152,6 +5274,16 @@ class App:
             font=("Segoe UI", 9), highlightthickness=0)
         self.show_oneway_cb.pack(side="left", padx=(10, 0))
 
+        # ---- "Map/GPS joystick" checkbox ---- see joystick_var.
+        self._status_divider(data_row)
+        self.joystick_cb = tk.Checkbutton(
+            data_row, text="Map/GPS joystick", variable=self.joystick_var,
+            onvalue=True, offvalue=False,
+            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
+            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
+            font=("Segoe UI", 9), highlightthickness=0)
+        self.joystick_cb.pack(side="left", padx=(10, 0))
+
         # ---- "Palette" dropdown ---- see palette_var.
         self._status_divider(data_row)
         tk.Label(data_row, text="Palette:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
@@ -5347,6 +5479,10 @@ class App:
         # real trackpad/mouse, where a dedicated button has none of that
         # ambiguity.
         self.canvas.bind("<Button-3>", self._on_point_pick)
+        # Driving simulation: the arrow keys drive the car (_sim_key()).
+        for key in ("Up", "Down", "Left", "Right"):
+            self.root.bind_all("<KeyPress-%s>" % key, self._sim_key_press, add="+")
+            self.root.bind_all("<KeyRelease-%s>" % key, self._sim_key_release, add="+")
 
         # --- on-screen dark segmented status bar (photos #3/#4 style:
         # "3D | Navigation | 9:17 am | Extras | 1.5 km"). This tool is
@@ -5851,9 +5987,8 @@ class App:
         """(lon, lat) at the map's centre point (map_focus_px)."""
         if self.center_lon is None:
             return (0.0, 0.0)
-        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
         fx, fy = self.map_focus_px()
-        return canvas_to_lonlat(fx, fy, self.center_lon, self.center_lat, self.scale, self.pan_x, self.pan_y, w, h)
+        return self._canvas_to_lonlat(fx, fy)
 
     def hmi_place_name(self, lon, lat):
         """Name for a point: the smallest eeu.cty place containing it, else
@@ -5937,6 +6072,7 @@ class App:
     def hmi_show_on_map(self, lon, lat):
         """Centre the map on (lon, lat), loading the area if needed."""
         self._update_breadcrumb_coords(lon, lat)
+        self._follow_car = False
         if (self.center_lon is not None and self.features
                 and abs(lon - self.center_lon) < 0.3 and abs(lat - self.center_lat) < 0.3):
             # Close by: pan there and let the viewport check load tiles.
@@ -5959,10 +6095,7 @@ class App:
         cur = self.hmi.destination
         if ask and fwm.available(self) and cur and (cur["lon"], cur["lat"]) != (entry["lon"], entry["lat"]):
             def stopover():
-                self.hmi.add_stopover(hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"]))
-                self.hmi_close_all()
-                self.hmi_show_on_map(entry["lon"], entry["lat"])
-                self._set_status("NAV: stopover %s added." % entry["name"])
+                self.hmi_add_stopover(entry)
             fwm.pushup(self, [(hmi.T(734), lambda: self.hmi_go_to_destination(entry, ask=False), True),
                               (hmi.T(733), stopover, len(self.hmi.stopovers) < hmi.STOPOVER_LIMIT)])
             return
@@ -6004,9 +6137,280 @@ class App:
         """Car centre: back to the point the map was last centred on."""
         if self.center_lon is None:
             return
+        self._follow_car = True
+        if self._sim_pos is not None:
+            self._sim_rebuild()
+            return
         self.pan_x, self.pan_y = self.home_pan()
         self._redraw()
         self._schedule_viewport_check()
+
+    def map_is_moved(self):
+        """True while the map is moved away from the current position (the
+        car-centre button shows): not while it follows a driving car."""
+        if getattr(self, "_follow_car", True) and getattr(self, "_sim_pos", None) is not None:
+            return False
+        hx, hy = self.home_pan()
+        return abs(self.pan_x - hx) > 2 or abs(self.pan_y - hy) > 2
+
+    # ------------------------------------------------- orientation and route
+
+    def _target_rotation(self):
+        """map_rotation for the orientation setting: 0 north up, minus the
+        heading heading up (the way the car faces points up)."""
+        if self.hmi.settings.get("north_up", True):
+            return 0.0
+        return (-self.car_heading) % 360.0
+
+    def north_direction(self):
+        """Direction of north on the screen, degrees clockwise from up
+        (Nav_PositionInfo_NorthDirectionValue)."""
+        return self._target_rotation() % 360.0
+
+    def hmi_toggle_orientation(self):
+        """MapOrientation button: north up <-> heading up. The map turns
+        around the current position, which stays where it is on screen."""
+        self.hmi.settings["north_up"] = not self.hmi.settings.get("north_up", True)
+        self.hmi.save()
+        if self._sim_pos is not None:
+            self._sim_rebuild()
+        else:
+            self.map_rotation = self._target_rotation()
+            if self.center_lon is not None:
+                self._redraw()
+                self._schedule_viewport_check()
+        self._set_status("Map: %s." % ("north up" if self.hmi.settings["north_up"] else "heading up"))
+
+    def hmi_start_guidance(self):
+        """NAV "Start": guidance to the destination (and stopovers); the map
+        shows. The viewer has no route calculation: the flags mark the way."""
+        if not self.hmi.destination:
+            return
+        self.hmi.guidance = True
+        self.hmi.save()
+        self.hmi_close_all()
+        self.hmi_car_centre()
+        self._set_status("NAV: guidance to %s." % self.hmi.destination["name"])
+
+    def hmi_stop_guidance(self):
+        """NAV "Stop": guidance ends; the destination stays for a restart."""
+        self.hmi.guidance = False
+        self.hmi.save()
+        self._set_status("NAV: guidance stopped.")
+
+    def hmi_add_stopover(self, entry):
+        """A stopover before the destination (the tour); without a
+        destination it becomes the destination."""
+        if not self.hmi.destination:
+            return self.hmi_go_to_destination(entry, ask=False)
+        self.hmi.add_stopover(hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"]))
+        self.hmi.guidance = True
+        self.hmi.save()
+        self.hmi_close_all()
+        self.hmi_show_on_map(entry["lon"], entry["lat"])
+        self._set_status("NAV: stopover %s added." % entry["name"])
+
+    def _car_marker(self, x, y, angle=None):
+        """MapGLFrame car marker at no-pan (x, y): arrow along the heading."""
+        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        k = min(w / 800.0, h / 480.0) if w > 1 and h > 1 else 1.0
+        if angle is None:
+            angle = self.car_heading + self.map_rotation
+        return (x, y, angle, k, _hex_to_rgb01(POSITION_COLOR))
+
+    # ------------------------------------------------------- driving simulation
+
+    def _sim_key_press(self, event):
+        """Arrow keys drive the car: Up accelerates, Down brakes and then
+        reverses, Left / Right steer. Not while typing in a text field."""
+        if isinstance(event.widget, (tk.Entry, tk.Text, tk.Spinbox, tk.Listbox, ttk.Entry, ttk.Combobox)):
+            return None
+        if self.center_lon is None:
+            return None
+        self._sim_keys.add(event.keysym)
+        if self._sim_pos is None:
+            self._sim_pos = [self.center_lon, self.center_lat]
+            self._follow_car = not self.map_is_moved()
+        if self._sim_job is None:
+            self._sim_last = time.time()
+            self._sim_job = self.root.after(SIM_TICK_MS, self._sim_tick)
+        return "break"
+
+    def _sim_key_release(self, event):
+        self._sim_keys.discard(event.keysym)
+
+    def _sim_tick(self):
+        """One step of the driving simulation: speed and heading from the
+        held keys, the car moved along the heading, the map following it."""
+        self._sim_job = None
+        if self.center_lon is None or self._sim_pos is None:
+            self._sim_pos = None
+            return
+        now = time.time()
+        dt = max(0.0, min(0.2, now - (self._sim_last or now)))
+        self._sim_last = now
+        keys, v = self._sim_keys, self.car_speed
+        if "Up" in keys:
+            v += (SIM_ACCEL if v >= 0 else SIM_BRAKE) * dt
+        elif "Down" in keys:
+            v -= (SIM_BRAKE if v > 0 else SIM_ACCEL) * dt
+        elif v:
+            v = max(0.0, v - SIM_DRAG * dt) if v > 0 else min(0.0, v + SIM_DRAG * dt)
+        v = max(SIM_MAX_REVERSE_KMH, min(SIM_MAX_KMH, v))
+        self.car_speed = v
+        turn = ("Right" in keys) - ("Left" in keys)
+        if turn:
+            self.car_heading = (self.car_heading + turn * SIM_TURN_DEG_S * dt * (-1 if v < 0 else 1)) % 360.0
+        d = v / 3.6 * dt
+        if d:
+            lon, lat = self._sim_pos
+            hd = math.radians(self.car_heading)
+            lat2 = lat + d * math.cos(hd) / 111320.0
+            lon2 = lon + d * math.sin(hd) / (111320.0 * max(1e-6, math.cos(math.radians(lat))))
+            self._sim_pos = [lon2, lat2]
+            self._sim_arrival()
+        self._sim_frame()
+        if keys or v:
+            self._sim_job = self.root.after(SIM_TICK_MS, self._sim_tick)
+            if now - getattr(self, "_sim_status_t", 0) > 0.5:
+                self._sim_status_t = now
+                self._set_status("Driving: %d km/h, heading %03d°." % (round(v), round(self.car_heading) % 360))
+        else:
+            # Stopped: a last rebuild at the final position.
+            self._sim_rebuild()
+            self._sim_pos = None
+
+    def _sim_frame(self):
+        """Show the car at its live position without rebuilding the map:
+        the marker moves, the map pans after it (when it follows the car)
+        and turns with it heading up, until the next rebuild."""
+        if self._redraw_state is not None:
+            return          # a rebuild is under way: the old buffers stay as they are
+        lon, lat = self._sim_pos
+        x, y = self._to_canvas_nopan(lon, lat)
+        delta = (self._target_rotation() - self.map_rotation + 180.0) % 360.0 - 180.0
+        pan = None
+        if getattr(self, "_follow_car", True):
+            fx, fy = self.map_focus_px()
+            self.pan_x, self.pan_y = pan = (fx - x, fy - y)
+        car = self._car_marker(x, y) if fwm.available(self) else None
+        self.canvas.set_car(car, (delta, x, y) if abs(delta) > 1e-6 else None, pan)
+        if self._sim_redraw_job is None:
+            self._sim_redraw_job = self.root.after(SIM_REDRAW_MS, self._sim_rebuild)
+
+    def _sim_rebuild(self):
+        """Make the car's live position the current position and redraw:
+        the car keeps its place on screen (the map's centre point when it
+        follows), the map turned for the orientation."""
+        if self._sim_redraw_job is not None:
+            try:
+                self.root.after_cancel(self._sim_redraw_job)
+            except tk.TclError:
+                pass
+        self._sim_redraw_job = None
+        if self._sim_pos is None or self.center_lon is None:
+            return
+        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        x, y = self._to_canvas_nopan(*self._sim_pos)
+        self.pan_x += x - w / 2.0
+        self.pan_y += y - h / 2.0
+        self.center_lon, self.center_lat = self._sim_pos
+        self.map_rotation = self._target_rotation()
+        if getattr(self, "_follow_car", True):
+            self.pan_x, self.pan_y = self.home_pan()
+        self._redraw()
+        self._schedule_viewport_check()
+
+    def _sim_arrival(self):
+        """Reaching the next stopover takes it off the tour; reaching the
+        destination ends guidance (SystemEvent_NAV_GUIDANCE_FINISHED)."""
+        if not (self.hmi.guidance and self.hmi.destination):
+            return
+        lon, lat = self._sim_pos
+        target = (self.hmi.stopovers or [self.hmi.destination])[0]
+        if hmi.lonlat_dist_km(lon, lat, target["lon"], target["lat"]) * 1000.0 > SIM_ARRIVE_M:
+            return
+        if self.hmi.stopovers:
+            self.hmi.stopovers.pop(0)
+            self._set_status("NAV: stopover %s reached." % target["name"])
+        else:
+            self.hmi.guidance = False
+            self._set_status("NAV: destination %s reached." % target["name"])
+        self.hmi.save()
+        self._sim_rebuild()
+
+    # ------------------------------------------------------- Map/GPS joystick
+
+    def _joystick_spec(self):
+        if not (self.joystick_var.get() and fwm.available(self)) or self.center_lon is None:
+            return None
+        return fwm.joystick_spec(self, getattr(self, "map_focus_screen", fwm.MAP_SCREEN))
+
+    def _joy_press(self, event, spec):
+        """A press with the joystick on: on the graticule it grabs it (the
+        map scrolls while it is held off centre); elsewhere it is a touch
+        and the map does not move (WMap$MouseInputHandler.mousePressed)."""
+        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        sx, sy = w / 800.0, h / 480.0
+        fx, fy = self.map_focus_px()
+        gw, gh = spec["size"]
+        if abs(event.x - fx) <= gw * sx / 2.0 and abs(event.y - fy) <= gh * sy / 2.0:
+            self._joy = {"start": (event.x, event.y), "off": [0.0, 0.0], "spec": spec, "t": time.time()}
+            self._joy_refresh()
+            self.root.after(SIM_TICK_MS, self._joy_tick)
+        else:
+            self._joy_click = (event.x, event.y)
+
+    def _joy_move(self, event):
+        joy = self._joy
+        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        mx, my = joy["spec"]["max"]
+        dx = (event.x - joy["start"][0]) * 800.0 / w
+        dy = (event.y - joy["start"][1]) * 480.0 / h
+        joy["off"] = [max(-mx, min(mx, dx)), max(-my, min(my, dy))]
+        self._joy_refresh()
+
+    def _joy_tick(self):
+        """While the graticule is held outside the neutral box, scroll the
+        map that way at the WMap's speed factors."""
+        joy = self._joy
+        if joy is None:
+            return
+        now = time.time()
+        dt = min(0.2, now - joy["t"])
+        joy["t"] = now
+        spec = joy["spec"]
+        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        moved = False
+        for axis, size in ((0, w / 800.0), (1, h / 480.0)):
+            off, neutral, mx = joy["off"][axis], spec["neutral"][axis], spec["max"][axis]
+            if abs(off) > neutral:
+                frac = 1.0 if mx <= neutral else min(1.0, (abs(off) - neutral) / float(mx - neutral))
+                step = math.copysign(spec["speed"][axis] * frac * size * dt, off)
+                if axis == 0:
+                    self.pan_x -= step
+                else:
+                    self.pan_y -= step
+                moved = True
+        if moved:
+            self._follow_car = False
+            self.canvas.set_pan(self.pan_x, self.pan_y)
+            self._schedule_viewport_check()
+        self.root.after(SIM_TICK_MS, self._joy_tick)
+
+    def _joy_release(self):
+        """Released: the graticule goes back to the centre (TimeoutCenter)
+        and the map is redrawn where it stopped."""
+        spec = self._joy["spec"]
+        self._joy = None
+        self.root.after(max(1, int(spec.get("timeout") or 1)), self._joy_refresh)
+        self._redraw()
+        self._schedule_viewport_check()
+
+    def _joy_refresh(self):
+        ov = getattr(self, "_map_gps_overlay", None)
+        if ov is not None and ov.winfo_exists():
+            ov.refresh_extra()
 
     def hmi_map_option_changed(self):
         if self.data is not None and self.center_lon is not None:
@@ -6020,6 +6424,11 @@ class App:
 
     def _map_bar_watch(self):
         try:
+            if fwm.available(self) and getattr(self, "_fw_palettes_for", None) is not self.hmi_fw:
+                # The map colours of the firmware just read (mapconfig XMLs).
+                self._fw_palettes_for = self.hmi_fw
+                if load_firmware_palettes(self.hmi_fw.fw) and self.palette_var.get() in ("Day", "Night"):
+                    self._on_palette_changed()
             if fwm.available(self) and self.center_lon is not None:
                 # Keep a map that sits on its centre point there when that
                 # point moves (firmware just read, canvas resized).
@@ -6611,6 +7020,10 @@ class App:
                 messagebox.showerror("Load area failed", str(error))
                 return
             self.center_lon, self.center_lat = lon, lat
+            if self._sim_pos is not None:
+                self._sim_pos = [lon, lat]       # the car is put down here
+            self._follow_car = True
+            self.map_rotation = self._target_rotation()
             self.pan_x, self.pan_y = self.home_pan()
             self.features = result["features"]
             # README §10 "v17 -> v18", user's explicit request: a jump opens
@@ -6701,8 +7114,33 @@ class App:
         if w is None or h is None:
             w = self.canvas.winfo_width()
             h = self.canvas.winfo_height()
-        x, y = project_point(lon, lat, self.center_lon, self.center_lat, self.scale)
+        x, y = self._rotate(*project_point(lon, lat, self.center_lon, self.center_lat, self.scale))
         return w / 2 + x + self.pan_x, h / 2 + y + self.pan_y
+
+    def _rotate(self, x, y, inverse=False):
+        """Offsets from the current position turned by map_rotation degrees
+        (clockwise on screen; heading up). Scalars or numpy arrays."""
+        a = getattr(self, "map_rotation", 0.0)
+        if not a:
+            return x, y
+        r = math.radians(-a if inverse else a)
+        c, s_ = math.cos(r), math.sin(r)
+        return x * c - y * s_, x * s_ + y * c
+
+    def _canvas_to_lonlat(self, cx, cy):
+        """canvas_to_lonlat() for the current view, map rotation included."""
+        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        x, y = self._rotate(cx - w / 2.0 - self.pan_x, cy - h / 2.0 - self.pan_y, inverse=True)
+        return canvas_to_lonlat(x + w / 2.0, y + h / 2.0, self.center_lon, self.center_lat, self.scale,
+                                0.0, 0.0, w, h)
+
+    def _view_bbox(self, w, h):
+        """compute_visible_bbox() for a w x h window around the view; with
+        the map turned, the square around the turn that covers it."""
+        if not getattr(self, "map_rotation", 0.0):
+            return compute_visible_bbox(self.center_lon, self.center_lat, self.scale, self.pan_x, self.pan_y, w, h)
+        d = math.hypot(w, h) + 2 * math.hypot(self.pan_x, self.pan_y)
+        return compute_visible_bbox(self.center_lon, self.center_lat, self.scale, 0.0, 0.0, d, d)
 
     def _to_canvas_nopan_vec(self, lons, lats):
         """Vectorized bulk counterpart to `_to_canvas()`, for the GL vertex-
@@ -6719,6 +7157,7 @@ class App:
         cos_lat = math.cos(math.radians(self.center_lat))
         xs = (lons - self.center_lon) * cos_lat * self.scale
         ys = -(lats - self.center_lat) * self.scale
+        xs, ys = self._rotate(xs, ys)
         return w / 2 + xs, h / 2 + ys
 
     def _to_canvas_nopan(self, lon, lat):
@@ -6731,7 +7170,7 @@ class App:
         detaching from the roads they annotate during a drag."""
         w = self._canvas_w or 1
         h = self._canvas_h or 1
-        x, y = project_point(lon, lat, self.center_lon, self.center_lat, self.scale)
+        x, y = self._rotate(*project_point(lon, lat, self.center_lon, self.center_lat, self.scale))
         return w / 2 + x, h / 2 + y
 
     def _circle_line_verts(self, cx, cy, r, n=16):
@@ -6842,8 +7281,7 @@ class App:
             return None
         mx, my = int(w * AREA_TEX_MARGIN), int(h * AREA_TEX_MARGIN)
         tw, th = w + 2 * mx, h + 2 * my
-        lon_min, lon_max, lat_min, lat_max = compute_visible_bbox(
-            self.center_lon, self.center_lat, self.scale, self.pan_x, self.pan_y, tw, th)
+        lon_min, lon_max, lat_min, lat_max = self._view_bbox(tw, th)
         feats = self.data.fea_features(lon_min, lat_min, lon_max, lat_max,
                                        scale_denominator=self._scale_denominator(w, h))
         if not feats:
@@ -7005,7 +7443,7 @@ class App:
             return None
         w = max(self.canvas.winfo_width(), 50)
         h = max(self.canvas.winfo_height(), 50)
-        return compute_visible_bbox(self.center_lon, self.center_lat, self.scale, self.pan_x, self.pan_y, w, h)
+        return self._view_bbox(w, h)
 
     def _ensure_center_city_included(self, cities):
         """Guard against a known limitation of using raw bbox area as a
@@ -7291,7 +7729,7 @@ class App:
                 self.data is not None and self.data.si_records is not None,
                 self.show_speed_limits_var.get(), self.show_turn_bans_var.get(),
                 self.show_signposts_var.get(), self.show_traffic_signs_var.get(),
-                CURRENT_PALETTE)
+                CURRENT_PALETTE, PALETTE_REV)
 
     def _warm_render_plans(self, features, plan_key):
         """Build and cache the tile render plans (_tile_block_plan()) for a
@@ -8282,19 +8720,13 @@ class App:
         # Current position (the point the map was last centred on): a red
         # ring with a red arrow, as the head unit's map engine draws it (it
         # is not one of the firmware's images).
+        # Drawn as its own GL layer (MapGLFrame.set_car()) so that driving
+        # moves it every frame without a rebuild; the arrow shows the heading.
         if self.center_lon is not None and fwm.available(self):
-            k = min(w / 800.0, h / 480.0) if w > 1 and h > 1 else 1.0
-            cx, cy = self._to_canvas_nopan(self.center_lon, self.center_lat)
-            r = 19 * k
-            ring = lines.setdefault(_hex_to_rgb01(POSITION_COLOR) + (max(2, int(round(5 * k))),), [])
-            ring.extend(self._circle_line_verts(cx, cy, r, 28))
-            tri = lines.setdefault(_hex_to_rgb01(POSITION_COLOR) + (2,), [])
-            tip, base = cy - 11 * k, cy + 7 * k
-            for i in range(13):
-                f = i / 12.0
-                half = 8 * k * f
-                yy = tip + (base - tip) * f
-                tri.extend((cx - half, yy, cx + half, yy))
+            self.canvas._car = self._car_marker(*self._to_canvas_nopan(self.center_lon, self.center_lat))
+        else:
+            self.canvas._car = None
+        self.canvas._preview_rot = None
 
         # Destination flag (NAV menus): a pole with a red pennant.
         dest = self.hmi.destination
@@ -8466,12 +8898,19 @@ class App:
         # top-most first.
         self._click_taken = False
         self._drag_live = False
+        self._joy_click = None
         for w in list(reversed(self.hmi_widgets)):
             hit = getattr(w, "canvas_hit", None)
             if hit is not None and hit(event.x, event.y):
                 self._drag_start = None
                 self._click_taken = True
                 return "break"
+        spec = self._joystick_spec()
+        if spec is not None:
+            # Map/GPS with the joystick option: no dragging (_joy_press()).
+            self._drag_start = None
+            self._joy_press(event, spec)
+            return "break"
         self._drag_start = (event.x, event.y, self.pan_x, self.pan_y)
 
     def _on_drag_move(self, event):
@@ -8482,12 +8921,16 @@ class App:
         # continuous drag gesture. The old fix (kept for the PIL-rasterized
         # canvas era, README §10 "v17 -> v18") was `canvas.move("all", ...)`:
         # (Details: wiki Map Viewer Tool.)
+        if self._joy is not None:
+            self._joy_move(event)
+            return
         if self._drag_start is None:
             return
         sx, sy, px, py = self._drag_start
         if self._within_tap(event, self._drag_start) and not getattr(self, "_drag_live", False):
             return   # still a touch: the map does not move yet
         self._drag_live = True
+        self._follow_car = False
         self.pan_x = px + (event.x - sx)
         self.pan_y = py + (event.y - sy)
         self.canvas.set_pan(self.pan_x, self.pan_y)
@@ -8510,6 +8953,15 @@ class App:
         # Reconcile: a real _redraw() from the final pan_x/pan_y, so item
         # positions are exact (not accumulated-move drift) and anything
         # newly revealed at the canvas edges gets drawn.
+        if self._joy is not None:
+            self._joy_release()
+            return
+        if self._joy_click is not None:
+            # Joystick on, pressed off the graticule: a touch where pressed.
+            x, y = self._joy_click
+            self._joy_click = None
+            fwm.map_clicked(self, x, y)
+            return
         start = self._drag_start
         live = getattr(self, "_drag_live", False)
         self._drag_start = None
@@ -8620,8 +9072,7 @@ class App:
             return
         w = self.canvas.winfo_width()
         h = self.canvas.winfo_height()
-        click_lon, click_lat = canvas_to_lonlat(
-            event.x, event.y, self.center_lon, self.center_lat, self.scale, self.pan_x, self.pan_y, w, h)
+        click_lon, click_lat = self._canvas_to_lonlat(event.x, event.y)
 
         # POI click-to-identify (README §10 "v21 -> v22") -- checked FIRST,
         # not as a road-point fallback: a real icon is the visually obvious
