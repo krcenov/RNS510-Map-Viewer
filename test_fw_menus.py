@@ -1089,6 +1089,244 @@ def check_traffic_and_more(t):
         "added / avoided / deleted, SD vCard destinations -- OK" % len(evs))
 
 
+def _type_ok(t, sp, text, keyboard="Free_Upper_Latin"):
+    """Type `text` into a firmware text speller and press its OK key."""
+    sp.typed[0] = text
+    ok = next(n for n in sp.handlers if n.startswith("Key_") and
+              fwm._keyboard(t.app, keyboard)[int(n[4:])]["template"] == "ButtonOK")
+    sp.handlers[ok]()
+    t.settle(5)
+
+
+def check_memory_poi_sd(t):
+    """Route options "Excluded rds.", blocking from the route list, Edit
+    memory (edit form, VIP, delete), POI search by name / phone / city
+    centre, SD pictures and the vCard import."""
+    import numpy as np
+    from PIL import Image
+    from PIL.TiffImagePlugin import IFDRational as R
+    app = t.app
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+    lon, lat = SOFIA
+    # --- "Excluded rds." switches avoiding the excluded sections
+    app.hmi_go_to_destination(hmi.HmiState.entry("BLOCK DEST", lon + 0.02, lat + 0.005), ask=False)
+    app.wait_route()
+    assert app.route is not None
+    opts = fwm.route_options(app)
+    t.settle()
+    assert opts.states["BlockedRouts_1"] == "disabled", "greyed out without excluded sections"
+    app.hmi_close_all()
+    # --- add a section from the route's street list
+    n0 = len(app.hmi.permanent_blocks)
+    br = fwm.blocked_routes(app)
+    t.settle()
+    t.press(br, "Button_1_1")
+    assert t.screens()[-1] == "Overlay_PO_NAV_ROUTE_BLOCK_BEGIN_HINT", t.screens()
+    t.press(t.top(), "Button1_1")
+    assert t.screens()[-1] == "Menu_NAV_ROUTE_BLOCK_BEGIN_MAP", t.screens()
+    t.press(t.top(), "Select_Button_1")
+    lst = t.top()
+    assert lst.screen == "Menu_NAV_ROUTE_BLOCK_BEGIN_LIST" and lst.lists["List_1"]["rows"], lst.screen
+    roads = fwm.route_roads(app.route)
+    assert len(lst.lists["List_1"]["rows"]) == len(roads)
+    lst.handlers["List_1"](0)
+    t.settle(5)
+    assert t.screens()[-1] == "Overlay_PO_NAV_ROUTE_BLOCK_END_HINT", t.screens()
+    t.press(t.top(), "Button1_1")
+    t.press(t.top(), "Select_Button_1")
+    end_list = t.top()
+    assert end_list.screen == "Menu_NAV_ROUTE_BLOCK_END_LIST"
+    end_list.handlers["List_1"](min(1, len(end_list.lists["List_1"]["rows"]) - 1))
+    t.settle(5)
+    _type_ok(t, t.top(), "LIST SECTION")
+    app.wait_route()
+    assert len(app.hmi.permanent_blocks) == n0 + 1 and app.hmi.permanent_blocks[-1]["name"] == "LIST SECTION"
+    app.hmi_close_all()
+    opts = fwm.route_options(app)
+    t.settle()
+    assert opts.states["BlockedRouts_1"] == "checked"
+    opts.handlers["BlockedRouts_1"]()
+    app.wait_route()
+    assert app.hmi.settings["avoid_excluded"] is False and opts.states["BlockedRouts_1"] == "normal"
+    opts.handlers["BlockedRouts_1"]()
+    app.wait_route()
+    assert app.hmi.settings["avoid_excluded"] is True
+    del app.hmi.permanent_blocks[n0:]
+    app.hmi_stop_guidance()
+    app.hmi.destination = None
+    app.hmi_close_all()
+    # --- Edit memory: edit form, VIP category, delete one, delete all
+    app.hmi.memory[:] = []
+    app.hmi.add_to_memory(hmi.HmiState.entry("MEM A", lon, lat))
+    app.hmi.add_to_memory(hmi.HmiState.entry("MEM B", lon + 0.01, lat))
+    mm = fwm.mem_manage(app)
+    t.settle()
+    assert mm.screen == "Menu_NAV_MEM_MANAGE_MAIN" and mm.states["Button_1_1"] == "normal"
+    t.press(mm, "Button_1_1")
+    ml = t.top()
+    assert ml.screen == "Menu_NAV_MODIFY_DEST_MEM_LIST" and ml.lists["List_1"]["rows"] == ["MEM A", "MEM B"]
+    ml.handlers["List_1"](0)
+    t.settle(5)
+    pu = t.top()
+    assert getattr(pu, "is_pushup", False) and pu.handlers.get("PushUp_3"), "row options"
+    pu.handlers["PushUp_0"]()                       # Edit/save entry
+    t.settle(5)
+    form = t.top()
+    assert form.screen if not isinstance(form.screen, str) else True
+    assert form.texts["Text_3"] == "MEM A" and form.states.get("Button_1") == "disabled"
+    t.press(form, "Button_VIP_1")
+    vl = t.top()
+    assert vl.screen == "Menu_NAV_EDIT_DEST_SEL_VIP" and len(vl.lists["List_1"]["rows"]) == 10
+    vl.handlers["List_1"](6)                        # Restaurant
+    t.settle(5)
+    form = t.top()
+    assert form.work["vip"] == "Restaurant"
+    icon = next(n for n in fwm._walk(form.tree) if n.get("name") == "Icon_6")
+    assert icon["Image"] == 14416, icon
+    t.press(form, "Button_Name_1")
+    _type_ok(t, t.top(), "MEM RENAMED")
+    form = t.top()
+    t.press(form, "Button_OK_1")
+    names = [e["name"] for e in app.hmi.memory]
+    assert "MEM RENAMED" in names and "MEM A" not in names, names
+    e = next(e for e in app.hmi.memory if e["name"] == "MEM RENAMED")
+    assert e["vip"] == "Restaurant"
+    assert app._fw_icon_image("VIP_Restaurant")[0] is not None, "the firmware's VIP icon for the category"
+    ml = t.top()
+    assert ml.screen == "Menu_NAV_MODIFY_DEST_MEM_LIST"
+    k = ml.lists["List_1"]["rows"].index("MEM B")
+    ml.handlers["List_1"](k)
+    t.settle(5)
+    t.top().handlers["PushUp_3"]()                  # Delete
+    t.settle(5)
+    conf = t.top()
+    assert conf.screen == "Overlay_PO_NAV_DEL_DEST_CONFIRM" and "MEM B" in conf.texts["Text_1"]
+    t.press(conf, "Button1_1")
+    assert [x["name"] for x in app.hmi.memory] == ["MEM RENAMED"]
+    app.hmi_close_all()
+    mm = fwm.mem_manage(app)
+    t.settle()
+    t.press(mm, "Button_3_1")
+    assert t.screens()[-1] == "Overlay_PO_NAV_DEL_DEST_MEM_CONFIRM"
+    t.press(t.top(), "Button1_1")
+    assert app.hmi.memory == [] and mm.states["Button_1_1"] == "disabled"
+    app.hmi_close_all()
+    # --- POI search by name, phone and city centre
+    c = app.data.poi_cache
+    pl = fwm.poi_location(app, lon, lat, "TEST AREA")
+    t.settle()
+    assert pl.states["Button_Name_1"] == "normal" and pl.states["Button_Phone_1"] == "normal"
+    t.press(pl, "Button_Name_1")
+    sp = t.top()
+    assert sp.screen == "Menu_NAV_DEST_INPUT_POI_SEARCHSTRING" or "SEARCHSTRING" in str(sp.screen)
+    _type_ok(t, sp, "HOTEL")
+    res = t.top()
+    rows = res.lists["List_1"]["rows"]
+    assert rows and all("HOTEL" in r.upper() for r in rows[:20]), rows[:5]
+    app.hmi_close_all()
+    near = np.nonzero((np.abs(c["lat"] - lat) < 0.05) & (np.abs(c["lon"] - lon) < 0.07) & (c["phone"] > 0))[0]
+    assert len(near), "POIs with phone numbers around Sofia"
+    want = int(near[0])
+    tail = str(int(c["phone"][want]))[-6:]
+    found = fwm.poi_find(app, lon, lat, phone=tail)
+    assert any(abs(f["lon"] - c["lon"][want]) < 1e-6 and abs(f["lat"] - c["lat"][want]) < 1e-6 for f in found)
+    assert all(str(int(c["phone"][i])).endswith(tail) for i in [want])
+    pl = fwm.poi_location(app, lon, lat, "TEST AREA")
+    t.settle()
+    t.press(pl, "Button_Phone_1")
+    sp = t.top()
+    assert "SEARCHNUMBER" in str(sp.screen), sp.screen
+    _type_ok(t, sp, tail, keyboard="Numbers")
+    assert t.top().lists["List_1"]["rows"], "phone search results"
+    app.hmi_close_all()
+    chosen = []
+    if not app.data.address_data_ready:
+        app.data.load_address_entry_data()
+
+    def speller():
+        return [w for w in app.hmi_widgets if isinstance(w, viewer.SpellerDialog)][-1]
+    cc = fwm.poi_city_centre(app, lambda lo, la, lab: chosen.append((lo, la, lab)))
+    t.settle()
+    assert cc.screen == "Menu_NAV_DEST_INPUT_POI_AREA_CITYCENTER"
+    cc.handlers["CountryButton_1"]()
+    t.settle(5)
+    sp = speller()
+    assert sp.field_key == "country" and sp.fw_panel is not None
+    sp.on_confirm("BALGARIA")
+    sp.destroy()
+    t.settle(5)
+    cc.handlers["CityButton_1"]()
+    t.settle(5)
+    sp = speller()
+    assert sp.field_key == "city" and sp.country_name == "BALGARIA"
+    sp.on_confirm("PLOVDIV")
+    sp.destroy()
+    t.settle(5)
+    assert cc.texts["Text_1"] == "BALGARIA" and cc.texts["Text_2"] == "PLOVDIV"
+    cc.handlers["OKButton_1"]()
+    t.settle(5)
+    assert chosen and abs(chosen[0][0] - 24.75) < 0.2 and abs(chosen[0][1] - 42.14) < 0.2, chosen
+    app.hmi_close_all()
+    # --- SD pictures: chooser, view, info, Start; switch to the vCards
+    folder = tempfile.mkdtemp()
+    img = Image.new("RGB", (640, 400), (40, 120, 200))
+    exif = img.getexif()
+    exif.get_ifd(0x8825).update({1: "N", 2: (R(42), R(41), R(5.4)), 3: "E", 4: (R(23), R(19), R(18.8))})
+    img.save(os.path.join(folder, "ndk.jpg"), exif=exif)
+    img.save(os.path.join(folder, "second.jpg"), exif=exif)
+    Image.new("RGB", (10, 10)).save(os.path.join(folder, "nogps.jpg"))
+    with open(os.path.join(folder, "cards.vcf"), "w", encoding="utf-8") as f:
+        f.write("BEGIN:VCARD\nVERSION:3.0\nFN:Card One\nGEO:42.69;23.32\nEND:VCARD\n"
+                "BEGIN:VCARD\nVERSION:3.0\nFN:Card Two\nGEO:42.70;23.33\nEND:VCARD\n")
+    app.hmi.settings["sd_folder"] = folder
+    vc = fwm.sd_destinations(app)
+    t.settle()
+    t.press(vc, "Button_Switch_1")
+    pc = t.top()
+    assert pc.screen == "Menu_NAV_DEST_INPUT_PICTURE_CHOOSER" and pc.lists["List_1"]["rows"] == ["ndk", "second"]
+    pc.handlers["List_1"](0)
+    t.settle(5)
+    pv = t.top()
+    assert pv.texts["LabelText_1"] == "ndk" and pv.texts["LabelText_2"] == "1/2", pv.texts
+    assert pv.extra(800, 480), "the picture is drawn"
+    assert pv.states["PrevBtn_1"] == "disabled"
+    t.press(pv, "NextBtn_1")
+    assert pv.texts["LabelText_1"] == "second" and pv.texts["LabelText_2"] == "2/2"
+    t.press(pv, "Info_1")
+    pi = t.top()
+    assert "Text_2" in pi.texts and "second" in pi.texts["Text_2"], pi.texts
+    t.press(pi, "Start_1")
+    assert app.hmi.destination and app.hmi.destination["name"] == "second"
+    assert abs(app.hmi.destination["lat"] - 42.684833) < 1e-4
+    app.hmi_stop_guidance()
+    app.hmi.destination = None
+    app.hmi_close_all()
+    # --- import vCards into the destination memory
+    hint = fwm.sd_import(app)
+    t.settle()
+    assert "Free memory" in hint.texts["Text_1"].replace("\n", " ")
+    t.press(hint, "Button1_1")
+    il = t.top()
+    assert il.screen == "Menu_NAV_MEM_MANAGE_SD_IMPORT_CHOOSER" and len(il.lists["List_1"]["rows"]) == 2
+    t.press(il, "SelectAll_1")
+    assert il.lists["List_1"]["rows"][0].startswith(fwm.IMPORT_MARK)
+    il.handlers["List_1"](1)                        # untick Card Two
+    t.settle(3)
+    t.press(il, "OK_1")
+    resp = t.top()
+    assert resp.screen == "Menu_NAV_MEM_SD_IMPORT_MORE_SUCCESS" and resp.texts["Text_2"].startswith("1 / 1")
+    assert [e["name"] for e in app.hmi.memory] == ["Card One"]
+    app.hmi.memory[:] = []
+    app.hmi.save()
+    app.hmi.settings.pop("sd_folder", None)
+    app.hmi_close_all()
+    log("route options 'Excluded rds.'; excluded section from the route's street list; Edit memory (edit form, "
+        "VIP Restaurant on the map, delete, delete all); POI search by name / phone / city centre (Plovdiv); "
+        "SD pictures (chooser, view 1/2, info, Start) and vCard import -- OK")
+
+
 def rroute_dist(a, b):
     import rns510_route as rr
     return rr.dist_m(a[0], a[1], b[0], b[1])
@@ -1121,7 +1359,8 @@ def main(shared=None):
                   check_tours,
                   check_demo_and_extras,
                   check_route_extras,
-                  check_traffic_and_more):
+                  check_traffic_and_more,
+                  check_memory_poi_sd):
         t.root.title("Testing: %s" % check.__name__[6:].replace("_", " "))
         check(t)
     if "root" not in shared:

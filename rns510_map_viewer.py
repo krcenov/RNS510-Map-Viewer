@@ -6565,9 +6565,10 @@ class App:
         pts = ([self.car_position()] + [(e["lon"], e["lat"]) for e in self.hmi.stopovers]
                + [(self.hmi.destination["lon"], self.hmi.destination["lat"])])
         opts = self.route_options()
-        avoid = list(self.blocks) + [
-            {"keys": set(map(tuple, b["keys"])), "points": [tuple(q) for q in b["points"]]}
-            for b in self.hmi.permanent_blocks]
+        avoid = list(self.blocks)
+        if self.hmi.settings.get("avoid_excluded", True):   # Route options "Excluded rds."
+            avoid += [{"keys": set(map(tuple, b["keys"])), "points": [tuple(q) for q in b["points"]]}
+                      for b in self.hmi.permanent_blocks]
         if self.hmi.settings.get("dynamic_route") == "Automatic":
             avoid += self.traffic_events        # dynamic route: around the traffic
         router.set_blocks(set().union(*(b["keys"] for b in avoid)) if avoid else set(),
@@ -8312,8 +8313,8 @@ class App:
                 icons.append(d)
         st = self.hmi.settings
         if st.get("vip_symbols", True):
-            for e in self.hmi.memory:
-                put("VIP_None", None, e["lon"], e["lat"])
+            for e in self.hmi.memory:          # the entry's VIP category (Edit memory)
+                put("VIP_%s" % e.get("vip", "None"), None, e["lon"], e["lat"])
             if self.hmi.home:
                 put("VIP_Private", None, self.hmi.home["lon"], self.hmi.home["lat"])
         for k, e in enumerate(getattr(self, "hmi_poi_pins", [])[:10]):

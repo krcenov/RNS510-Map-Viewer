@@ -380,7 +380,9 @@ def load_poi_cache(db_path):
     own partition's MapZoomLevel, precomputed/aligned for fast viewport
     masking -- see load_poi_partitions()), "name": list[str],
     "name_upper": list[str or None] (precomputed uppercase, for
-    case-insensitive substring search -- see search_pois()), "partitions":
+    case-insensitive substring search -- see search_pois()), "phone":
+    int64 array (PhoneNumber's digits, country code first; 0 = none),
+    "partitions":
     {..., see load_poi_partitions()}}.
 
     **UPDATE, a later session, perf fix**: this used to call
@@ -396,7 +398,7 @@ def load_poi_cache(db_path):
     conn = _connect(db_path)
     try:
         cur = conn.cursor()
-        cur.execute("SELECT Poi_ID, Coordinate, PoiPartition_ID, Name FROM Poi_BaseAttributes")
+        cur.execute("SELECT Poi_ID, Coordinate, PoiPartition_ID, Name, PhoneNumber FROM Poi_BaseAttributes")
         rows = cur.fetchall()
         partitions = _load_poi_partitions_from_conn(conn)
         # Poi_Relation: Related_Poi_ID (a link or entry point) -> Poi_ID
@@ -422,6 +424,8 @@ def load_poi_cache(db_path):
     partition_id = np.array([r[2] if r[2] is not None else -1 for r in rows], dtype=np.int32)
     name = [r[3] for r in rows]
     name_upper = [n.upper() if n else None for n in name]
+    phone = np.array([int(r[4]) if r[4] and r[4].isdigit() and len(r[4]) <= 18 else 0 for r in rows],
+                     dtype=np.int64)
     lon, lat = decode_coordinates_np(coord)
     # Precompute each POI's own partition zoom threshold, aligned 1:1 with
     # the POI arrays above -- avoids a per-partition dict lookup on every
@@ -449,6 +453,7 @@ def load_poi_cache(db_path):
         "zoom_level_m": zoom_level_m,
         "name": name,
         "name_upper": name_upper,
+        "phone": phone,
         "partitions": partitions,
         "rel_point": rel_point,
         "rel_parent": rel_parent,

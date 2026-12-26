@@ -6,8 +6,10 @@ vCards and sunrise/sunset for automatic day/night.
 
 Details: wiki Map Viewer Tool."""
 
+import glob
 import json
 import math
+import os
 import time
 
 import numpy as np
@@ -256,6 +258,42 @@ def read_vcards(folder, limit=98):
             out.append({"name": name, "address": adr, "lon": lon, "lat": lat})
     out.sort(key=lambda e: e["name"].upper())
     return out[:limit], len(out) > limit
+
+
+def read_gps_pictures(folder, limit=500):
+    """SD-card picture destinations: the JPEG photos in `folder` whose EXIF
+    holds a GPS position, sorted by file name: [{"name", "path", "lon",
+    "lat", "taken"}]."""
+    from PIL import Image
+    out = []
+    try:
+        files = sorted(os.listdir(folder))
+    except OSError:
+        files = []
+    for path in (os.path.join(folder, f) for f in files if f.lower().endswith((".jpg", ".jpeg"))):
+        try:
+            with Image.open(path) as img:
+                exif = img.getexif()
+                gps = exif.get_ifd(0x8825)
+                taken = exif.get_ifd(0x8769).get(0x9003) or exif.get(0x0132) or ""
+        except Exception:
+            continue
+        if not gps or 2 not in gps or 4 not in gps:
+            continue
+
+        def deg(v, ref, neg):
+            d = float(v[0]) + float(v[1]) / 60.0 + float(v[2]) / 3600.0
+            return -d if ref == neg else d
+        try:
+            lat = deg(gps[2], gps.get(1, "N"), "S")
+            lon = deg(gps[4], gps.get(3, "E"), "W")
+        except (TypeError, ValueError, ZeroDivisionError, IndexError):
+            continue
+        out.append({"name": os.path.splitext(os.path.basename(path))[0], "path": path,
+                    "lon": round(lon, 6), "lat": round(lat, 6), "taken": str(taken)})
+        if len(out) >= limit:
+            break
+    return out
 
 
 def sun_times(lon, lat, now=None):
