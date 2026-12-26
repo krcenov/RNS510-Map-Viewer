@@ -5817,13 +5817,43 @@ class App:
                 w.lift()
         self._hmi_hidden = []
 
+    def map_focus_px(self):
+        """Canvas pixel the map is centred on: with the firmware, the open
+        map screen's own centre point (Menu_MAP_MAIN: (400, 330) of the
+        800x480 screen, below the middle), else the canvas centre."""
+        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        if not fwm.available(self):
+            return w / 2.0, h / 2.0
+        fx, fy = fwm.centre_point(self, getattr(self, "map_focus_screen", fwm.MAP_SCREEN))
+        return fx * w / 800.0, fy * h / 480.0
+
+    def home_pan(self):
+        """The pan that puts the current position on the map's centre point."""
+        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        fx, fy = self.map_focus_px()
+        return fx - w / 2.0, fy - h / 2.0
+
+    def set_map_focus(self, screen):
+        """Switch to another firmware map screen's centre point, keeping the
+        place under the old one under the new one."""
+        if self.center_lon is None or not fwm.available(self):
+            self.map_focus_screen = screen
+            return
+        ox, oy = self.map_focus_px()
+        self.map_focus_screen = screen
+        nx, ny = self.map_focus_px()
+        self.pan_x += nx - ox
+        self.pan_y += ny - oy
+        self._redraw()
+        self._schedule_viewport_check()
+
     def hmi_view_center(self):
-        """(lon, lat) at the centre of the map view."""
-        bbox = self._visible_bbox()
-        if bbox is None:
+        """(lon, lat) at the map's centre point (map_focus_px)."""
+        if self.center_lon is None:
             return (0.0, 0.0)
-        lon_min, lon_max, lat_min, lat_max = bbox
-        return ((lon_min + lon_max) / 2.0, (lat_min + lat_max) / 2.0)
+        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        fx, fy = self.map_focus_px()
+        return canvas_to_lonlat(fx, fy, self.center_lon, self.center_lat, self.scale, self.pan_x, self.pan_y, w, h)
 
     def hmi_place_name(self, lon, lat):
         """Name for a point: the smallest eeu.cty place containing it, else
@@ -5889,8 +5919,8 @@ class App:
                 and abs(lon - self.center_lon) < 0.3 and abs(lat - self.center_lat) < 0.3):
             # Close by: pan there and let the viewport check load tiles.
             cx, cy = self._to_canvas_nopan(lon, lat)
-            w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
-            self.pan_x, self.pan_y = w / 2.0 - cx, h / 2.0 - cy
+            fx, fy = self.map_focus_px()
+            self.pan_x, self.pan_y = fx - cx, fy - cy
             self._redraw()
             self._schedule_viewport_check()
             return
@@ -5934,14 +5964,15 @@ class App:
                                 if n <= 1000000))
 
     def set_zoom_step(self, idx):
-        """Jump straight to ZOOM_LEVELS_M[idx] around the screen centre."""
+        """Jump straight to ZOOM_LEVELS_M[idx] around the map's centre point."""
         if self.center_lon is None:
             return
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
         idx = max(0, min(idx, len(ZOOM_LEVELS_M) - 1))
         ratio = scale_for_zoom_span_m(ZOOM_LEVELS_M[idx], w, h) / self.scale
-        self.pan_x *= ratio
-        self.pan_y *= ratio
+        fx, fy = self.map_focus_px()
+        self.pan_x = self.pan_x * ratio + (fx - w / 2.0) * (1 - ratio)
+        self.pan_y = self.pan_y * ratio + (fy - h / 2.0) * (1 - ratio)
         self.scale *= ratio
         self.canvas.set_zoom_preview(self.scale, self.pan_x, self.pan_y)
         self._schedule_zoom_redraw()
@@ -5951,7 +5982,7 @@ class App:
         """Car centre: back to the point the map was last centred on."""
         if self.center_lon is None:
             return
-        self.pan_x = self.pan_y = 0.0
+        self.pan_x, self.pan_y = self.home_pan()
         self._redraw()
         self._schedule_viewport_check()
 
@@ -5967,11 +5998,17 @@ class App:
 
     def _map_bar_watch(self):
         try:
-            if fwm.available(self) and self.firmware_resolution is None:
-                # The firmware screens are 800x480: letterbox the map canvas
-                # to that shape so they draw undistorted.
-                self.firmware_resolution = (800, 480)
-                self._apply_screen_aspect_ratio()
+            if fwm.available(self) and self.center_lon is not None:
+                # Keep a map that sits on its centre point there when that
+                # point moves (firmware just read, canvas resized).
+                hp = self.home_pan()
+                last = getattr(self, "_last_home_pan", (0.0, 0.0))
+                if (getattr(self, "_drag_start", None) is None
+                        and abs(self.pan_x - last[0]) <= 1 and abs(self.pan_y - last[1]) <= 1
+                        and (abs(hp[0] - last[0]) > 1 or abs(hp[1] - last[1]) > 1)):
+                    self.pan_x, self.pan_y = hp
+                    self._redraw()
+                self._last_home_pan = hp
             if (fwm.available(self) and self.center_lon is not None and not self._map_bar_hidden
                     and not self.hmi_widgets and not self.busy):
                 fwm.MapBar(self)
@@ -6551,7 +6588,7 @@ class App:
                 messagebox.showerror("Load area failed", str(error))
                 return
             self.center_lon, self.center_lat = lon, lat
-            self.pan_x = self.pan_y = 0.0
+            self.pan_x, self.pan_y = self.home_pan()
             self.features = result["features"]
             # README §10 "v17 -> v18", user's explicit request: a jump opens
             # at the fixed DEFAULT_ZOOM_SPAN_M (5km) level, not auto-fit to
@@ -8450,7 +8487,7 @@ class App:
             self._redraw()
 
     def on_knob_zoom(self, direction):
-        """Right-knob click: one real zoom step around the screen centre
+        """Right-knob click: one real zoom step around the map's centre point
         (direction +1 = in, -1 = out)."""
         if self.center_lon is None:
             self._set_status("No map loaded -- press the power button (left knob) first.")
@@ -8459,8 +8496,8 @@ class App:
         class _Centre:
             pass
         ev = _Centre()
-        ev.x = self.canvas.winfo_width() // 2
-        ev.y = self.canvas.winfo_height() // 2
+        fx, fy = self.map_focus_px()
+        ev.x, ev.y = (fx, fy) if fwm.available(self) else (int(fx), int(fy))
         self._on_zoom(ev, delta=120 if direction > 0 else -120)
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
         n, label, _ = map_scale_step(self.scale, w, h)

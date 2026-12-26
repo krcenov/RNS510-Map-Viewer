@@ -570,7 +570,12 @@ def map_gps(app, on_ok, title=None):
     ov = FwOverlay(app, "Menu_NAV_DEST_INPUT_MAP_GPS_MAIN", regions, handlers={
         "OK_Button_1": ok, "Save_Button_1": save, "GPS_Button_1": gps,
         "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1), "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
-        "RocketZoom_Button_1": app.hmi_overview}, texts=texts, extra=_crosshair)
+        "RocketZoom_Button_1": app.hmi_overview}, texts=texts, extra=lambda cw, ch: _crosshair(app))
+    # This screen's map has its own centre point (400, 265): the crosshair
+    # sits there while it is open.
+    app.set_map_focus(MAP_GPS_SCREEN)
+    ov._on_destroy = [lambda: app.set_map_focus(MAP_SCREEN)]
+    ov.refresh()
     last = [None]
 
     def tick():
@@ -585,8 +590,8 @@ def map_gps(app, on_ok, title=None):
     return ov
 
 
-def _crosshair(cw, ch):
-    """The red crosshair at the map centre (one GL quad)."""
+def _crosshair(app):
+    """The red crosshair at the map's centre point (one GL quad)."""
     from PIL import ImageDraw
     size = 48
     im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -596,7 +601,8 @@ def _crosshair(cw, ch):
     for a, b in ((2, c - 8), (c + 8, size - 3)):
         d.rectangle([c - 1, a, c + 1, b], fill=col)
         d.rectangle([a, c - 1, b, c + 1], fill=col)
-    return [(im, cw // 2 - c, ch // 2 - c, size, size)]
+    fx, fy = app.map_focus_px()
+    return [(im, int(round(fx)) - c, int(round(fy)) - c, size, size)]
 
 
 # --------------------------------------------------------------------- POI
@@ -766,6 +772,23 @@ def cross_list(app, street, crossings, on_pick):
 
 # --------------------------------------------------------------------- MAP
 
+MAP_SCREEN = "Menu_MAP_MAIN"
+MAP_GPS_SCREEN = "Menu_NAV_DEST_INPUT_MAP_GPS_MAIN"
+
+
+def centre_point(app, screen):
+    """The (CenterPointX, CenterPointY) of the map in a firmware screen: the
+    point of the 800x480 screen the map is centred on (Menu_MAP_MAIN puts
+    the car at (400, 330), below the middle)."""
+    stack = [app.hmi_fw.screens[screen]]
+    while stack:
+        n = stack.pop()
+        if "CenterPointX" in n and "CenterPointY" in n:
+            return n["CenterPointX"], n["CenterPointY"]
+        stack.extend(n.get("children", []))
+    return 400, 240
+
+
 def map_clicked(app, cx, cy):
     """A touch on the map (SystemEvent_MAP_CLICKED): the objects under it
     open their options screen (one), Menu_MAP_SEL_OBJECT (several) or
@@ -911,7 +934,8 @@ class MapBar:
         """CarCenter_Button_1 under the north button, shown while the map is
         moved away from the current position; it re-centres the map."""
         app = self.app
-        off = abs(app.pan_x) > 2 or abs(app.pan_y) > 2
+        hx, hy = app.home_pan()
+        off = abs(app.pan_x - hx) > 2 or abs(app.pan_y - hy) > 2
         if off and self.carc is None:
             def centre():
                 app.hmi_car_centre()
