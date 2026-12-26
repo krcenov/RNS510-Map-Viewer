@@ -650,6 +650,12 @@ def check_driving(t):
     app.car_heading = 95.0
     assert app.guidance_info()["pictogram"] == "Compass-090", app.guidance_info()
     app.car_heading = 0.0
+    app.car_speed = 96.56
+    gz = app.cluster_gauges()
+    assert abs(gz["speed"] - 60.0) < 0.1 and 1200 <= gz["rpm"] <= 3800, gz
+    a60 = fwm.gauge_angle(fwm.CLUSTER_GAUGES["speed"], 60)
+    assert -50 < a60 < -40, a60                    # the 60 mph label's direction
+    app.car_speed = 0.0
     off = fwm.cluster_image(app, None, width=400)
     on = fwm.cluster_image(app, app.guidance_info(), width=400)
     assert off.size == on.size and off.tobytes() != on.tobytes()
@@ -676,6 +682,18 @@ def check_route(t):
         assert m["pictogram"] in names, m
     info = app.guidance_info()
     assert info["pictogram"] in names and info["dest"] == "NDK", info
+    # the route runs on the detailed roads (refined), the map bar shows the
+    # guidance variant with distance / arrival, its push-up the firmware items
+    assert all(st.tg.layer == "mp0" for leg in r.legs for st in leg.steps)
+    assert fwm.nav_variant(app) == "GuidanceSingle_1"
+    assert "\n" in fwm.guidance_summary(app) and fwm.guidance_summary(app).split("\n")[0].endswith("km")
+    pu = fwm.nav_pushup(app)
+    t.settle()
+    labels = [c["children"][0].get("Text") for c in pu.tree["children"] if c.get("children")]
+    assert any("route guidance" in (x or "").lower() for x in labels), labels
+    pu.destroy()
+    plate = fwm.lane_plate(app, [16, 16 | 1024, 4])
+    assert plate is not None and plate.height == 52, plate
     # the route line is drawn
     key = viewer._hex_to_rgb01(viewer.ROUTE_COLOR)
     assert any(k[:3] == key for k in app.canvas._render_data["lines"]), "route line drawn"

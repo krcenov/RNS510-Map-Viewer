@@ -552,6 +552,28 @@ class HmiFirmware:
                 layers[rid] = [tuple(ints[j:j + 6]) for j in range(0, cnt - 6, 7)]
         return {"names": names, "layers": layers}
 
+    def lane_images(self):
+        """resources/VWModelTarget/Lane/Lane.info (LaneManager): {"lane":
+        {arrow mask: image id}, "end": {mask: image id}, "separator": image
+        id}. Lane masks (the navigation engine's): 1 sharp right, 4 right,
+        8 slight right, 16 straight, 32 slight left, 64 left, 128 sharp
+        left, 256 U-turn, 512 no arrow; +1024 the recommended (filled) tile.
+        Image ids are Generic images (set 0)."""
+        out = {"lane": {}, "end": {}, "separator": None}
+        path = "resources/VWModelTarget/Lane/Lane.info"
+        if path not in self.files():
+            return out
+        for line in self.file(path).decode("latin1").splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            try:
+                if parts[0] == "3" and len(parts) >= 2:
+                    out["separator"] = int(parts[1])
+                elif parts[0] in ("1", "2") and len(parts) >= 3:
+                    out["lane" if parts[0] == "1" else "end"][int(parts[1])] = int(parts[2])
+            except ValueError:
+                continue
+        return out
+
     def rule_text_ids(self, screen):
         """Text indexes a screen's Rules class formats into its widgets (the
         numeric strings of its constant pool, in order)."""

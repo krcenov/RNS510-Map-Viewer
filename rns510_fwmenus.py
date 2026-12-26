@@ -1337,19 +1337,26 @@ class MapBar:
             self.clock_label = _label_of(other, other_btn) if other_btn else None
         clock_hidden = {"Text_Clock_1"} if self.clock_label else set()
         navc = hfw.find_node(panel, "ControlBar_Button3_1") or {}
-        nav = hfw.find_node(navc, "NoGuidance_1") or {}
-        nav_btn = next((n for n in hfw._buttons(nav) if n != "NoGuidance_1"), None)
+        # The Navigation button's variant for the route state: NoGuidance_1,
+        # GuidanceSingle_1 or GuidanceTour_1 (flag icon and "distance /
+        # arrival" text).
+        self.variant = nav_variant(app)
+        nav = hfw.find_node(navc, self.variant) or hfw.find_node(navc, "NoGuidance_1") or {}
+        nav_btn = next((n for n in hfw._buttons(nav) if n != self.variant), None)
+        self.nav_label = None
+        if self.variant != "NoGuidance_1":
+            self.nav_label = next((c.get("name") for c in _walk(nav) if c.get("Text") == "%F"), None)
         hidden = {"Minimized_1", "Zoom_1", "Animation_2"} | clock_hidden
         if not self.clock_label:
             hidden.add("ControlBar_Button4_1")
-        hidden |= {c.get("name") for c in navc.get("children", []) if c.get("name") != "NoGuidance_1"}
+        hidden |= {c.get("name") for c in navc.get("children", []) if c.get("name") != self.variant}
         handlers = {view.get("name"): lambda: position_map_options(app),
                     by_event("ControlBar_FktButton").get("name"): self.extras,
                     scale.get("name"): self.scale, by_event("ControlBar_Minimize").get("name"): self.close}
         if nav_btn:
-            handlers[nav_btn] = lambda: app.on_bezel_nav()
+            handlers[nav_btn] = lambda: nav_pushup(app)
         self.bar = FwOverlay(app, tree, [(0, bar_y, 800, 94)], handlers=handlers,
-                             texts=self.texts(), hidden=hidden, shown={"Text_Clock_1", "NoGuidance_1"},
+                             texts=self.texts(), hidden=hidden, shown={"Text_Clock_1", self.variant},
                              origin=(0, bar_y))
         self.bar.is_map_bar = True
         self.north_tree = copy.deepcopy(app.hmi_fw.screens["Menu_MAP_MAIN"])
@@ -1404,20 +1411,52 @@ class MapBar:
             out[self.scale_value] = value
         if getattr(self, "scale_unit", None):
             out[self.scale_unit] = unit
+        if getattr(self, "nav_label", None):
+            out[self.nav_label] = guidance_summary(self.app)
         return out
 
     def _tick(self):
+        if self.bar.winfo_exists() and nav_variant(self.app) != self.variant:
+            # The route state changed: a new bar (made by the map-bar watch).
+            self.bar.destroy()
+            self.north.destroy()
         if not self.bar.winfo_exists():
             if self.carc is not None:
                 self.carc.destroy()
                 self.carc = None
+            if self.north.winfo_exists():
+                self.north.destroy()
             return
         t = self.texts()
         if t != {k: self.bar.texts.get(k) for k in t}:
             self.bar.set_content(t)
         self._car_centre_button()
         self._update_compass()
+        self._update_lanes()
         self.app.root.after(300, self._tick)
+
+    def _update_lanes(self):
+        """The lane plate on the map (Control_LaneGuidance_1, centred in its
+        bounds) while a manoeuvre with lane arrows is near."""
+        app = self.app
+        masks = tuple(app.guidance_info().get("lanes") or ())
+        if masks == getattr(self, "_lanes_shown", ()):
+            return
+        self._lanes_shown = masks
+        cv = app.canvas
+        plate = lane_plate(app, list(masks))
+        if plate is None:
+            cv.set_screen_overlay("lane_plate", [])
+            return
+        x, y, w, h = lane_plate_node(app).get("Bounds") or [250, 15, 300, 52]
+        cw, ch = max(cv.winfo_width(), 1), max(cv.winfo_height(), 1)
+        sx, sy = cw / 800.0, ch / 480.0
+        k = min(1.0, w / float(plate.width), h / float(plate.height))
+        pw, ph = plate.width * k, plate.height * k
+        px, py = x + (w - pw) / 2.0, y + (h - ph) / 2.0
+        sw, sh = max(1, int(round(pw * sx))), max(1, int(round(ph * sy)))
+        cv.set_screen_overlay("lane_plate", [(plate.resize((sw, sh), Image.LANCZOS),
+                                              int(round(px * sx)), int(round(py * sy)), sw, sh)])
 
     def extras(self):
         app = self.app
@@ -1432,6 +1471,8 @@ class MapBar:
 
     def close(self):
         """Minimise: hide the bar until the MAP key brings it back."""
+        self.app.canvas.set_screen_overlay("lane_plate", [])
+        self._lanes_shown = ()
         self.app._map_bar_hidden = True
         self.bar.destroy()
         self.north.destroy()
@@ -1461,6 +1502,129 @@ def _set_compass(tree, image):
     for c in btn.get("children", []):
         if c.get("name", "").startswith("LabelBitmap"):
             c["Image"] = image
+
+
+def _walk(tree):
+    stack = [tree]
+    while stack:
+        n = stack.pop()
+        yield n
+        stack.extend(n.get("children", []))
+
+
+def nav_variant(app):
+    """The map bar's Navigation button variant (ControlBar_Map)."""
+    if not (app.hmi.guidance and app.hmi.destination):
+        return "NoGuidance_1"
+    return "GuidanceTour_1" if app.hmi.stopovers else "GuidanceSingle_1"
+
+
+def guidance_summary(app):
+    """The guidance Navigation button's text: the distance to the
+    destination and, below, the arrival time or the time left (Setup's time
+    display), as Nav_Guidance_DistanceToDestination /
+    Nav_Guidance_EstimatedTimeOfArrival."""
+    from rns510_route import format_distance
+    r = getattr(app, "route", None)
+    if r is None:
+        return ""
+    along = app.route_along()
+    left = max(0.0, r.length - along)
+    secs = max(0.0, r.time - r.time_at(along))
+    if app.hmi.settings.get("time_display") == "Remaining time":
+        when = "%d:%02d h" % (secs // 3600, (secs % 3600) // 60)
+    else:
+        when = time.strftime("%H:%M", time.localtime(time.time() + secs))
+    return "%s\n%s" % (format_distance(left), when)
+
+
+# The Navigation button's push-up items (Menu_MAP_MAINRules item ids): each
+# item is a list-item class whose initialize() loads its text (sipush); the
+# classes are found by the id string they hold.
+NAV_PUSHUP_ITEMS = {
+    "NoGuidance_1": ("NOGUIDANCE_NAV_1", "NOGUIDANCE_NAV_2", "NOGUIDANCE_NAV_3"),
+    "GuidanceSingle_1": ("GUIDANCE_NAV_SINGLE_1", "GUIDANCE_NAV_SINGLE_2", "GUIDANCE_NAV_SINGLE_3",
+                         "GUIDANCE_NAV_SINGLE_4"),
+    "GuidanceTour_1": ("GUIDANCE_NAV_TOUR_1", "GUIDANCE_NAV_TOUR_3", "GUIDANCE_NAV_TOUR_6",
+                       "GUIDANCE_NAV_TOUR_4", "GUIDANCE_NAV_TOUR_5"),
+}
+
+
+def _pushup_labels(app):
+    """{item id: [text index, ...]} for every VWList_Item class holding a
+    (NO)GUIDANCE_NAV_* id, read once."""
+    fwh = app.hmi_fw
+    cached = getattr(fwh, "_nav_pushup", None)
+    if cached is not None:
+        return cached
+    import struct
+    import zlib
+    data = fwh.fw.data
+    out = {}
+    # one pass over the zip entries of the list-item classes
+    for m in re.finditer(rb"vdo/rns/uig/xbc/list/VWList_Item_[0-9_]+\.class", data):
+        h = m.start() - 30
+        if h < 0 or data[h:h + 4] != b"PK\x03\x04":
+            continue
+        method, = struct.unpack_from("<H", data, h + 8)
+        nlen, xlen = struct.unpack_from("<HH", data, h + 26)
+        start = h + 30 + nlen + xlen
+        try:
+            blob = zlib.decompressobj(-15).decompress(data[start:start + 400000]) if method == 8 else None
+        except zlib.error:
+            blob = None
+        if not blob or blob[:4] != b"\xca\xfe\xba\xbe":
+            continue
+        ids = set(m.group(1).decode() for m in re.finditer(rb"((?:NO)?GUIDANCE_NAV_[A-Z0-9_]+)", blob))
+        if not ids:
+            continue
+        cp, methods = hfw.parse_class(blob)
+        code = next((c for m, c in methods.items() if m.startswith("initialize")), b"")
+        vals = [struct.unpack_from(">h", code, i + 1)[0] for i in range(len(code) - 2) if code[i] == 0x11]
+        for i in ids:
+            out.setdefault(i, vals)
+    fwh._nav_pushup = out
+    return out
+
+
+def nav_pushup(app):
+    """The map bar's Navigation push-up for the route state, with the
+    firmware's item texts: start / stop guidance, new destination or
+    stopover, congestion ahead (no traffic data: greyed out), route options,
+    the tour plan and saving the tour."""
+    variant = nav_variant(app)
+    labels = _pushup_labels(app)
+
+    def text(item, k=0, fallback=""):
+        vals = [v for v in labels.get(item, []) if 0 <= v < 10000]
+        return app.hmi_fw.text(vals[k]) if len(vals) > k else fallback
+
+    def stopover():
+        app._next_dest_stopover = True
+        dest_input(app)
+    acts = {
+        "NOGUIDANCE_NAV_1": (app.hmi_start_guidance, bool(app.hmi.destination)),
+        "NOGUIDANCE_NAV_2": (lambda: dest_input(app), True),
+        "NOGUIDANCE_NAV_3": (lambda: route_options(app), True),
+        "GUIDANCE_NAV_SINGLE_1": (app.hmi_stop_guidance, True),
+        "GUIDANCE_NAV_SINGLE_2": (stopover, len(app.hmi.stopovers) < hmi.STOPOVER_LIMIT),
+        "GUIDANCE_NAV_SINGLE_3": (None, False),
+        "GUIDANCE_NAV_SINGLE_4": (lambda: route_options(app), True),
+        "GUIDANCE_NAV_TOUR_1": (app.hmi_stop_guidance, True),
+        "GUIDANCE_NAV_TOUR_3": (None, False),
+        "GUIDANCE_NAV_TOUR_6": (lambda: tour_plan(app), True),
+        "GUIDANCE_NAV_TOUR_4": (lambda: route_options(app), True),
+        "GUIDANCE_NAV_TOUR_5": (lambda: save_tour(app), True),
+    }
+    items = []
+    for item in NAV_PUSHUP_ITEMS[variant]:
+        fn, ok = acts[item]
+        items.append((text(item, fallback=item), fn or (lambda: None), ok))
+    if variant == "GuidanceTour_1":
+        # the tour's first item class also holds "Enter stopover destination"
+        items.insert(1, (text("GUIDANCE_NAV_TOUR_1", 1, "Stopover"), stopover,
+                         len(app.hmi.stopovers) < hmi.STOPOVER_LIMIT))
+    return pushup(app, items, bottom=480 - 94)
 
 
 def map_bar_open(app):
@@ -1966,6 +2130,38 @@ def pictogram_image(app, name, groups=(0,), variant=None):
     return cache[k]
 
 
+PICTO_JUNCTION = (174, 124)     # the junction in the turn pictograms' coordinates
+
+
+def arm_groups(app, name, arms, tolerance=30.0):
+    """The optional layer groups of pictogram `name` that draw the side
+    roads in `arms` (directions relative to arriving, +right): each group's
+    direction runs from the junction to its image's farthest corner; groups
+    whose image lies far from the junction are not arms."""
+    if not arms or not name.startswith("Turn-"):
+        return ()
+    g = _guidance(app, "VWHU_2D")
+    pid = g["names"].get(name)
+    if pid is None:
+        return ()
+    cx, cy = PICTO_JUNCTION
+    dirs = {}
+    for grp, _img, x, y, w, h in g["layers"].get(pid, []):
+        if grp == 0 or math.hypot(x + w / 2.0 - cx, y + h / 2.0 - cy) > 60:
+            continue
+        fx, fy = max(((x, y), (x + w, y), (x, y + h), (x + w, y + h)),
+                     key=lambda c: (c[0] - cx) ** 2 + (c[1] - cy) ** 2)
+        dirs[grp] = math.degrees(math.atan2(fx - cx, cy - fy))
+    out = set()
+    for a in arms:      # each road lights its nearest group
+        near = [(abs((a - d + 180.0) % 360.0 - 180.0), grp) for grp, d in dirs.items()]
+        if near:
+            diff, grp = min(near)
+            if diff <= tolerance:
+                out.add(grp)
+    return tuple(sorted(out))
+
+
 def guidance_node(app):
     """The VWGUICanvasGuidance (NavSymbol_1 of Splitscreen_Container)."""
     return hfw.find_node(app.hmi_fw.screens.get("Splitscreen_Container", {}), "NavSymbol_1") or {}
@@ -1988,7 +2184,7 @@ def guidance_canvas(app, info):
     W, H = (node.get("Bounds") or [0, 0, 400, 309])[2:]
     img = Image.new("RGBA", (W, H), (0, 0, 0, 255))
     name = info.get("pictogram") or "Follow"
-    pic = pictogram_image(app, name)
+    pic = pictogram_image(app, name, groups=(0,) + arm_groups(app, name, info.get("arms") or []))
     if pic is not None:
         pic = pic.crop((0, 0, min(W, pic.width), min(H, pic.height)))
         dx = dy = 0
@@ -2031,6 +2227,15 @@ def guidance_canvas(app, info):
         tw = draw.textlength(value, font=font)
         tx = x + (w - tw if align == 2 else (w - tw) / 2 if align == 1 else 0)
         draw.text((tx, y + h / 2), value, fill=tuple(col), font=font, anchor="lm")
+    plate = lane_plate(app, info.get("lanes") or [])
+    if plate is not None:
+        # the lanes on the top line, in the destination's place
+        dx_, dy_, dw_, dh_ = node.get("DestStreet2DBounds") or [20, 6, 360, 41]
+        k = min(1.0, dw_ / float(plate.width), (dh_ + 6) / float(plate.height))
+        pw, ph = max(1, int(plate.width * k)), max(1, int(plate.height * k))
+        img.alpha_composite(plate.resize((pw, ph), Image.LANCZOS),
+                            (int(dx_ + (dw_ - pw) / 2), int(dy_ + (dh_ - ph) / 2)))
+        info = dict(info, dest="")
     from rns510_route import format_distance
     if bar_shown:
         # The firmware's distance box reaches into the bar: end it before.
@@ -2040,6 +2245,48 @@ def guidance_canvas(app, info):
     text("CurrentStreet", info.get("street") or "")
     text("DestStreet", info.get("dest") or "")
     return img
+
+
+def lane_plate(app, masks):
+    """The lane guidance plate as LaneManager.paintLaneGuidance draws it: an
+    end piece, the lanes' tiles (Lane.info images for each firmware lane
+    mask) with the separator between them, and the other end piece. RGBA
+    image, or None without lanes."""
+    if not masks:
+        return None
+    fwh = app.hmi_fw
+    info = getattr(fwh, "_lane_images", None)
+    if info is None:
+        info = fwh._lane_images = fwh.fw.lane_images()
+    sk = fwh.skin
+    tiles = [sk.image(info["lane"].get(m, info["lane"].get(LANE_NONE, 142))) for m in masks]
+    tiles = [t for t in tiles if t is not None]
+    if not tiles:
+        return None
+    left, right = sk.image(info["end"].get(2, 138)), sk.image(info["end"].get(8, 139))
+    sep = sk.image(info["separator"]) if info["separator"] is not None else None
+    parts = [left]
+    for i, t in enumerate(tiles):
+        parts.append(t)
+        if sep is not None and i < len(tiles) - 1:
+            parts.append(sep)
+    parts.append(right)
+    parts = [q for q in parts if q is not None]
+    H = max(q.height for q in parts)
+    img = Image.new("RGBA", (sum(q.width for q in parts), H), (0, 0, 0, 0))
+    x = 0
+    for q in parts:
+        img.alpha_composite(q.convert("RGBA"), (x, (H - q.height) // 2))
+        x += q.width
+    return img
+
+
+LANE_NONE = 512
+
+
+def lane_plate_node(app):
+    """Menu_MAP_MAIN's VWGUICanvasLaneGuidancePlate (Control_LaneGuidance_1)."""
+    return hfw.find_node(app.hmi_fw.screens.get(MAP_SCREEN, {}), "Control_LaneGuidance_1") or {}
 
 
 def split_screen_on(app):
@@ -2207,55 +2454,207 @@ def _cluster_mask(photo):
     return Image.fromarray(mask, "L").filter(ImageFilter.MedianFilter(5))
 
 
-def cluster_image(app, info, width=900, background=None):
+# The two big dials of the cluster photo (turned level, 1600x1200 pixels):
+# hub centre, needle length, and the scale labels' positions with their
+# values (the speedometer's scale is not linear: angles are interpolated
+# between the labels). Measured on the photo.
+CLUSTER_GAUGES = {
+    "speed": {"hub": (1175, 640), "needle": 168, "unit": "mph", "labels": [
+        (0, (1078, 743)), (10, (1055, 720)), (20, (1043, 681)), (30, (1030, 643)), (40, (1042, 605)),
+        (50, (1054, 567)), (60, (1080, 540)), (70, (1113, 512)), (80, (1152, 505)), (90, (1188, 505)),
+        (100, (1228, 520)), (110, (1268, 540)), (120, (1283, 576)), (130, (1298, 607)), (140, (1300, 643)),
+        (160, (1298, 680)), (180, (1277, 713)), (200, (1252, 745))]},
+    "rpm": {"hub": (435, 640), "needle": 168, "unit": "1/min x 1000", "labels": [
+        (0, (343, 743)), (1000, (293, 646)), (2000, (338, 547)), (3000, (435, 505)), (4000, (533, 547)),
+        (5000, (575, 650)), (6000, (525, 742))]},
+}
+NEEDLE_COLOR = (225, 30, 25)
+
+
+def _gauge_angles(g):
+    """[(value, angle in degrees clockwise from up)] of a dial's labels,
+    angles made increasing."""
+    hx, hy = g["hub"]
+    out, prev = [], None
+    for v, (x, y) in g["labels"]:
+        a = math.degrees(math.atan2(x - hx, hy - y))
+        if prev is not None:
+            while a < prev:
+                a += 360.0
+        out.append((v, a))
+        prev = a
+    return out
+
+
+def gauge_angle(g, value):
+    pts = _gauge_angles(g)
+    value = max(pts[0][0], min(pts[-1][0], value))
+    for (v0, a0), (v1, a1) in zip(pts, pts[1:]):
+        if value <= v1:
+            return a0 + (a1 - a0) * (value - v0) / float(v1 - v0 or 1)
+    return pts[-1][1]
+
+
+def _erase_needles(photo):
+    """The photo with its own needles (red, resting near 0) filled in: the
+    needle's axis is fitted through its red pixels, and a band along it is
+    blended across from the dial face on either side."""
+    import numpy as np
+    a = np.asarray(photo).astype(float)
+    out = a.copy()
+    H, W = a.shape[:2]
+    yy, xx = np.mgrid[0:H, 0:W]
+    red = (a[..., 0] - a[..., 1] > 50) & (a[..., 0] > 110)
+    half, side = 16, 20         # band half width (needle + its shadow), face sample
+    for g in CLUSTER_GAUGES.values():
+        hx, hy = g["hub"]
+        rest = gauge_angle(g, g["labels"][0][0])
+        r = np.hypot(xx - hx, yy - hy)
+        ang = np.degrees(np.arctan2(xx - hx, hy - yy))
+        diff = (ang - rest + 180.0) % 360.0 - 180.0
+        ys, xs = np.nonzero(red & (r > 25) & (r < g["needle"] + 20) & (np.abs(diff) < 25))
+        if len(xs) < 20:
+            continue
+        mx, my = xs.mean(), ys.mean()
+        cov = np.cov(np.vstack((xs - mx, ys - my)))
+        ux, uy = np.linalg.eigh(cov)[1][:, -1]
+        if ux * (mx - hx) + uy * (my - hy) < 0:
+            ux, uy = -ux, -uy
+        px, py = -uy, ux
+        tt = (xs - hx) * ux + (ys - hy) * uy
+        # the fitted axis, through the needle's pixels, from near the hub out
+        ox, oy = mx - ux * ((mx - hx) * ux + (my - hy) * uy), my - uy * ((mx - hx) * ux + (my - hy) * uy)
+
+        def at(t, sft):
+            x = int(round(ox + ux * t + px * sft))
+            y = int(round(oy + uy * t + py * sft))
+            return min(max(x, 0), W - 1), min(max(y, 0), H - 1)
+        for t10 in range(int(max(20, tt.min() - 2) * 10), int((tt.max() + 6) * 10)):
+            t = t10 / 10.0
+            xl, yl = at(t, -side)
+            xr, yr = at(t, side)
+            cl, cr = a[yl, xl], a[yr, xr]
+            for s10 in range(-half * 10, half * 10 + 1, 5):
+                sft = s10 / 10.0
+                x, y = at(t, sft)
+                f = (sft + side) / (2.0 * side)
+                out[y, x] = cl * (1 - f) + cr * f
+    img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGB")
+    # The resting needles lay across the "0" of each scale: put it back.
+    from PIL import ImageDraw, ImageFont
+    try:
+        font = ImageFont.truetype("arialbd.ttf", 34)
+    except OSError:
+        font = ImageFont.load_default()
+    d = ImageDraw.Draw(img)
+    for g in CLUSTER_GAUGES.values():
+        v, (x, y) = g["labels"][0]
+        d.text((x, y), str(v), fill=(236, 236, 236), font=font, anchor="mm")
+    return img
+
+
+def _cluster_base(app, width, background):
+    """The cluster at display width, cached: the photo turned level, its own
+    needles painted over, cropped to the cluster, the white surround in
+    `background`; with the screen mask and box, the hub patches and the
+    photo-to-display transform."""
+    import numpy as np
+    from PIL import ImageDraw, ImageFilter
+    cache = app.__dict__.setdefault("_cluster_bases", {})
+    key = (width, background)
+    if key in cache:
+        return cache[key]
+    photo = getattr(app, "_cluster_photo", None)
+    if photo is None:
+        photo = app._cluster_photo = _straight(Image.open(CLUSTER_PHOTO).convert("RGB"))
+        app._cluster_mask = _cluster_mask(photo)
+    clean = _erase_needles(photo)
+    g = np.asarray(photo.convert("L"))
+    ys, xs = np.nonzero(g < 235)
+    crop = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1) if len(xs) else \
+        (0, 0, photo.width, photo.height)
+    out = clean.crop(crop)
+    if background:
+        # the photo's white surround in the colour behind the cluster (the
+        # light area joined to the photo's corners, so the chrome highlights
+        # inside the cluster stay; .copy(): an image over a numpy buffer
+        # ignores floodfill)
+        a = np.asarray(out).copy()
+        light = Image.fromarray(((a.min(axis=2) > 190) * 255).astype(np.uint8), "L").copy()
+        for corner in ((0, 0), (light.width - 1, 0), (0, light.height - 1),
+                       (light.width - 1, light.height - 1)):
+            if light.getpixel(corner) == 255:
+                ImageDraw.floodfill(light, corner, 128)
+        ring = Image.fromarray(((np.asarray(light) == 128) * 255).astype(np.uint8), "L")
+        surround = np.asarray(ring.filter(ImageFilter.MaxFilter(3))) == 255
+        a[surround] = Image.new("RGB", (1, 1), background).getpixel((0, 0))
+        out = Image.fromarray(a, "RGB")
+    k = width / float(out.width)
+    size = (width, max(1, int(round(out.height * k))))
+    base = out.resize(size, Image.LANCZOS)
+    mask = app._cluster_mask.crop(crop).resize(size, Image.LANCZOS)
+    box = mask.getbbox() or (0, 0, size[0], size[1])
+
+    def to_disp(x, y):
+        return (x - crop[0]) * k, (y - crop[1]) * k
+    hubs = []
+    for gname, gg in CLUSTER_GAUGES.items():
+        hx, hy = to_disp(*gg["hub"])
+        r = 26 * k
+        patch_box = tuple(int(round(v)) for v in (hx - r, hy - r, hx + r, hy + r))
+        patch = base.crop(patch_box)
+        pm = Image.new("L", patch.size, 0)
+        ImageDraw.Draw(pm).ellipse((0, 0, patch.size[0] - 1, patch.size[1] - 1), fill=255)
+        hubs.append((patch, patch_box[:2], pm))
+    cache[key] = {"img": base, "mask": mask, "box": box, "k": k, "to_disp": to_disp, "hubs": hubs}
+    return cache[key]
+
+
+def _draw_needles(app, base, img, values):
+    """Needles at `values` {"speed": mph, "rpm": 1/min}, drawn 3x
+    supersampled, with the photo's hub caps put back on top."""
+    from PIL import ImageDraw
+    S = 3
+    W, H = img.size
+    over = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(over)
+    k = base["k"]
+    for gname, g in CLUSTER_GAUGES.items():
+        a = math.radians(gauge_angle(g, values.get(gname, 0.0)))
+        hx, hy = base["to_disp"](*g["hub"])
+        L = g["needle"] * k
+        ux, uy = math.sin(a), -math.cos(a)
+        px, py = -uy, ux
+        w0, w1 = 4.5 * k, 1.4 * k
+        pts = [(hx + px * w0, hy + py * w0), (hx + ux * L + px * w1, hy + uy * L + py * w1),
+               (hx + ux * L - px * w1, hy + uy * L - py * w1), (hx - px * w0, hy - py * w0)]
+        d.polygon([(x * S, y * S) for x, y in pts], fill=NEEDLE_COLOR + (255,))
+    over = over.resize((W, H), Image.LANCZOS)
+    img.paste(over, (0, 0), over)
+    for patch, pos, pm in base["hubs"]:
+        img.paste(patch, pos, pm)
+
+
+def cluster_image(app, info, width=900, background=None, gauges=None):
     """The instrument cluster: the photo with the guidance display (the
     firmware pictogram, bar, distance and road) in its middle screen
-    (_cluster_mask()); `info` None = the screen off (the photo as it is).
-    A plain dark frame if the photo is missing. PIL RGB."""
+    (_cluster_mask()); `info` None = the screen off. `gauges` {"speed": mph,
+    "rpm": 1/min} sets the needles (0 when missing). A plain dark frame if
+    the photo is missing. PIL RGB."""
     canvas = (guidance_canvas(app, info) if info else Image.new("RGBA", (400, 309), (0, 0, 0, 255))).convert("RGB")
     if os.path.exists(CLUSTER_PHOTO):
-        photo = getattr(app, "_cluster_photo", None)
-        if photo is None:
-            photo = app._cluster_photo = _straight(Image.open(CLUSTER_PHOTO).convert("RGB"))
-            app._cluster_mask = _cluster_mask(photo)
-        mask = app._cluster_mask
-        bx0, by0, bx1, by1 = mask.getbbox() or (0, 0, photo.width, photo.height)
-        sw, sh = bx1 - bx0, by1 - by0
-        k = min(sw / float(canvas.width), sh / float(canvas.height))
-        cw, ch = int(canvas.width * k), int(canvas.height * k)
-        screen = Image.new("RGB", (sw, sh), (0, 0, 0))
-        screen.paste(canvas.resize((cw, ch), Image.LANCZOS), ((sw - cw) // 2, (sh - ch) // 2))
-        out = photo.copy()
+        base = _cluster_base(app, width, background)
+        img = base["img"].copy()
         if info:
-            out.paste(screen, (bx0, by0), mask.crop((bx0, by0, bx1, by1)))
-        crop = getattr(app, "_cluster_crop", None)
-        if crop is None:
-            # the cluster itself, without the photo's white margins
-            import numpy as np
-            g = np.asarray(photo.convert("L"))
-            ys, xs = np.nonzero(g < 235)
-            crop = app._cluster_crop = ((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
-                                        if len(xs) else (0, 0, photo.width, photo.height))
-        out = out.crop(crop)
-        if background:
-            # the photo's white surround in the colour behind the cluster
-            # (the light area joined to the photo's corners, so the chrome
-            # highlights inside the cluster stay)
-            import numpy as np
-            from PIL import ImageDraw, ImageFilter
-            a = np.asarray(out).copy()
-            # (.copy(): an image over a numpy buffer ignores floodfill)
-            light = Image.fromarray(((a.min(axis=2) > 190) * 255).astype(np.uint8), "L").copy()
-            for corner in ((0, 0), (light.width - 1, 0), (0, light.height - 1),
-                           (light.width - 1, light.height - 1)):
-                if light.getpixel(corner) == 255:
-                    ImageDraw.floodfill(light, corner, 128)
-            ring = Image.fromarray(((np.asarray(light) == 128) * 255).astype(np.uint8), "L")
-            surround = np.asarray(ring.filter(ImageFilter.MaxFilter(3))) == 255
-            a[surround] = Image.new("RGB", (1, 1), background).getpixel((0, 0))
-            out = Image.fromarray(a, "RGB")
-        kk = width / float(out.width)
-        return out.resize((width, max(1, int(out.height * kk))), Image.LANCZOS)
+            bx0, by0, bx1, by1 = base["box"]
+            sw, sh = bx1 - bx0, by1 - by0
+            k = min(sw / float(canvas.width), sh / float(canvas.height))
+            cw, ch = max(1, int(canvas.width * k)), max(1, int(canvas.height * k))
+            screen = Image.new("RGB", (sw, sh), (0, 0, 0))
+            screen.paste(canvas.resize((cw, ch), Image.LANCZOS), ((sw - cw) // 2, (sh - ch) // 2))
+            img.paste(screen, (bx0, by0), base["mask"].crop((bx0, by0, bx1, by1)))
+        _draw_needles(app, base, img, gauges or {})
+        return img
     base = Image.new("RGB", (width, int(width * 0.42)), (24, 24, 26))
     x0, y0 = int(width * 0.36), int(width * 0.06)
     x1, y1 = int(width * 0.64), int(width * 0.36)

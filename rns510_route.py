@@ -30,7 +30,8 @@ FERRY_CLASSES = (9, 11)
 WALKWAY_CLASS = 10
 RAMP_CLASS = 5
 SNAP_MAX_M = 400.0
-MERGE_M = 40.0              # turns closer than this are merged into one manoeuvre          # farthest a start / destination may be from a road
+MERGE_M = 40.0              # turns closer than this are merged into one manoeuvre
+LANE_LOOKBACK_M = 200.0     # how far back along the approach lanes are looked for          # farthest a start / destination may be from a road
 CELL = 1000                 # tile lookup cache cell, 1/100000 degree (0.01 deg)
 
 
@@ -390,10 +391,88 @@ class Router:
         steps.append(Step(gtg, gi, gfwd, gpart, polyline_length_m(gpart)))
         return Leg(steps, s[3], g[3])
 
+    # detailed geometry -------------------------------------------------------
+    def refine(self, route, opts=None):
+        """The route with every step on a generalized layer (mg1-mg4)
+        replaced by the mp0 path between the same two junctions, so the
+        line follows the real roads and the manoeuvres and lanes come from
+        the detailed network; a step keeps its generalized form if no mp0
+        path is found."""
+        opts = opts or {}
+        with self.lock:
+            legs = []
+            changed = False
+            for leg in route.legs:
+                steps = []
+                for st in leg.steps:
+                    if st.tg.layer == "mp0" or len(st.points) < 2:
+                        steps.append(st)
+                        continue
+                    sub = self._mp0_path(key_of(*st.points[0]), key_of(*st.points[-1]), opts,
+                                         st.length * 1.6 + 400.0)
+                    if sub:
+                        steps.extend(sub)
+                        changed = True
+                    else:
+                        steps.append(st)
+                legs.append(Leg(steps, leg.src, leg.dst))
+            return Route(legs, self) if changed else route
+
+    def _mp0_path(self, a, b, opts, limit_m, max_expanded=40000):
+        """mp0 steps from junction key `a` to `b`, searched inside the
+        ellipse with foci a, b and major axis `limit_m`; None if not found."""
+        if a == b:
+            return []
+        mode = opts.get("mode", "fastest")
+        heap, best, prev = [(0.0, 0, 0.0, a)], {a: 0.0}, {}
+        counter, expanded, settled = 0, 0, set()
+        while heap:
+            f, _, gcost, u = heapq.heappop(heap)
+            if u == b:
+                break
+            if u in settled or gcost > best.get(u, float("inf")):
+                continue
+            settled.add(u)
+            expanded += 1
+            if expanded > max_expanded:
+                return None
+            pin = prev.get(u)
+            seen = set()
+            for tg, i in self.edges_at("mp0", u):
+                if not self._usable(tg, i, opts):
+                    continue
+                fwd = tg.a[i] == u
+                if not (tg.l2r[i] if fwd else tg.r2l[i]):
+                    continue
+                v = tg.b[i] if fwd else tg.a[i]
+                if v == u or key_dist_m(v, a) + key_dist_m(v, b) > limit_m:
+                    continue
+                sig = (v, round(tg.length[i]))
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                if pin is not None and pin[1] is tg and (pin[2], i) in tg.bans:
+                    continue
+                c = gcost + self._cost(tg.length[i], self.speed_kmh(tg, i, fwd), mode)
+                if c < best.get(v, float("inf")):
+                    best[v] = c
+                    prev[v] = (u, tg, i, fwd)
+                    counter += 1
+                    heapq.heappush(heap, (c + self._h(v, b, mode), counter, c, v))
+        if b not in prev:
+            return None
+        steps, k = [], b
+        while k != a:
+            u, tg, i, fwd = prev[k]
+            steps.append(Step(tg, i, fwd, tg.points(i, fwd), tg.length[i]))
+            k = u
+        steps.reverse()
+        return steps
+
 
 class Step:
     """One driven segment (or part of one)."""
-    __slots__ = ("tg", "i", "forward", "points", "length", "time", "name", "klass")
+    __slots__ = ("tg", "i", "forward", "points", "length", "time", "name", "klass", "oneway", "turn")
 
     def __init__(self, tg, i, forward, points, length):
         self.tg, self.i, self.forward = tg, i, forward
@@ -402,6 +481,13 @@ class Step:
         self.time = self.length / (Router.speed_kmh(tg, i, forward) / 3.6)
         self.name = tg.name(i)
         self.klass = tg.klass[i]
+        self.oneway = bool(tg.l2r[i]) != bool(tg.r2l[i])
+        # how far the segment itself bends along its points (degrees, +right)
+        t, pts = 0.0, points
+        for p0, p1, p2 in zip(pts, pts[1:], pts[2:]):
+            b1, b2 = bearing(p0[0], p0[1], p1[0], p1[1]), bearing(p1[0], p1[1], p2[0], p2[1])
+            t += (b2 - b1 + 180.0) % 360.0 - 180.0
+        self.turn = t
 
 
 class Leg:
@@ -412,6 +498,126 @@ class Leg:
 
 
 # --------------------------------------------------------------- manoeuvres
+
+# Parcel lane arrow bits (Parcel Lanes: bit 0 straight, 1 slight right, 2
+# right, 3 sharp right, 4 U-turn, 5 sharp left, 6 left, 7 slight left) as the
+# firmware's lane masks (Lane.info).
+LANE_BIT_TO_MASK = {0: 16, 1: 8, 2: 4, 3: 1, 4: 256, 5: 128, 6: 64, 7: 32}
+LANE_NO_ARROW, LANE_RECOMMENDED = 512, 1024
+# The parcel arrow bit for a manoeuvre's direction.
+PICTOGRAM_LANE_BIT = {"Turn-045_r": 1, "Turn-090_r": 2, "Turn-135_r": 3, "U-Turn-Right": 4, "U-Turn-Left": 4,
+                      "Turn-135_l": 5, "Turn-090_l": 6, "Turn-045_l": 7, "Exit_R": 1, "Exit_L": 7}
+
+
+def lane_masks(step, next_step, pictogram):
+    """The lane plate for arriving at a junction on `step` and leaving on
+    `next_step`: the firmware lane masks of the lanes running that way,
+    recommended (+1024) those whose lane connection leads onto the next
+    road, else those whose arrow points the manoeuvre's way. [] when the
+    segment has no lane arrows (mp0 only)."""
+    tg = step.tg
+    if tg.layer != "mp0":
+        return []
+    try:
+        rec = tg.ts.lanes.get(step.i)
+    except Exception:
+        rec = None
+    if not rec or not rec.get("lanes"):
+        return []
+    flow = 2 if step.forward else 3
+    allw = rec["lanes"]
+    idx = [k for k, ln in enumerate(allw) if ln["flow"] == flow]
+    if not idx:
+        return []
+    lanes = [allw[k] for k in idx]
+    if all(ln["arrows"] in (0, 0xFF, 0x3FF) for ln in lanes):
+        return []
+    want_bit = PICTOGRAM_LANE_BIT.get(pictogram, 0)
+    # lanes leading onto the next road (lane_conn at the arriving end)
+    good = set()
+    end = "right" if step.forward else "left"
+    if next_step is not None and next_step.tg is tg:
+        for c in rec.get("connections", []):
+            if c.get("end") != end:
+                continue
+            if any(a.get("exit_seg") == next_step.i for a in c.get("arms", [])):
+                good |= {f - 1 for f, _t in c.get("pairs", [])}
+    # arrows on the manoeuvre's side count: right (1-3), left (5-7)
+    side = {1: (1, 2, 3), 2: (2, 1, 3), 3: (3, 2, 1), 5: (5, 6, 7), 6: (6, 7, 5), 7: (7, 6, 5),
+            0: (0,), 4: (4,)}.get(want_bit, (want_bit,))
+    out = []
+    for pos, (k, ln) in enumerate(zip(idx, lanes)):
+        arrows = ln["arrows"] & 0xFF
+        if arrows in (0, 0xFF):
+            mask = LANE_NO_ARROW
+            match = None
+        else:
+            bits = [b for b in range(8) if arrows >> b & 1]
+            match = next((b for b in side if b in bits), None)
+            mask = LANE_BIT_TO_MASK[match if match is not None else bits[0]]
+        recommended = (k in good) if good else (match is not None)
+        out.append(mask | (LANE_RECOMMENDED if recommended and mask != LANE_NO_ARROW else 0))
+    # Lanes are stored left to right for left->right traffic (flow 2) and
+    # right to left for flow 3 (right-turn arrows sit at the end of flow-2
+    # lists and the start of flow-3 lists): shown left to right.
+    return out if step.forward else out[::-1]
+
+
+# Roundabouts: a run of short one-way steps turning left by at least this
+# much in all (right-hand traffic circulates anticlockwise).
+ROUNDABOUT_TURN = -150.0
+ROUNDABOUT_TURN_MIN = -100.0    # enough with three or more ring steps
+ROUNDABOUT_STEP_M, ROUNDABOUT_RUN_M = 120.0, 500.0
+
+
+def roundabout_pictogram(exit_angle):
+    """Roundabout-RHD-<exit> for the angle between entering and leaving."""
+    a = abs(exit_angle)
+    side = "r" if exit_angle > 0 else "l"
+    if a < 25:
+        return "Roundabout-RHD-000"
+    if a < 70:
+        return "Roundabout-RHD-045_" + side
+    if a < 120:
+        return "Roundabout-RHD-090_" + side
+    if a < 160:
+        return "Roundabout-RHD-135_" + side
+    return "Roundabout-RHD-180"
+
+
+def find_roundabouts(steps):
+    """[(first, last)] step index runs that drive around a roundabout."""
+    def ring(st):   # a one-way, short, non-ramp step (loop ramps turn too)
+        return st.oneway and st.length <= ROUNDABOUT_STEP_M and st.klass != RAMP_CLASS
+    out, i, n = [], 0, len(steps)
+    while i < n:
+        if not ring(steps[i]):
+            i += 1
+            continue
+        j, total, length = i, 0.0, 0.0
+        best = None
+        while j < n and ring(steps[j]) and length <= ROUNDABOUT_RUN_M:
+            total += steps[j].turn
+            if j > i:
+                a, b = steps[j - 1].points, steps[j].points
+                if len(a) >= 2 and len(b) >= 2:
+                    b1 = bearing(a[-2][0], a[-2][1], a[-1][0], a[-1][1])
+                    b2 = bearing(b[0][0], b[0][1], b[1][0], b[1][1])
+                    total += (b2 - b1 + 180.0) % 360.0 - 180.0
+            length += steps[j].length
+            # Straight across, the ring part turns about 120-150 degrees
+            # left; a left turn over a divided road is one or two links of
+            # about 90 degrees.
+            if total <= ROUNDABOUT_TURN or (total <= ROUNDABOUT_TURN_MIN and j - i >= 2):
+                best = j
+            j += 1
+        if best is not None and best > i:
+            out.append((i, best))
+            i = best + 1
+        else:
+            i += 1
+    return out
+
 
 def turn_pictogram(angle, deg_out, klass_in, klass_out, left_hand=False):
     """Firmware pictogram name (PictogramDescriptions_*: Turn-045_r, Exit_R,
@@ -470,8 +676,24 @@ class Route:
         at = 0.0
         leg_ends = iter(self.leg_end)
         next_leg_end = next(leg_ends, None)
-        for a, b in zip(steps, steps[1:]):
+        rings = {first: last for first, last in find_roundabouts(steps)}
+        skip_to = -1
+        for si, (a, b) in enumerate(zip(steps, steps[1:])):
             at += a.length
+            if si < skip_to:
+                continue
+            if si + 1 in rings:
+                # entering a roundabout: one manoeuvre, by the exit's angle
+                last = rings[si + 1]
+                if last + 1 < len(steps) and len(a.points) >= 2 and len(steps[last + 1].points) >= 2:
+                    p0, p1 = a.points[-2], a.points[-1]
+                    x = steps[last + 1].points
+                    ang = (bearing(x[0][0], x[0][1], x[1][0], x[1][1]) - bearing(p0[0], p0[1], p1[0], p1[1])
+                           + 180.0) % 360.0 - 180.0
+                    out.append({"pictogram": roundabout_pictogram(ang), "at": at, "name": steps[last + 1].name,
+                                "angle": ang, "stop": False, "lanes": [], "arms": []})
+                    skip_to = last + 1
+                    continue
             while next_leg_end is not None and at >= next_leg_end - 1e-6:
                 out.append({"pictogram": "Arrived", "at": next_leg_end, "name": "", "angle": 0.0, "stop": True})
                 next_leg_end = next(leg_ends, None)
@@ -498,14 +720,45 @@ class Route:
             if pic is None:
                 if abs(ang) >= 25:
                     out.append({"pictogram": None, "at": at, "name": b.name or "", "angle": ang,
-                                "stop": False, "raw": ang, "deg": deg})
+                                "stop": False, "raw": ang, "deg": deg, "lanes": []})
                 continue
+            lanes = []
+            # the lanes of the arriving road; at a short junction link,
+            # those of the road before it (up to LANE_LOOKBACK_M back)
+            back, k = 0.0, si
+            while k >= 0 and back <= LANE_LOOKBACK_M and not lanes:
+                try:
+                    lanes = lane_masks(steps[k], b if k == si else None, pic)
+                except Exception:
+                    lanes = []
+                back += steps[k].length
+                k -= 1
             out.append({"pictogram": pic, "at": at, "name": b.name or "", "angle": ang, "stop": False,
-                        "raw": ang, "deg": deg})
+                        "raw": ang, "deg": deg, "lanes": lanes, "arms": self._arms(router, a, b, bi)})
         while next_leg_end is not None:
             out.append({"pictogram": "Arrived", "at": next_leg_end, "name": "", "angle": 0.0, "stop": True})
             next_leg_end = next(leg_ends, None)
         return [m for m in out if m["pictogram"]]
+
+    @staticmethod
+    def _arms(router, a, b, bin_):
+        """Directions of the other roads at the junction between steps a and
+        b, relative to the way the car arrives (degrees, +right)."""
+        key = key_of(*a.points[-1])
+        out = []
+        try:
+            edges = list(router.edges_at(a.tg.layer, key))
+        except Exception:
+            return out
+        for tg, i in edges:
+            if (tg is a.tg and i == a.i) or (tg is b.tg and i == b.i):
+                continue
+            pts = tg.points(i, tg.a[i] == key)
+            if len(pts) < 2:
+                continue
+            br = bearing(pts[0][0], pts[0][1], pts[1][0], pts[1][1])
+            out.append((br - bin_ + 180.0) % 360.0 - 180.0)
+        return out
 
     def locate(self, lon, lat, hint=0.0, window_m=600.0):
         """(metres along the route, distance from it) of the point of the

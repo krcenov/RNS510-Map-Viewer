@@ -198,7 +198,12 @@ ROUTE_COLOR = "#3a5fd8"
 ROUTE_OFF_M = 45.0
 ROUTE_REROUTE_S = 3.0
 GUIDANCE_FOLLOW_M = 1500.0
+LANE_SHOW_M = 500.0          # the lane plate shows this close to a manoeuvre
 CLUSTER_WIDTH_PX = 500       # the instrument cluster above the checkboxes
+# Engine speed for the rev counter: the viewer's own five-speed gearbox (the
+# upper km/h of each gear) between 1200 and 3800 1/min, idle 800 1/min.
+GEAR_TOP_KMH = (20.0, 40.0, 65.0, 95.0, 135.0, 250.0)
+IDLE_RPM = 800.0
 DEST_FLAG_POLE_COLOR = "#202020"
 TMC_MIN_JUMP_SPAN_DEG = 0.003     # TMC-code search loads at least this much around the stretch
 TMC_MIN_ZOOM_SPAN_M = 600         # ... and zooms to fit it, no closer than this
@@ -6122,6 +6127,11 @@ class App:
         destination already set, the firmware menus first ask "New
         destination" or "Stopover" (Menu_NAV_DEST_REQUEST_NEW_OR_INTDEST_DECIDE)."""
         cur = self.hmi.destination
+        if getattr(self, "_next_dest_stopover", False):
+            # "Enter stopover destination" (map bar push-up): this one is a stopover.
+            self._next_dest_stopover = False
+            if cur:
+                return self.hmi_add_stopover(entry)
         if ask and fwm.available(self) and cur and (cur["lon"], cur["lat"]) != (entry["lon"], entry["lat"]):
             def stopover():
                 self.hmi_add_stopover(entry)
@@ -6309,6 +6319,9 @@ class App:
             self._sim_pos = [lon2, lat2]
             self._sim_arrival()
         self._sim_frame()
+        if now - getattr(self, "_cluster_t", 0) > 0.1:
+            self._cluster_t = now
+            self._cluster_update()
         if keys or v:
             self._sim_job = self.root.after(SIM_TICK_MS, self._sim_tick)
             if now - getattr(self, "_sim_status_t", 0) > 0.5:
@@ -6445,6 +6458,7 @@ class App:
                 self._set_status("NAV: route %s, %s (%.1f s)." % (
                     rroute.format_distance(result.length), rroute.format_duration(result.time),
                     time.time() - t0))
+                self._refine_route(result, opts)
             if self.center_lon is not None:
                 self._redraw()
             fwm.refresh_all(self) if fwm.available(self) else None
@@ -6453,10 +6467,30 @@ class App:
                 self.hmi_route_changed()
         BackgroundTask(self.root, work, lambda msg: None, done).start()
 
+    def _refine_route(self, route, opts):
+        """Swap in the route on the detailed roads (Router.refine()) once it
+        is ready, unless a newer route has replaced it meanwhile."""
+        router = self._router
+        if router is None or all(st.tg.layer == "mp0" for leg in route.legs for st in leg.steps):
+            return
+        self._route_refining = True
+
+        def done(result, error):
+            self._route_refining = False
+            if error is not None or result is None or self.route is not route or result is route:
+                return
+            lon, lat = self.car_position()
+            self.route = result
+            self._route_along = result.locate(lon, lat, 0.0, window_m=1e9)[0]
+            if self.center_lon is not None:
+                self._redraw()
+        BackgroundTask(self.root, lambda progress: router.refine(route, opts), lambda m: None, done).start()
+
     def wait_route(self, timeout=60.0):
         """Block (pumping Tk) until no route calculation runs (tests)."""
         end = time.time() + timeout
-        while (self._route_busy or self._route_again) and time.time() < end:
+        while (self._route_busy or self._route_again or getattr(self, "_route_refining", False)) \
+                and time.time() < end:
             self.root.update()
             time.sleep(0.02)
 
@@ -6491,7 +6525,9 @@ class App:
         if d > GUIDANCE_FOLLOW_M:
             return {"pictogram": "Follow", "distance": d, "street": r.street_at(along), "dest": dest["name"]}
         return {"pictogram": m["pictogram"], "distance": d,
-                "street": m["name"] or r.street_at(along), "dest": dest["name"]}
+                "street": m["name"] or r.street_at(along), "dest": dest["name"],
+                "lanes": list(m.get("lanes") or []) if d <= LANE_SHOW_M else [],
+                "arms": list(m.get("arms") or [])}
 
     def _guidance_tick(self):
         try:
@@ -6536,19 +6572,39 @@ class App:
         # The unit off (no map yet): the cluster's screen stays dark. On: the
         # compass for the car's heading, or the guidance display.
         info = self.guidance_info() if self.center_lon is not None else None
+        gauges = self.cluster_gauges()
         key = (tuple(sorted((k, str(v if not isinstance(v, float) else round(v / 10)))
-                            for k, v in info.items())) if info else None, self.hmi_fw.skin_name)
+                            for k, v in info.items())) if info else None, self.hmi_fw.skin_name,
+               round(gauges["speed"]), int(gauges["rpm"] // 50))
         if not lab.winfo_ismapped():
             lab.pack(after=self._cluster_anchor, pady=(0, 4))     # centred horizontally
             force = True
         if not force and key == self._cluster_key:
             return
         self._cluster_key = key
-        img = fwm.cluster_image(self, info, width=CLUSTER_WIDTH_PX, background=SEARCH_PANEL_BG)
+        img = fwm.cluster_image(self, info, width=CLUSTER_WIDTH_PX, background=SEARCH_PANEL_BG, gauges=gauges)
         self._cluster_img = img
         photo = ImageTk.PhotoImage(img)
         lab.configure(image=photo)
         lab.image = photo
+
+    def cluster_gauges(self):
+        """The cluster's needles: {"speed": mph (the dial is in mph), "rpm"}
+        from the simulated car; 0 with the unit off."""
+        if self.center_lon is None:
+            return {"speed": 0.0, "rpm": 0.0}
+        v = abs(self.car_speed)
+        lo = 0.0
+        rpm = IDLE_RPM
+        if v > 0.5:
+            for hi in GEAR_TOP_KMH:
+                if v <= hi:
+                    rpm = 1200.0 + (v - lo) / (hi - lo) * 2600.0
+                    break
+                lo = hi
+            else:
+                rpm = 3800.0
+        return {"speed": v / 1.609344, "rpm": rpm}
 
     def _split_screen_watch(self):
         """Show the split screen (Setup Map "Split-screen") with the map."""
