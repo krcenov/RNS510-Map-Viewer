@@ -7,10 +7,11 @@ Run with:
 
 Needs a firmware image (rns510_fwmenus.DEFAULT_FIRMWARE) and the reference
 disc at BASE/Archives/CD_8555.ISO; skipped (exit 0) when either is
-missing. test_map_viewer.py covers the viewer with the firmware menus off.
+missing. test_map_viewer.py covers the map drawing and the map data.
 
-The window is fully transparent: everything is checked from the viewer's
-state and from the images it hands to OpenGL, never from a screen capture.
+The window is on screen so every step can be watched, and may be
+minimised: the checks read the viewer's state and the images it hands to
+OpenGL, never the screen. The window title names the check running.
 """
 import os
 import sys
@@ -39,16 +40,36 @@ class Ev:
         self.x, self.y = x, y
 
 
+def clear_window(root):
+    """Empty a window another viewer was built in: cancel its timers, drop
+    its key bindings and menu bar, destroy its widgets."""
+    for job in root.tk.splitlist(root.tk.call("after", "info")):
+        try:
+            root.after_cancel(job)
+        except Exception:
+            pass
+    for seq in root.bind_all():
+        root.unbind_all(seq)
+    root.config(menu="")
+    for child in list(root.children.values()):
+        child.destroy()
+    root.update()
+
+
 class Harness:
-    def __init__(self):
+    def __init__(self, root=None):
         import tkinter as tk
         viewer.VIEWER_CONFIG_PATH = os.path.join(tempfile.mkdtemp(), "cfg.json")
-        self.root = tk.Tk()
-        self.root.attributes("-alpha", 0.0)
+        if root is None:
+            root = tk.Tk()
+        else:
+            clear_window(root)
+        self.root = root
+        self.root.attributes("-alpha", 1.0)    # on screen to be watched;
+        # minimising it is fine, nothing here reads the screen
         self.app = viewer.App(self.root)
-        # the cluster above the checkboxes is off for the layout checks
-        # (check_route turns it on)
-        self.app.cluster_var.set(False)
+        # the cluster above the checkboxes stays on, as in normal use
+        self.app.cluster_var.set(True)
         self.app.speak_enabled = False         # announcements as text only
         self.root.geometry("1500x950+10+10")
         end = time.time() + 90
@@ -67,13 +88,18 @@ class Harness:
             self.root.update()
             time.sleep(0.02)
 
-    def load_map(self, span_m=1000):
+    def load_map(self, span_m=1000, data=None):
+        """Load the disc, or finish loading `data` another suite opened."""
         app = self.app
-        data = viewer.MapData(ISO_PATH)
-        data.load()
-        data.load_heavy_layer()
+        if data is None:
+            data = viewer.MapData(ISO_PATH)
+            data.load()
+        data.set_trim_oscillation(False)       # the viewer's own default
+        if not data.mp0_ready:
+            data.load_heavy_layer()
         data.load_bbox_indexes()
-        data.load_poi_data()
+        if not data.poi_ready:
+            data.load_poi_data()
         app.data = data
         lon, lat = SOFIA
         w, h = app.canvas.winfo_width(), app.canvas.winfo_height()
@@ -136,7 +162,7 @@ def check_layout(t):
     sw, sh = app.screen_frame.winfo_width(), app.screen_frame.winfo_height()
     cw, ch = app.canvas.winfo_width(), app.canvas.winfo_height()
     assert cw >= sw - 10 and ch >= sh - 10, "canvas %dx%d must fill the screen %dx%d" % (cw, ch, sw, sh)
-    assert not app.status_bar.winfo_ismapped(), "the status strip is hidden when the firmware is there"
+    assert not app.status_bar.winfo_manager(), "the status strip is hidden when the firmware is there"
     log("layout: canvas %dx%d fills the screen opening, status strip hidden -- OK" % (cw, ch))
 
 
@@ -704,7 +730,7 @@ def check_route(t):
     app.cluster_var.set(True)
     app._cluster_update(force=True)
     t.settle()
-    assert app.cluster_label.winfo_ismapped() and app._cluster_img.size[0] == viewer.CLUSTER_WIDTH_PX
+    assert app.cluster_label.winfo_manager() and app._cluster_img.size[0] == viewer.CLUSTER_WIDTH_PX
     # Route push-up lists
     lst = fwm.maneuver_list(app)
     t.settle()
@@ -743,7 +769,9 @@ def check_route(t):
     assert app.route is None
     app.cluster_var.set(False)
     app._cluster_update()
-    assert not app.cluster_label.winfo_ismapped()
+    assert not app.cluster_label.winfo_manager(), "the cluster hides when switched off"
+    app.cluster_var.set(True)
+    app._cluster_update(force=True)
     app.hmi.destination, app.hmi.stopovers = None, []
     app.hmi_car_centre()
     t.settle()
@@ -865,8 +893,6 @@ def check_demo_and_extras(t):
     app.cluster_next_page()
     app.trip_reset()
     assert app.trip["dist_m"] == 0
-    app.cluster_var.set(False)
-    app._cluster_update()
     # 3D: tilt about the car, centre point y 330, projection round trip
     app.hmi_set_3d(True)
     t.settle()
@@ -982,36 +1008,124 @@ def check_route_extras(t):
         "3D labels upright, waypoint tour recorded / saved / guided -- OK")
 
 
+def check_traffic_and_more(t):
+    """Test traffic, day/night by the sun, permanent blocks, SD vCards."""
+    import rns510_route as rr
+    app = t.app
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+    lon, lat = SOFIA
+    # test traffic along a route
+    app.hmi_go_to_destination(hmi.HmiState.entry("TRAFFIC DEST", 23.3800, 42.7100), ask=False)
+    app.wait_route()
+    app.traffic_var.set(True)
+    app.hmi_traffic_toggled()
+    end = time.time() + 120
+    while getattr(app, "_traffic_busy", False) and time.time() < end:
+        t.settle(5)
+    evs = app.traffic_events
+    assert evs, "test traffic found TMC locations"
+    assert all(e["lines"] and e["code"] for e in evs)
+    icon = app.traffic_icon_name(evs[0])
+    assert icon and icon.endswith(("_R", "_G")), icon
+    p = fwm.traffic(app)
+    t.settle()
+    assert p.screen == "Menu_TRAFFIC_TMC_OVERVIEW" and len(p.lists["List_1"]["rows"]) == len(evs)
+    p.handlers["List_1"](0)
+    t.settle(5)
+    msg = t.top()
+    assert msg.screen == "Menu_TRAFFIC_TMC_MSG" and evs[0]["text"] in msg.texts["Text_Area_1"], msg.texts
+    app.hmi_close_all()
+    app.traffic_var.set(False)
+    app.hmi_traffic_toggled()
+    assert fwm.traffic(app).screen == "Menu_TRAFFIC_TMC_NO_MSG"
+    app.hmi_close_all()
+    # day / night by sunrise and sunset at the car
+    summer_noon = time.localtime(time.mktime(time.strptime("2026-06-21 12:00", "%Y-%m-%d %H:%M")))
+    winter_eve = time.localtime(time.mktime(time.strptime("2026-12-26 18:00", "%Y-%m-%d %H:%M")))
+    assert hmi.day_night_palette("Automatic", summer_noon, lon, lat) == "Day"
+    assert hmi.day_night_palette("Automatic", winter_eve, lon, lat) == "Night"
+    rise, sset = hmi.sun_times(lon, lat, summer_noon)
+    assert 4.5 < rise < 7 and 20 < sset < 22, (rise, sset)
+    # a permanent excluded street section
+    n0 = len(app.hmi.permanent_blocks)
+    assert app.hmi_add_permanent_block((lon, lat), (lon + 0.006, lat), "TEST SECTION")
+    app.wait_route()
+    assert len(app.hmi.permanent_blocks) == n0 + 1 and app.hmi.permanent_blocks[-1]["name"] == "TEST SECTION"
+    lst = fwm.permanent_block_list(app)
+    t.settle()
+    lst.handlers["List_1"](len(app.hmi.permanent_blocks) - 1)
+    t.settle(5)
+    t.press(t.top(), "Button1_1")
+    app.wait_route()
+    assert len(app.hmi.permanent_blocks) == n0
+    app.hmi_close_all()
+    br = fwm.blocked_routes(app)
+    t.settle()
+    assert br.screen == "Menu_NAV_ROUTE_PERMANENT_MAIN"
+    app.hmi_close_all()
+    # SD destinations from a folder of vCards
+    folder = tempfile.mkdtemp()
+    with open(os.path.join(folder, "places.vcf"), "w", encoding="utf-8") as f:
+        f.write("BEGIN:VCARD\nVERSION:3.0\nFN:NDK Sofia\nADR:;;Bulgaria Sq. 1;Sofia;;1463;BG\n"
+                "GEO:42.6849;23.3189\nEND:VCARD\nBEGIN:VCARD\nVERSION:4.0\nFN:Airport\n"
+                "GEO:geo:42.6952,23.4062\nEND:VCARD\nBEGIN:VCARD\nFN:No position\nEND:VCARD\n")
+    app.hmi.settings["sd_folder"] = folder
+    cards, more = hmi.read_vcards(folder)
+    assert [c["name"] for c in cards] == ["Airport", "NDK Sofia"] and not more, cards
+    lst = fwm.sd_destinations(app)
+    t.settle()
+    assert lst.screen == "Menu_NAV_SD_DEST_VCARDS_CHOOSER" and len(lst.lists["List_1"]["rows"]) == 2
+    app.hmi.destination = None
+    lst.handlers["List_1"](1)
+    t.settle()
+    assert app.hmi.destination and app.hmi.destination["name"] == "NDK Sofia"
+    app.hmi.settings.pop("sd_folder", None)
+    app.hmi_stop_guidance()
+    app.hmi.destination = None
+    app.hmi_close_all()
+    log("test traffic (%d TMC messages, list / message), day/night by sunset, permanent excluded section "
+        "added / avoided / deleted, SD vCard destinations -- OK" % len(evs))
+
+
 def rroute_dist(a, b):
     import rns510_route as rr
     return rr.dist_m(a[0], a[1], b[0], b[1])
 
 
-def main():
+def main(shared=None):
+    """`shared` (from run_all_tests.py) may hold the "root" window and the
+    loaded "data" of a suite run before; this suite then reuses both."""
     if not os.path.exists(fwm.DEFAULT_FIRMWARE) or not os.path.exists(ISO_PATH):
         print("SKIPPED: needs %s and %s" % (fwm.DEFAULT_FIRMWARE, ISO_PATH))
         return
-    t = Harness()
-    t.load_map()
-    check_layout(t)
-    check_centre_point(t)
-    check_map_bar(t)
-    check_map_tap(t)
-    check_poi_points(t)
-    check_threshold_and_tmc(t)
-    check_map_gps(t)
-    check_preview_maps(t)
-    check_spellers(t)
-    check_palettes(t)
-    check_wait_popup(t)
-    check_nav_screens(t)
-    check_joystick(t)
-    check_driving(t)
-    check_route(t)
-    check_tours(t)
-    check_demo_and_extras(t)
-    check_route_extras(t)
-    t.root.destroy()
+    shared = shared if shared is not None else {}
+    t = Harness(shared.get("root"))
+    t.load_map(data=shared.get("data"))
+    for check in (check_layout,
+                  check_centre_point,
+                  check_map_bar,
+                  check_map_tap,
+                  check_poi_points,
+                  check_threshold_and_tmc,
+                  check_map_gps,
+                  check_preview_maps,
+                  check_spellers,
+                  check_palettes,
+                  check_wait_popup,
+                  check_nav_screens,
+                  check_joystick,
+                  check_driving,
+                  check_route,
+                  check_tours,
+                  check_demo_and_extras,
+                  check_route_extras,
+                  check_traffic_and_more):
+        t.root.title("Testing: %s" % check.__name__[6:].replace("_", " "))
+        check(t)
+    if "root" not in shared:
+        t.root.destroy()
     log("ALL FIRMWARE MENU TESTS PASSED")
 
 

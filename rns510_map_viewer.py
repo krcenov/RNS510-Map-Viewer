@@ -57,10 +57,6 @@ import rns510_hmi as hmi
 import rns510_route as rroute
 import rns510_fwmenus as fwm
 
-# Draw the menus from the head unit's own firmware screens when firmware
-# 1500's A_HDD.frg is present (rns510_fwmenus); False = simple menus only.
-FW_HMI_ENABLED = True
-
 APP_TITLE = "RNS510 Map Viewer (read-only)"
 
 # Last-opened-ISO persistence (this session): a tiny JSON file next to the
@@ -178,7 +174,6 @@ FEA_ISO_PATH = "/DB/EEUZ.FEA"
 TMC_ISO_PATH = "/DB/EEU.TMC"
 TMC_HIGHLIGHT_COLOR = "#00b8d9"   # highlighted TMC location roads
 TMC_HIGHLIGHT_WIDTH = 5
-DEST_FLAG_COLOR = "#e0201b"       # destination flag pennant
 POSITION_COLOR = "#e8461e"        # current-position ring
 # Driving simulation (arrow keys): acceleration / braking / rolling
 # deceleration in km/h per second, speed limits, steering rate, the tick, how
@@ -208,6 +203,13 @@ DEMO_TURN_KMH, DEMO_SLOW_M = 25.0, 120.0
 # Waypoint navigation: a waypoint every WP_AUTO_M while recording; a waypoint
 # counts as reached within WP_REACHED_M (the viewer's figures).
 WP_AUTO_M, WP_REACHED_M = 250.0, 30.0
+# Test traffic: events placed on real TMC locations (eeu.tmc), each a TMC
+# event category of map/mappoiicons.prop's TrafficInfo (its icon) with the
+# viewer's own wording (the unit gets the text from the broadcast).
+TRAFFIC_EVENTS = ((2, "Stationary traffic"), (7, "Queueing traffic"), (6, "Accident"), (4, "Roadworks"),
+                  (3, "Road closed"), (14, "Slow traffic"))
+TRAFFIC_MAX_EVENTS = 6
+TRAFFIC_COLOR = "#d42a1e"
 # Spoken guidance: the viewer's own English sentences (the firmware's speech
 # files hold only voice-control prompts; the unit's engine composes the
 # guidance itself), spoken with Windows' speech synthesis.
@@ -223,7 +225,6 @@ CLUSTER_WIDTH_PX = 500       # the instrument cluster above the checkboxes
 # upper km/h of each gear) between 1200 and 3800 1/min, idle 800 1/min.
 GEAR_TOP_KMH = (20.0, 40.0, 65.0, 95.0, 135.0, 250.0)
 IDLE_RPM = 800.0
-DEST_FLAG_POLE_COLOR = "#202020"
 TMC_MIN_JUMP_SPAN_DEG = 0.003     # TMC-code search loads at least this much around the stretch
 TMC_MIN_ZOOM_SPAN_M = 600         # ... and zooms to fit it, no closer than this
 # Address search query naming a TMC location: table code + number, "801 3209".
@@ -855,8 +856,6 @@ def road_bucket_order():
     outlines = [_rgb_key(o, ow) for _, o, (fw, ow) in tiers if o]
     fills = [_rgb_key(c, fw) for c, _, (fw, ow) in tiers]
     return outlines + fills
-MARKER_FILL = "#e8821b"          # orange current-position marker (photos #3/#4)
-MARKER_OUTLINE = "#8a4c0a"
 PICK_MARK_COLOR = "#c2185b"      # magenta ring/number for click-to-identify picks (v6 -> v7) -- distinct
 PICK_MARK_HALO = "#ffffff"       # from every other on-map color (gold roads, navy cities, orange marker)
 # Real POI markers (README §10 "v19 -> v20", EDB/POI/POI.DB3) -- Material
@@ -4674,6 +4673,33 @@ class MapGLFrame(OpenGLFrame):
         stale frame)."""
         self._display()
 
+    def snapshot(self):
+        """The current frame as a PIL RGB image (widget size), drawn into an
+        offscreen framebuffer: the same picture as on screen, also while the
+        window is minimised or covered."""
+        if not self.context_created:
+            return None
+        w = int(getattr(self, "width", 0) or self.winfo_width())
+        h = int(getattr(self, "height", 0) or self.winfo_height())
+        self.tkMakeCurrent()
+        fbo = GL.glGenFramebuffers(1)
+        rbo = GL.glGenRenderbuffers(1)
+        try:
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo)
+            GL.glBindRenderbuffer(GL.GL_RENDERBUFFER, rbo)
+            GL.glRenderbufferStorage(GL.GL_RENDERBUFFER, GL.GL_RGBA8, w, h)
+            GL.glFramebufferRenderbuffer(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_RENDERBUFFER, rbo)
+            GL.glViewport(0, 0, w, h)
+            self.redraw()
+            GL.glFinish()
+            GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+            raw = GL.glReadPixels(0, 0, w, h, GL.GL_RGB, GL.GL_UNSIGNED_BYTE)
+        finally:
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+            GL.glDeleteRenderbuffers(1, [rbo])
+            GL.glDeleteFramebuffers(1, [fbo])
+        return Image.frombytes("RGB", (w, h), bytes(raw)).transpose(Image.FLIP_TOP_BOTTOM)
+
     # 3D view ----------------------------------------------------------------
     # The map plane is tilted back by `tilt` degrees about the horizontal
     # line through the pivot (the car), seen by a perspective camera whose
@@ -5063,6 +5089,8 @@ class App:
         self.congestion_preview = None
         # Setup "Suggest 3 alternative routes": [(mode, Route)] to pick from.
         self.route_alternatives = []
+        self.traffic_events = []      # test traffic (see TRAFFIC_EVENTS)
+        self.traffic_var = tk.BooleanVar(value=False)
         # Waypoint navigation: recording ({"points"}), the loaded tour and its
         # guidance (target waypoint index, direction).
         self.wp_recording = None
@@ -5099,15 +5127,14 @@ class App:
         self.hmi_fw = None
         self.skin_day_var = tk.StringVar(value=self.hmi.settings.get("skin_day", fwm.DEFAULT_DAY_SKIN))
         self.skin_night_var = tk.StringVar(value=self.hmi.settings.get("skin_night", fwm.DEFAULT_NIGHT_SKIN))
-        if FW_HMI_ENABLED:
-            fwm.start_loading(self, skin=self.hmi_skin_name())
+        # The menus are the head unit's own firmware screens (rns510_fwmenus).
+        fwm.start_loading(self, skin=self.hmi_skin_name())
 
         self._build_menu()
         self._build_widgets()
         self.hmi_apply_day_night()
-        if FW_HMI_ENABLED:
-            self.root.after(700, self._map_bar_watch)
-            self.root.after(500, self._guidance_tick)
+        self.root.after(700, self._map_bar_watch)
+        self.root.after(500, self._guidance_tick)
         self._set_status("No ISO loaded. Use File > Open Map ISO...")
         self._set_controls_enabled(False)
         # Real bug found and fixed (later session): MapData.__init__()
@@ -5147,6 +5174,7 @@ class App:
         filemenu.add_command(label="Load Last ISO", command=self.on_load_last_iso)
         filemenu.add_command(label="Load Sirius POIs...", command=self.on_load_sirius)
         filemenu.add_command(label="Open Firmware ISO (real screen shape)...", command=self.on_open_firmware_iso)
+        filemenu.add_command(label="Set SD card folder (vCard destinations)...", command=self.on_set_sd_folder)
         filemenu.add_separator()
         filemenu.add_command(label="Exit", command=self.root.quit)
         menubar.add_cascade(label="File", menu=filemenu)
@@ -5454,6 +5482,16 @@ class App:
             font=("Segoe UI", 9), highlightthickness=0)
         self.cluster_cb.pack(side="left", padx=(10, 0))
 
+        # ---- "Test traffic" checkbox: traffic messages on real TMC locations
+        # along the route / around the car (hmi_make_traffic()).
+        self.traffic_cb = tk.Checkbutton(
+            data_row, text="Test traffic", variable=self.traffic_var,
+            onvalue=True, offvalue=False, command=self.hmi_traffic_toggled,
+            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
+            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
+            font=("Segoe UI", 9), highlightthickness=0)
+        self.traffic_cb.pack(side="left", padx=(10, 0))
+
         # ---- "Palette" dropdown ---- see palette_var.
         self._status_divider(data_row)
         tk.Label(data_row, text="Palette:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
@@ -5665,7 +5703,8 @@ class App:
         # bottom instead (its variables still carry the status and scale).
         status_bar = tk.Frame(screen_frame, bg=STATUS_BAR_BG)
         self.status_bar = status_bar
-        if not (FW_HMI_ENABLED and os.path.exists(fwm.DEFAULT_FIRMWARE)):
+        # Shown only when the firmware image is missing, to say so.
+        if not os.path.exists(fwm.DEFAULT_FIRMWARE):
             status_bar.pack(fill="x", side="bottom", padx=4, pady=4)
 
         tk.Label(status_bar, text="2D", bg=STATUS_BADGE_BG, fg="white", font=("Segoe UI", 9, "bold"),
@@ -6016,43 +6055,42 @@ class App:
         if self.data is None or self.center_lon is None:
             self._set_status("MAP: nothing loaded yet -- search a place or enter lat/lon first.")
             return
-        if fwm.available(self):
-            others = [w for w in self.hmi_widgets if not getattr(w, "is_map_bar", False)]
-            if others:
-                for w in others:
-                    self._hmi_destroy(w)
-                self._map_bar_hidden = False
-            elif fwm.map_bar_open(self):
-                self._map_bar_hidden = True
-                self.hmi_close_all()
-            else:
-                self._map_bar_hidden = False
-                fwm.MapBar(self)
+        if self._firmware_missing("MAP"):
             return
-        bars = [w for w in self.hmi_widgets if isinstance(w, hmi.MapControlBar)]
-        others = [w for w in self.hmi_widgets if not isinstance(w, hmi.MapControlBar)]
+        others = [w for w in self.hmi_widgets if not getattr(w, "is_map_bar", False)]
         if others:
             for w in others:
                 self._hmi_destroy(w)
-            self._set_status("MAP")
-            return
-        if bars:
-            for w in bars:
-                self._hmi_destroy(w)
+            self._map_bar_hidden = False
+        elif fwm.map_bar_open(self):
+            self._map_bar_hidden = True
+            self.hmi_close_all()
         else:
-            hmi.MapControlBar(self)
+            self._map_bar_hidden = False
+            fwm.MapBar(self)
+
+    def _firmware_missing(self, key):
+        """True (with the reason in the status line) while the firmware
+        menus are not there: still loading, or no firmware image."""
+        if fwm.available(self):
+            return False
+        if self.hmi_fw_error is not None:
+            self._set_status("%s: the firmware menus could not be loaded (%s)." % (key, self.hmi_fw_error))
+        else:
+            self._set_status("%s: the firmware menus are still loading..." % key)
+        return True
 
     def on_bezel_nav(self):
-        """"NAV" key: the navigation main menu (NavMainScreen). The country
+        """"NAV" key: the navigation main menu (Menu_NAV_MAIN). The country
         list and street-name index for address entry load in the background
         the first time."""
         if self.data is None:
             self._set_status("NAV: open a map ISO first (File > Open Map ISO...).")
             return
-        if self._area_loading or self.busy:
+        if self._area_loading or self.busy or self._firmware_missing("NAV"):
             return
         self.hmi_close_all()
-        screen = fwm.nav_main(self) if fwm.available(self) else hmi.NavMainScreen(self)
+        screen = fwm.nav_main(self)
         if not self.data.address_data_ready:
             self._hmi_load_address_data()
         return screen
@@ -6079,13 +6117,17 @@ class App:
 
     def on_bezel_traffic(self):
         """"TRAFFIC" key: traffic messages (none without a TMC broadcast)."""
+        if self._firmware_missing("TRAFFIC"):
+            return None
         self.hmi_close_all()
-        return fwm.traffic(self) if fwm.available(self) else hmi.TrafficScreen(self)
+        return fwm.traffic(self)
 
     def on_bezel_setup(self):
         """"SETUP" key: the Setup list."""
+        if self._firmware_missing("SETUP"):
+            return None
         self.hmi_close_all()
-        return fwm.setup_main(self) if fwm.available(self) else hmi.SetupMainScreen(self)
+        return fwm.setup_main(self)
 
     # ------------------------------------------------------- on-screen menus
 
@@ -6215,6 +6257,10 @@ class App:
         if self.tmc_highlight and self.show_traffic_var.get():
             lon, lat = self.tmc_highlight[0][0]
             add("tmc", {"name": getattr(self, "tmc_highlight_label", "TMC"), "lon": lon, "lat": lat}, 15, 22)
+        if self.show_traffic_var.get():
+            for ev in self.traffic_events:
+                add("tmc", {"name": "%s (%s %d)" % (ev["text"], ev["code"], ev["number"]),
+                            "lon": ev["lon"], "lat": ev["lat"]}, 15, 22)
         if self.hmi.destination:
             add("dest", self.hmi.destination, 20, 24)
         for e in self.hmi.stopovers:
@@ -6730,8 +6776,13 @@ class App:
         pts = ([self.car_position()] + [(e["lon"], e["lat"]) for e in self.hmi.stopovers]
                + [(self.hmi.destination["lon"], self.hmi.destination["lat"])])
         opts = self.route_options()
-        router.set_blocks(set().union(*(b["keys"] for b in self.blocks)) if self.blocks else set(),
-                          [p for b in self.blocks for p in b["points"]])
+        avoid = list(self.blocks) + [
+            {"keys": set(map(tuple, b["keys"])), "points": [tuple(q) for q in b["points"]]}
+            for b in self.hmi.permanent_blocks]
+        if self.hmi.settings.get("dynamic_route") == "Automatic":
+            avoid += self.traffic_events        # dynamic route: around the traffic
+        router.set_blocks(set().union(*(b["keys"] for b in avoid)) if avoid else set(),
+                          [p for b in avoid for p in b["points"]])
         self._route_busy = True
         t0 = time.time()
 
@@ -6801,6 +6852,120 @@ class App:
                 self._redraw()
         BackgroundTask(self.root, lambda progress: router.refine(route, opts), lambda m: None, done).start()
 
+    # ---------------------------------------------------------------- traffic
+
+    def hmi_traffic_toggled(self):
+        if self.traffic_var.get():
+            self.hmi_make_traffic()
+        else:
+            self.traffic_events = []
+            self.hmi_route_changed()
+            if self.center_lon is not None:
+                self._redraw()
+
+    def _traffic_samples(self):
+        """mp0 (tile, segment, on the route) places to look for TMC
+        locations: along the route ahead (every ~1.5 km, 60 km), then around
+        the car."""
+        out = []
+        r = self.route
+        if r is not None:
+            acc, nxt = 0.0, self._route_along
+            for leg in r.legs:
+                for st in leg.steps:
+                    acc += st.length
+                    if st.tg.layer == "mp0" and acc >= nxt and acc - self._route_along < 60000:
+                        out.append((st.tg.tile_id, st.i, True))
+                        nxt = acc + 1500.0
+        if self.data is not None:
+            lon, lat = self.car_position()
+            for tid in self.data.tile_ids_in_bbox("mp0", lon - 0.03, lon + 0.03, lat - 0.02, lat + 0.02)[:8]:
+                try:
+                    n = len(self.data.decode_tile("mp0", tid).starts) - 1
+                except Exception:
+                    continue
+                out.extend((tid, k, False) for k in range(0, n, max(1, n // 12)))
+        return out
+
+    def hmi_make_traffic(self):
+        """Test traffic: up to TRAFFIC_MAX_EVENTS events on TMC locations
+        found along the route / around the car (worker thread)."""
+        data = self.data
+        if data is None or self.center_lon is None:
+            self.traffic_var.set(False)
+            return
+        samples = self._traffic_samples()
+        self._set_status("Traffic: looking for TMC locations ...")
+        self._traffic_busy = True
+
+        def work(progress):
+            import random
+            rnd = random.Random(len(samples))
+            events, seen = [], set()
+            for tid, seg, on_route in samples:
+                if len(events) >= TRAFFIC_MAX_EVENTS:
+                    break
+                try:
+                    locs, _walked = data.tmc_locations_covering(tid, seg)
+                except Exception:
+                    continue
+                for code, number, direction in locs[:1]:
+                    if (code, number) in seen:
+                        continue
+                    seen.add((code, number))
+                    lines = data.tmc_location_polylines(code, number, direction)
+                    if not lines:
+                        continue
+                    cat, text = TRAFFIC_EVENTS[len(events) % len(TRAFFIC_EVENTS)] if on_route else \
+                        rnd.choice(TRAFFIC_EVENTS)
+                    midl = lines[len(lines) // 2]
+                    mid = midl[len(midl) // 2]
+                    keys = set()
+                    for ln in lines:
+                        keys.add(rroute.key_of(*ln[0]))
+                        keys.add(rroute.key_of(*ln[-1]))
+                    events.append({"cat": cat, "text": text, "code": code, "number": number,
+                                   "lines": lines, "lon": mid[0], "lat": mid[1], "keys": keys,
+                                   "points": [q for ln in lines for q in ln], "on_route": on_route,
+                                   "length": sum(rroute.polyline_length_m(ln) for ln in lines)})
+            return events
+
+        def done(events, error):
+            self._traffic_busy = False
+            self.traffic_events = events or []
+            self._set_status("Traffic: %d message(s)." % len(self.traffic_events))
+            if self.hmi.settings.get("dynamic_route") == "Automatic" and self.traffic_events:
+                self.hmi_route_changed(reroute=True)
+            if self.center_lon is not None:
+                self._redraw()
+        BackgroundTask(self.root, work, lambda m: None, done).start()
+
+    def traffic_icon_name(self, event):
+        """The firmware's map icon for an event: TrafficInfo maps its
+        category to an icon number, the alphabetical index of map/*_G.png /
+        *_R.png (_R on the route)."""
+        names = getattr(self, "_traffic_icon_names", None)
+        if names is None and fwm.available(self):
+            fw = self.hmi_fw.fw
+            names = self._traffic_icon_names = sorted(set(
+                p[4:-6] for p in fw.files() if p.startswith("map/") and p.endswith(("_G.png", "_R.png"))))
+            self._traffic_cat_icon = {c: i for c, i, _s, _p in fw.poi_icon_rules().get("traffic", [])}
+        if not names:
+            return None
+        k = self._traffic_cat_icon.get(event["cat"], 7)
+        base = names[k - 1] if 1 <= k <= len(names) else "DEFAULT"
+        return base + ("_R" if event.get("on_route") else "_G")
+
+    def sd_folder(self):
+        """The folder standing in for the SD card (vCard destinations)."""
+        return self.hmi.settings.get("sd_folder") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "SD")
+
+    def on_set_sd_folder(self):
+        folder = filedialog.askdirectory(title="SD card folder (vCard destinations)", initialdir=self.sd_folder())
+        if folder:
+            self.hmi.settings["sd_folder"] = folder
+            self.hmi.save()
+
     def hmi_pick_route(self, k):
         """One of the alternative routes becomes the route."""
         if not (0 <= k < len(self.route_alternatives)):
@@ -6828,6 +6993,38 @@ class App:
         self.congestion_preview = None
         self.hmi_route_changed()
         return True
+
+    def hmi_add_permanent_block(self, a, b, name):
+        """Excluded street section: the roads between points a and b (the
+        shortest road path) avoided on every route from now on."""
+        router = self._get_router()
+        if router is None:
+            return False
+        saved = (router.blocked_keys, router.blocked_pts)
+        router.set_blocks(set(), [])
+        try:
+            r = router.route([a, b], {"mode": "shortest"})
+            r = router.refine(r, {"mode": "shortest"}) if r is not None else None
+        finally:
+            router.blocked_keys, router.blocked_pts = saved
+        if r is None or r.length > 20000:
+            return False
+        keys, pts, road = r.stretch(0.0, r.length)
+        self.hmi.permanent_blocks.append({"name": name or road or "—", "keys": [list(k) for k in keys],
+                                          "points": [list(q) for q in pts]})
+        self.hmi.save()
+        self.hmi_route_changed()
+        if self.center_lon is not None:
+            self._redraw()
+        return True
+
+    def hmi_remove_permanent_block(self, k):
+        if 0 <= k < len(self.hmi.permanent_blocks):
+            del self.hmi.permanent_blocks[k]
+            self.hmi.save()
+            self.hmi_route_changed()
+            if self.center_lon is not None:
+                self._redraw()
 
     def hmi_remove_block(self, k):
         if 0 <= k < len(self.blocks):
@@ -6919,6 +7116,10 @@ class App:
                 self._route_off_since = time.time()
                 self.hmi_route_changed(reroute=True)
         self._update_road_info()
+        now = time.time()
+        if self.hmi.settings.get("day_night") == "Automatic" and now - getattr(self, "_daynight_t", 0) > 30:
+            self._daynight_t = now
+            self.hmi_apply_day_night()       # sunset / sunrise at the car
         self._wp_record_step()
         self._wp_guidance_step()
         self._announce_step()
@@ -7031,7 +7232,7 @@ class App:
         if lab is None:
             return
         if not fwm.available(self) or not self.cluster_var.get():
-            if lab.winfo_ismapped():
+            if lab.winfo_manager():
                 lab.pack_forget()
             self._cluster_key = None
             return
@@ -7045,7 +7246,7 @@ class App:
         key = (tuple(sorted((k, str(v if not isinstance(v, float) else round(v / 10)))
                             for k, v in info.items())) if info else None, self.hmi_fw.skin_name,
                round(gauges["speed"]), int(gauges["rpm"] // 50))
-        if not lab.winfo_ismapped():
+        if not lab.winfo_manager():
             lab.pack(after=self._cluster_anchor, pady=(0, 4))     # centred horizontally
             force = True
         if not force and key == self._cluster_key:
@@ -7177,7 +7378,9 @@ class App:
             self._redraw()
 
     def hmi_apply_day_night(self):
-        name = hmi.day_night_palette(self.hmi.settings.get("day_night", "Day"))
+        """Day / Night palette; Automatic follows sunrise / sunset at the car."""
+        lon, lat = (self.car_position() if getattr(self, "center_lon", None) is not None else (None, None))
+        name = hmi.day_night_palette(self.hmi.settings.get("day_night", "Day"), lon=lon, lat=lat)
         if name in PALETTE_NAMES and name != self.palette_var.get():
             self.palette_var.set(name)
             self._on_palette_changed()
@@ -7229,8 +7432,6 @@ class App:
         self.hmi_close_all()
         if fwm.available(self):
             fwm.blank_screen(self)
-        else:
-            hmi.DisplayOffOverlay(self)
 
     def hmi_about_text(self):
         return ("%s\n\nRead-only viewer for reverse-engineered VW RNS510 navigation map data. "
@@ -8445,6 +8646,11 @@ class App:
         if self.tmc_highlight and self.show_traffic_var.get():
             lon, lat = self.tmc_highlight[0][0]
             put("DEFAULT_G", "TMC_SHADOW_TYPE1_2D", lon, lat)
+        if self.show_traffic_var.get():
+            for ev in self.traffic_events:
+                icon = self.traffic_icon_name(ev)
+                if icon:
+                    put(icon, "TMC_SHADOW_TYPE1_2D", ev["lon"], ev["lat"])
         for e in self.hmi.stopovers:
             put("ZWISCHENZIEL", "ZWISCHENZIEL_SCHATTEN_2D", e["lon"], e["lat"])
         dest = self.hmi.destination
@@ -9548,9 +9754,23 @@ class App:
             for xx, yy in zip(wx.tolist(), wy.tolist()):
                 dk.extend((xx, yy))
 
+        # Test traffic: each event's TMC stretch in the traffic colour.
+        if self.traffic_events and self.show_traffic_var.get():
+            tk_ = min(w / 800.0, h / 480.0) if w > 1 and h > 1 else 1.0
+            tkey = _hex_to_rgb01(TRAFFIC_COLOR) + (max(3, int(round(7 * tk_))),)
+            for ev in self.traffic_events:
+                for ln in ev["lines"]:
+                    if len(ln) < 2:
+                        continue
+                    arr = np.asarray(ln, dtype=float)
+                    ex, ey = self._to_canvas_nopan_vec(arr[:, 0], arr[:, 1])
+                    vv = np.empty(4 * (len(ex) - 1))
+                    vv[0::4], vv[1::4], vv[2::4], vv[3::4] = ex[:-1], ey[:-1], ex[1:], ey[1:]
+                    lines.setdefault(tkey, []).extend(vv.tolist())
+
         # Blocked stretches (and the one being chosen) in the map's
         # blocked-road colour (Highlight/BlockedRoad/color).
-        stretches = [b["points"] for b in self.blocks]
+        stretches = [b["points"] for b in self.blocks] + [b["points"] for b in self.hmi.permanent_blocks]
         if self.congestion_preview:
             stretches.append(self.congestion_preview)
         if stretches:
@@ -9580,44 +9800,12 @@ class App:
         # is not one of the firmware's images).
         # Drawn as its own GL layer (MapGLFrame.set_car()) so that driving
         # moves it every frame without a rebuild; the arrow shows the heading.
-        if self.center_lon is not None and fwm.available(self):
+        if self.center_lon is not None:
             self.canvas._car = self._car_marker(*self._to_canvas_nopan(self.center_lon, self.center_lat))
         else:
             self.canvas._car = None
         self.canvas._preview_rot = None
         self._apply_view_tilt()
-
-        # Destination flag (NAV menus): a pole with a red pennant.
-        dest = self.hmi.destination
-        if dest and not fwm.available(self):
-            x, y = self._to_canvas_nopan(dest["lon"], dest["lat"])
-            pole = lines.setdefault(_hex_to_rgb01(DEST_FLAG_POLE_COLOR) + (3,), [])
-            pole.extend((x, y, x, y - 26))
-            flag = lines.setdefault(_hex_to_rgb01(DEST_FLAG_COLOR) + (4,), [])
-            for dy in range(2, 13, 3):
-                flag.extend((x + 1, y - 26 + dy, x + 15 - abs(dy - 7) * 2, y - 26 + dy))
-
-        # Center/search marker -- orange circle with a directional triangle
-        # outline (photos #3/#4's "current position" marker style; the
-        # triangle isn't filled here -- see this method's own docstring).
-        # The triangle has no real heading data behind it (this tool
-        # doesn't track a direction of travel) -- it's fixed pointing up,
-        # purely for the visual silhouette match.
-        mx, my = self._to_canvas_nopan(self.center_lon, self.center_lat)
-        r = 7
-        if not fwm.available(self):  # with the firmware: the red ring above
-            lines.setdefault(_hex_to_rgb01(MARKER_FILL) + (1,), []).extend(
-                self._circle_line_verts(mx, my, r + 5))
-            lines.setdefault(_hex_to_rgb01(MARKER_OUTLINE) + (2,), []).extend(
-                self._circle_line_verts(mx, my, r))
-            dots.setdefault(_hex_to_rgb01(MARKER_FILL) + (r * 2,), []).extend((mx, my))
-            tri = 5
-            tri_key = _hex_to_rgb01(MARKER_OUTLINE) + (1,)
-            lines.setdefault(tri_key, []).extend((
-                mx, my - tri, mx - tri * 0.8, my + tri * 0.6,
-                mx - tri * 0.8, my + tri * 0.6, mx + tri * 0.8, my + tri * 0.6,
-                mx + tri * 0.8, my + tri * 0.6, mx, my - tri,
-            ))
 
         # Click-to-identify picks (README §10 "v6 -> v7", connecting line
         # added in "v7 -> v8") -- positioned from each pick's own stored
@@ -10803,10 +10991,7 @@ SPELLER_KEYBOARD_ROWS = [
     ["O", "P", "Q", "R", "S", "T", "U"],
     ["V", "W", "X", "Y", "Z", "-", "Ö", "ÃÄÆ"],
 ]
-SPELLER_DECORATIVE_KEYS = {"Ö", "ÃÄÆ"}  # never disabled -- see comment above
 
-ADDR_LABEL_BG = "#0f2130"    # lighter/bordered label box (photo #1 style)
-ADDR_VALUE_BG = "#050d14"    # dark value box (photo #1 style)
 
 
 class AddressEntryDialog(tk.Frame):
@@ -10818,7 +11003,7 @@ class AddressEntryDialog(tk.Frame):
     FIELDS = [("country", hmi.T(576)), ("city", hmi.T(575)), ("street", hmi.T(585))]
 
     def __init__(self, app, on_done=None):
-        super().__init__(app.screen_frame, bg=hmi.HMI_BG)
+        super().__init__(app.screen_frame)
         self.app = app
         # on_done(entry): set instead of the destination handler (Home edit).
         self.on_done = on_done
@@ -10830,68 +11015,9 @@ class AddressEntryDialog(tk.Frame):
         # Chosen crossing street (_on_intersect()): {"name", "lon", "lat"} or None.
         self.intersection = None
         self.value_vars = {k: tk.StringVar(value="") for k in self.values}
-
-        header = tk.Frame(self, bg=hmi.HMI_BG)
-        header.pack(fill="x", padx=10, pady=(10, 4))
-        tk.Label(header, text=hmi.T(578), bg=hmi.HMI_BG, fg=hmi.HMI_FG,
-                 font=hmi.HMI_TITLE_FONT).pack(side="left")
-        tk.Button(header, text="←", command=self.destroy, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG,
-                  relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER, width=3, cursor="hand2").pack(side="right")
-
-        rows = tk.Frame(self, bg=hmi.HMI_BG)
-        rows.pack(fill="x", padx=10, pady=4)
-        rows.grid_columnconfigure(0, weight=1)
-        rows.grid_columnconfigure(1, weight=2)
-
-        self.row_buttons = {}
-        for i, (key, label) in enumerate(self.FIELDS):
-            tk.Label(rows, text=label, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, anchor="w",
-                     font=("Segoe UI", 9), padx=8, pady=6).grid(row=i, column=0, sticky="nsew", pady=2, padx=(0, 4))
-            btn = tk.Button(rows, textvariable=self.value_vars[key], anchor="w", bg=hmi.HMI_BTN_BG,
-                             fg=hmi.HMI_FG, font=("Segoe UI", 9), relief="flat", bd=0, padx=8, pady=6,
-                             cursor="hand2", command=lambda k=key: self._open_speller(k))
-            btn.grid(row=i, column=1, sticky="nsew", pady=2)
-            self.row_buttons[key] = btn
-
-        num_row = i + 1
-        tk.Label(rows, text=hmi.T(579), bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, anchor="w",
-                 font=("Segoe UI", 9), padx=8, pady=6).grid(row=num_row, column=0, sticky="nsew", pady=2, padx=(0, 4))
-        num_frame = tk.Frame(rows, bg=hmi.HMI_BG)
-        num_frame.grid(row=num_row, column=1, sticky="nsew", pady=2)
-        num_entry = tk.Entry(num_frame, textvariable=self.value_vars["number"], bg=hmi.HMI_BTN_BG,
-                              fg=hmi.HMI_FG, insertbackground=hmi.HMI_FG, relief="flat",
-                              font=("Segoe UI", 9))
-        num_entry.pack(side="left", fill="both", expand=True, ipady=4)
-        tk.Button(num_frame, text=hmi.T(577), command=self._on_intersect,
-                  bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER,
-                  font=("Segoe UI", 8), cursor="hand2").pack(side="left", padx=(6, 0))
-
         self.status_var = tk.StringVar(value="")
-        tk.Label(self, textvariable=self.status_var, bg=hmi.HMI_BG, fg=hmi.HMI_FG_DIM,
-                 font=("Segoe UI", 8), anchor="w", wraplength=430, justify="left").pack(
-            fill="x", padx=10, pady=(6, 0))
-
-        bottom = tk.Frame(self, bg=hmi.HMI_BG)
-        bottom.pack(fill="x", padx=10, pady=12, side="bottom")
-        for text, cmd in [
-            (hmi.T(583), self._on_save),
-            (hmi.T(582), self._on_poi),
-            (hmi.T(580), self._on_map),
-            (hmi.T(581) if on_done else hmi.T(584), self._on_start),
-        ]:
-            b = hmi.hmi_button(bottom, text, cmd)
-            b.pack(side="left", expand=True, fill="x", padx=3)
-
-        # Show this screen INSIDE the simulated unit's own screen area,
-        # covering canvas_frame/status_bar exactly like a real head unit's
-        # address-entry screen replaces its map screen (README §10
-        # "v12 -> v13") -- never a second OS-level window.
-        # With the firmware, the dialog only holds the logic; its screen is
-        # the firmware's, drawn in OpenGL (fwm.address_panel).
-        self.fw_panel = fwm.address_panel(self) if fwm.available(app) else None
-        if self.fw_panel is None:
-            self.place(relx=0, rely=0, relwidth=1, relheight=1)
-            self.lift()
+        # The screen is the firmware's Address entry, drawn in OpenGL.
+        self.fw_panel = fwm.address_panel(self)
 
     def destroy(self):
         """Dismiss this screen, returning to whatever was showing
@@ -10911,11 +11037,6 @@ class AddressEntryDialog(tk.Frame):
             except tk.TclError:
                 pass
         super().destroy()
-
-    def _on_decorative(self, label):
-        def handler():
-            self.status_var.set("%s: decorative in this read-only map-data viewer." % label)
-        return handler
 
     @staticmethod
     def _intersection_label(cross):
@@ -10955,10 +11076,7 @@ class AddressEntryDialog(tk.Frame):
                 self.value_vars["number"].set(label)
                 self.status_var.set("Intersection chosen -- press Start to go there.")
 
-            if fwm.available(self.app):
-                self.active_speller = fwm.cross_list(self.app, street, result, on_pick)
-            else:
-                self.active_speller = IntersectionDialog(self.app, street, result, on_pick)
+            self.active_speller = fwm.cross_list(self.app, street, result, on_pick)
 
         BackgroundTask(self.app.root, lookup, lambda msg: None, done).start()
 
@@ -11061,8 +11179,7 @@ class AddressEntryDialog(tk.Frame):
         """POI: search POIs around the entered address."""
         entry = self._resolve(hmi.T(582))
         if entry is not None:
-            screen = fwm.poi_location if fwm.available(self.app) else hmi.PoiLocationScreen
-            screen(self.app, entry["lon"], entry["lat"], hmi.T(721, entry["name"]))
+            fwm.poi_location(self.app, entry["lon"], entry["lat"], hmi.T(721, entry["name"]))
 
     def _on_map(self):
         """Map: show the address on the map with the Map/GPS crosshair, to
@@ -11073,57 +11190,7 @@ class AddressEntryDialog(tk.Frame):
         on_ok = self.on_done or self.app.hmi_go_to_destination
         self.app.hmi_close_all()
         self.app.hmi_show_on_map(entry["lon"], entry["lat"])
-        if fwm.available(self.app):
-            fwm.map_gps(self.app, on_ok)
-        else:
-            hmi.MapGpsScreen(self.app, on_ok=on_ok)
-
-
-class IntersectionDialog(tk.Frame):
-    """Pick list of the streets crossing a street (AddressEntryDialog's
-    "Intersect." button), shown inside the unit's screen on top of the
-    Address entry panel, the same way SpellerDialog is. `crossings` is
-    MapData.intersections_for()'s list; `on_pick(crossing)` runs on OK or
-    double-click, then the panel closes."""
-
-    def __init__(self, app, street, crossings, on_pick):
-        super().__init__(app.screen_frame, bg=hmi.HMI_BG)
-        self.crossings = crossings
-        self.on_pick = on_pick
-        if hasattr(app, "hmi_register"):
-            app.hmi_register(self)
-        header = tk.Frame(self, bg=hmi.HMI_BG)
-        header.pack(fill="x", padx=10, pady=(10, 4))
-        tk.Label(header, text="Crossing %s (%d)" % (street, len(crossings)), bg=hmi.HMI_BG,
-                 fg=hmi.HMI_FG, font=("Segoe UI", 11, "bold")).pack(side="left")
-        tk.Button(header, text="←", command=self.destroy, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG,
-                  relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER, width=3, cursor="hand2").pack(side="right")
-        body = tk.Frame(self, bg=hmi.HMI_BG)
-        body.pack(fill="both", expand=True, padx=10, pady=4)
-        self.listbox = tk.Listbox(body, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, font=("Segoe UI", 9),
-                                  selectbackground=hmi.HMI_BTN_ACTIVE, activestyle="none", relief="flat",
-                                  highlightthickness=0)
-        scroll = tk.Scrollbar(body, command=self.listbox.yview)
-        self.listbox.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.listbox.pack(side="left", fill="both", expand=True)
-        for c in crossings:
-            self.listbox.insert("end", c["name"])
-        self.listbox.selection_set(0)
-        self.listbox.bind("<Double-Button-1>", lambda e: self._ok())
-        bottom = tk.Frame(self, bg=hmi.HMI_BG)
-        bottom.pack(fill="x", padx=10, pady=10, side="bottom")
-        hmi.hmi_button(bottom, "OK", self._ok).pack(side="left", expand=True, fill="x", padx=3)
-        self.place(relx=0, rely=0, relwidth=1, relheight=1)
-        self.lift()
-
-    def _ok(self):
-        sel = self.listbox.curselection()
-        if not sel:
-            return
-        cross = self.crossings[sel[0]]
-        self.destroy()
-        self.on_pick(cross)
+        fwm.map_gps(self.app, on_ok)
 
 
 class SpellerDialog(tk.Frame):
@@ -11148,7 +11215,7 @@ class SpellerDialog(tk.Frame):
     else here is plain Tk glue."""
 
     def __init__(self, app, field_key, initial_text, on_confirm, country_name="", city_name=""):
-        super().__init__(app.screen_frame, bg=hmi.HMI_BG)
+        super().__init__(app.screen_frame)
         self.app = app
         self.field_key = field_key
         self.on_confirm = on_confirm
@@ -11163,72 +11230,13 @@ class SpellerDialog(tk.Frame):
             app.hmi_register(self)
         self.text_var = tk.StringVar(value=(initial_text or "").upper())
         self.count_var = tk.StringVar(value="")
-        self.key_buttons = {}
-
-        header = tk.Frame(self, bg=hmi.HMI_BG)
-        header.pack(fill="x", padx=10, pady=(10, 0))
-        tk.Label(header, text="%s entry" % field_key.capitalize(), bg=hmi.HMI_BG,
-                 fg=hmi.HMI_FG, font=hmi.HMI_TITLE_FONT).pack(side="left")
-        tk.Button(header, text="←", command=self.destroy, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG,
-                  relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER, width=3, cursor="hand2").pack(side="right")
-
-        top = tk.Frame(self, bg=hmi.HMI_BG)
-        top.pack(fill="x", padx=10, pady=(10, 4))
-        entry = tk.Entry(top, textvariable=self.text_var, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG,
-                          insertbackground=hmi.HMI_FG, relief="flat", font=("Segoe UI", 14),
-                          state="readonly", readonlybackground=hmi.HMI_BTN_BG, justify="left")
-        entry.pack(side="left", fill="both", expand=True, ipady=6)
-        tk.Label(top, textvariable=self.count_var, bg=STATUS_BADGE_BG, fg="white",
-                 font=("Segoe UI", 9, "bold"), padx=8, pady=4).pack(side="left", padx=(6, 0))
-        tk.Button(top, text="⌫", command=self._backspace, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG,
-                  relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER, width=3, cursor="hand2").pack(side="left", padx=(6, 0))
-
-        grid = tk.Frame(self, bg=hmi.HMI_BG)
-        grid.pack(padx=10, pady=6)
-        for r, row in enumerate(SPELLER_KEYBOARD_ROWS):
-            for c, key in enumerate(row):
-                b = tk.Button(grid, text=key, width=4, font=("Segoe UI", 11, "bold"),
-                              command=lambda k=key: self._on_key(k),
-                              bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, activebackground=hmi.HMI_BTN_ACTIVE,
-                              disabledforeground="#5a5d63", relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER, cursor="hand2")
-                b.grid(row=r, column=c, padx=2, pady=2)
-                self.key_buttons[key] = b
-
-        bottom = tk.Frame(self, bg=hmi.HMI_BG)
-        bottom.pack(fill="x", padx=10, pady=(4, 10))
-        tk.Button(bottom, text="$..% 0..9", command=self._decorative("Numeric/symbol keyboard"),
-                  bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER,
-                  font=("Segoe UI", 8), cursor="hand2").pack(side="left")
-        tk.Button(bottom, text="⌨", command=self._decorative("Keyboard layout"),
-                  bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER,
-                  width=3, cursor="hand2").pack(side="left", padx=4)
-        tk.Button(bottom, text="ABC/АБВ", command=self._decorative("Cyrillic input"),
-                  bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER,
-                  font=("Segoe UI", 8), cursor="hand2").pack(side="left", padx=4)
-        self.ok_button = hmi.hmi_button(bottom, "OK", self._on_ok)
-        self.ok_button.pack(side="right")
-
         self.status_var = tk.StringVar(value="")
-        tk.Label(self, textvariable=self.status_var, bg=hmi.HMI_BG, fg=hmi.HMI_FG_DIM,
-                 font=("Segoe UI", 8), wraplength=320, justify="left").pack(fill="x", padx=10, pady=(0, 8))
-
+        # Letters that can still lead to a match (_recompute()).
+        self.enabled_chars = set()
         self.fw_panel = None
         self._recompute()
-
-        # Show this keyboard screen on top of the Address Entry panel
-        # (itself on top of the map), all still within the SAME simulated
-        # screen area (README §10 "v12 -> v13") -- never a second window.
-        # With the firmware, its speller (OpenGL) replaces this Tk screen.
-        if fwm.available(app):
-            self.fw_panel = fwm.speller_panel(self)
-        else:
-            self.place(relx=0, rely=0, relwidth=1, relheight=1)
-            self.lift()
-
-    def _decorative(self, label):
-        def handler():
-            self.status_var.set("%s: decorative in this read-only map-data viewer." % label)
-        return handler
+        # The screen is the firmware's speller, drawn in OpenGL.
+        self.fw_panel = fwm.speller_panel(self)
 
     def _backing_index(self):
         """The exact PrefixNameIndex backing this speller's live narrowing.
@@ -11315,15 +11323,10 @@ class SpellerDialog(tk.Frame):
                     count_text = ("%d+" % len(words)) if len(words) >= 500 else str(len(words))
 
         self.count_var.set(count_text)
+        self.enabled_chars = set(enabled) if confident else set(
+            k.upper() for row in SPELLER_KEYBOARD_ROWS for k in row)
         if getattr(self, "fw_panel", None) is not None:
             self.fw_panel.refresh_keys()
-        for key, btn in self.key_buttons.items():
-            if key in SPELLER_DECORATIVE_KEYS:
-                btn.configure(state="normal")
-                continue
-            k = key.upper()
-            allow = (k in enabled) or (not confident)
-            btn.configure(state="normal" if allow else "disabled")
 
 
 def main():

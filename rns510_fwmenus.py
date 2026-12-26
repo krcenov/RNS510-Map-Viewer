@@ -463,16 +463,17 @@ def nav_main(app):
             tour_plan(app)
 
     def route_menu():
-        """Route: with guidance the manoeuvre list and route list too; in
-        waypoint mode the "Waypoint tour" menu."""
+        """Route: route options and blocked routes; with guidance the
+        manoeuvre list and route list too; in waypoint mode the "Waypoint
+        tour" menu."""
         if p.screen.endswith("WPMODE"):
             return wp_tour_menu(app)
-        if getattr(app, "route", None) is None or not p.screen.startswith("Menu_NAV_MAIN_GUIDANCE"):
-            return route_options(app)
-        fwh = app.hmi_fw
-        pushup(app, [(T(973), lambda: route_options(app), True),
-                     (fwh.text(667) or "Manoeuvre list", lambda: maneuver_list(app), True),
-                     (fwh.text(711) or "Route list", lambda: route_list(app), True)])
+        items = [(T(973), lambda: route_options(app), True),
+                 (screen_title(app, "Menu_NAV_ROUTE_PERMANENT_MAIN"), lambda: blocked_routes(app), True)]
+        if getattr(app, "route", None) is not None and p.screen.startswith("Menu_NAV_MAIN_GUIDANCE"):
+            items += [(screen_title(app, "Menu_NAV_ROUTE_MANEUVERLIST_LIST"), lambda: maneuver_list(app), True),
+                      (screen_title(app, "Menu_NAV_ROUTE_ROUTELIST_LIST"), lambda: route_list(app), True)]
+        pushup(app, items)
 
     def save():
         if app.hmi.destination:
@@ -685,7 +686,7 @@ def dest_input(app):
         "Address_1": app.hmi_open_address_entry, "Poi_1": poi,
         "Map_GPS_1": lambda: map_gps(app, app.hmi_go_to_destination), "Home_1": home_,
         "Last_Dest_1": lambda: dest_list(app, "last"), "Top_Dest_1": lambda: dest_list(app, "fav"),
-        "Dest_Memory_1": lambda: dest_list(app, "memory")}, states={"SD_Card_pictures_1": "disabled"})
+        "Dest_Memory_1": lambda: dest_list(app, "memory"), "SD_Card_pictures_1": lambda: sd_destinations(app)})
 
 
 def single_list(app, screen, title_text, rows, on_pick, extra_handlers=None, title_widget=None):
@@ -1845,8 +1846,69 @@ def position_map_options(app):
 # ----------------------------------------------------------------- TRAFFIC
 
 def traffic(app):
-    return FwPanel(app, "Menu_TRAFFIC_TMC_NO_MSG", handlers={"Title_2": lambda: setup_traffic(app)},
-                   texts={"LabelText_1": T(3283)})
+    """TRAFFIC: the messages (Menu_TRAFFIC_TMC_OVERVIEW, a row opens
+    Menu_TRAFFIC_TMC_MSG) or "No message available." (..._NO_MSG)."""
+    events = getattr(app, "traffic_events", [])
+    if not events:
+        return FwPanel(app, "Menu_TRAFFIC_TMC_NO_MSG", handlers={"Title_2": lambda: setup_traffic(app)},
+                       texts={"LabelText_1": T(3283)})
+    rows = ["%s: %s" % (traffic_road(app, e), e["text"]) for e in events]
+    title = _label_of(app.hmi_fw.screens["Menu_TRAFFIC_TMC_OVERVIEW"], "Title_2")
+    return single_list(app, "Menu_TRAFFIC_TMC_OVERVIEW", "%s (%d)" % (T(3283), len(events)), rows,
+                       lambda r: traffic_message(app, r), title_widget=title)
+
+
+def traffic_road(app, e):
+    """The road an event is on (the name at its middle), else its place."""
+    try:
+        hit = app._router.nearest(e["lon"], e["lat"], max_m=20.0) if app._router else None
+    except Exception:
+        hit = None
+    name = hit[0].name(hit[1]) if hit else ""
+    return name or app.hmi_place_name(e["lon"], e["lat"]).split(" (")[0]
+
+
+def traffic_message(app, k):
+    """Menu_TRAFFIC_TMC_MSG: one message (road, event, length, place) with
+    its icon, Prev / Next, source TMC."""
+    from rns510_route import format_distance
+    events = app.traffic_events
+    cur = [k]
+    tree = app.hmi_fw.screens["Menu_TRAFFIC_TMC_MSG"]
+    title = _label_of(tree, "Title_2") or "LabelText_1"
+
+    def texts():
+        e = events[cur[0]]
+        return {"Text_Area_1": "%s\n%s\n%s\n%s" % (traffic_road(app, e), e["text"], format_distance(e["length"]),
+                                                    app.hmi_place_name(e["lon"], e["lat"]).split(" (")[0]),
+                "Source_1": "TMC %s %d" % (e["code"], e["number"]),
+                title: "%s %d/%d" % (T(3283), cur[0] + 1, len(events))}
+
+    def states():
+        return {"Prev_Button_1": "normal" if cur[0] > 0 else "disabled",
+                "Next_Button_1": "normal" if cur[0] < len(events) - 1 else "disabled"}
+
+    def icon(cw, ch):
+        node = hfw.find_node(tree, "Traffic_Icon_1") or {}
+        name = app.traffic_icon_name(events[cur[0]])
+        got = app._fw_icon_image(name) if name else None
+        img = got[0] if isinstance(got, tuple) else got
+        if img is None or not node:
+            return []
+        x, y, w, h = node["Bounds"]
+        sx, sy = cw / 800.0, ch / 480.0
+        sw, sh = max(1, int(round(w * sx))), max(1, int(round(h * sy)))
+        return [(img.convert("RGBA").resize((sw, sh), Image.LANCZOS), int(round(x * sx)), int(round(y * sy)), sw, sh)]
+
+    def step(d):
+        cur[0] = max(0, min(len(events) - 1, cur[0] + d))
+        p.set_content(texts(), states())
+    p = FwPanel(app, "Menu_TRAFFIC_TMC_MSG", handlers={"Prev_Button_1": lambda: step(-1),
+                                                     "Next_Button_1": lambda: step(1)},
+                texts=texts(), states=states())
+    p.extra = icon
+    p.refresh()
+    return p
 
 
 # ------------------------------------------------------------------- SETUP
@@ -3275,4 +3337,89 @@ def wp_memory(app):
         pop = popup(app, "Overlay_PO_NAV_WP_TOUR_DELETE_CONFIRM", {"Button1_1": ok})
         pop.set_content({"Text_1": t["name"]})
     lst = single_list(app, "Menu_NAV_WP_TOUR_MODIFY_LIST", None, [t["name"] for t in tours], pick)
+    return lst
+
+
+# --------------------------------------------------------- blocked routes
+
+def blocked_routes(app):
+    """Menu_NAV_ROUTE_PERMANENT_MAIN "Manage blocked routes": add an excluded
+    street section, delete one, delete temporary congestion."""
+    def states():
+        return {"Button_2_1": "normal" if app.hmi.permanent_blocks else "disabled",
+                "Button_3_1": "normal" if app.blocks else "disabled"}
+    p = FwPanel(app, "Menu_NAV_ROUTE_PERMANENT_MAIN", handlers={
+        "Button_1_1": lambda: block_section_point(app, "Menu_NAV_ROUTE_BLOCK_BEGIN_MAP", None),
+        "Button_2_1": lambda: permanent_block_list(app),
+        "Button_3_1": lambda: block_list(app)}, states=states())
+    p.refresh_state = lambda: p.set_content(states=states())
+    return p
+
+
+def block_section_point(app, screen, first):
+    """Menu_NAV_ROUTE_BLOCK_BEGIN_MAP / _END_MAP: place the begin, then the
+    end of the section under the map's centre (the Map/GPS graticule marks
+    it), OK; then its name (Menu_NAV_ROUTE_PERMANENT_NAME_EDIT)."""
+    app.hmi_hide_screens_temporarily()
+
+    def ok():
+        lon, lat = app.hmi_view_center()
+        ov.destroy()
+        if first is None:
+            block_section_point(app, "Menu_NAV_ROUTE_BLOCK_END_MAP", (lon, lat))
+            return
+
+        def named(name):
+            if app.hmi_add_permanent_block(first, (lon, lat), name):
+                popup(app, "Overlay_PO_NAV_ROUTE_CHANGED_HINT")
+            else:
+                app._set_status("No road between those points.")
+        text_speller(app, "Menu_NAV_ROUTE_PERMANENT_NAME_EDIT", "", named)
+    ov = FwOverlay(app, screen, [(0, 0, 800, 75), (10, 75, 100, 160), (10, 315, 100, 160),
+                                 (700, 75, 100, 80), (700, 315, 100, 160)],
+                   handlers={"OK_Button_1": ok, "Select_Button_1": ok,
+                             "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1),
+                             "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
+                             "RocketZoom_Button_1": app.hmi_overview,
+                             "CenterPosition_Button_1": app.hmi_car_centre},
+                   extra=lambda cw, ch: _crosshair(app, False))
+    ov._on_destroy = [app.hmi_restore_screens]
+    return ov
+
+
+def permanent_block_list(app):
+    """Menu_NAV_ROUTE_DEL_PERMANENT_CONGESTION_MAIN: the excluded sections; a
+    row asks to delete it (Overlay_PO_NAV_ROUTE_DEL_PERMANENT_CONGESTION_CONFIRM)."""
+    blocks = app.hmi.permanent_blocks
+
+    def pick(r):
+        def ok():
+            app.hmi_remove_permanent_block(r)
+            if lst.winfo_exists():
+                lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=[b["name"] for b in blocks])})
+        pop = popup(app, "Overlay_PO_NAV_ROUTE_DEL_PERMANENT_CONGESTION_CONFIRM", {"Button1_1": ok})
+        idx = app.hmi_fw.rule_text("Overlay_PO_NAV_ROUTE_DEL_PERMANENT_CONGESTION_CONFIRM", 1)
+        pop.set_content({"Text_1": app.hmi_fw.text(idx, blocks[r]["name"]) if idx is not None else blocks[r]["name"]})
+    lst = single_list(app, "Menu_NAV_ROUTE_DEL_PERMANENT_CONGESTION_MAIN", None, [b["name"] for b in blocks], pick)
+    return lst
+
+
+# ------------------------------------------------------ SD destinations
+
+def sd_destinations(app):
+    """SD destinations: Menu_NAV_SD_DEST_VCARDS_CHOOSER with the vCards of
+    the SD-card folder (hmi.read_vcards(): those with a position, at most
+    98, Overlay_PO_NAV_DEST_INPUT_VCARDS_HINT when there are more); a row
+    becomes the destination."""
+    cards, more = hmi.read_vcards(app.sd_folder())
+    if not cards:
+        # the chooser's own "This list is empty."
+        app._set_status("SD destinations: no vCards with a position in %s." % app.sd_folder())
+    rows = ["%s  %s" % (c["name"], c["address"]) if c["address"] else c["name"] for c in cards]
+    lst = single_list(app, "Menu_NAV_SD_DEST_VCARDS_CHOOSER", None, rows,
+                      lambda r: app.hmi_go_to_destination(hmi.HmiState.entry(cards[r]["name"], cards[r]["lon"],
+                                                                              cards[r]["lat"])))
+    lst.set_content(states={"Button_Search_1": "disabled", "Button_Switch_1": "disabled"})
+    if more:
+        popup(app, "Overlay_PO_NAV_DEST_INPUT_VCARDS_HINT")
     return lst

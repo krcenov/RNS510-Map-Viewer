@@ -149,7 +149,6 @@ import time
 import zlib
 
 import numpy as np
-from PIL import ImageGrab
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rns510_map_viewer as viewer
@@ -261,39 +260,19 @@ def _count_color_pixels(img, hexcolor, tol=6, where=None):
 # SOURCE: `app._current_image` (the old PIL-rasterized bitmap) doesn't exist
 # any more -- `app.canvas` is now `MapGLFrame`, a real `pyopengltk` OpenGL
 # frame, and the actual pixels only exist on the real, mapped screen once
-# `MapGLFrame.redraw()` has run. `_capture_canvas_pixels()` below takes a
-# REAL screenshot of the live window (via `PIL.ImageGrab.grab()`) and crops
-# it down to just the canvas's own sub-region, so every call site below can
-# keep using the exact same `_pixel_at(img, x, y)` etc. helpers against a
-# real captured frame instead of the old in-memory bitmap -- a strictly
-# MORE real proof (actual displayed pixels, not a pre-display buffer), not
-# a weaker substitute.
+# `MapGLFrame.redraw()` has run. `_capture_canvas_pixels()` below has the
+# GL frame draw one frame offscreen and reads it back, so every call site
+# keeps using the same `_pixel_at(img, x, y)` etc. helpers.
 def _capture_canvas_pixels(root, app):
-    """Real on-screen pixels of `app.canvas`'s own rectangle, as a PIL
-    Image in canvas-local coordinates (same (x, y) space `App._to_canvas()`
-    already projects into, so every existing pixel-sampling call site needs
-    no coordinate-math changes, just a different image source). Caller must
-    have already done `app._redraw(); root.update()` so the frame being
-    captured is current.
-
-    Needs the window to be the REAL, topmost, on-screen window at capture
-    time -- GL context creation/drawing happens against the real mapped
-    widget, and a screenshot of whatever happens to be on top of it would
-    silently capture the wrong thing with no error. `root.lift()` +
-    `-topmost` (toggled back off right after, so it doesn't linger as an
-    always-on-top window) forces this window to the front first."""
-    root.lift()
-    root.attributes("-topmost", True)
+    """The map's current frame as a PIL Image in canvas-local coordinates
+    (the space `App._to_canvas()` projects into), drawn offscreen by
+    `MapGLFrame.snapshot()` -- the same picture as on screen, so the window
+    may be minimised or covered while the tests run. Caller must have done
+    `app._redraw()` and let it finish first."""
     root.update()
-    root.attributes("-topmost", False)
-    root.update()
-    rx, ry = root.winfo_rootx(), root.winfo_rooty()
-    rw, rh = root.winfo_width(), root.winfo_height()
-    full = ImageGrab.grab(bbox=(rx, ry, rx + rw, ry + rh))
-    cx0 = app.canvas.winfo_rootx() - rx
-    cy0 = app.canvas.winfo_rooty() - ry
-    cw, ch = app.canvas.winfo_width(), app.canvas.winfo_height()
-    return full.crop((cx0, cy0, cx0 + cw, cy0 + ch))
+    img = app.canvas.snapshot()
+    assert img is not None, "the map's GL context is not created yet"
+    return img
 
 
 # Every real on-screen color a connected-roads LINE can legitimately be
@@ -419,7 +398,10 @@ def _color_near_any(img, x, y, hexcolors, tol=6, radius=2):
     return any(_color_near(img, x, y, c, tol=tol, radius=radius) for c in hexcolors)
 
 
-def main():
+def main(shared=None):
+    """`shared` (from run_all_tests.py): when given, the window is taken
+    from / stored in shared["root"], and the loaded disc is left open in
+    shared["data"] for the next suite instead of being closed."""
     assert os.path.exists(ISO_PATH), "source ISO not found: %s" % ISO_PATH
 
     # --- 1. projection / viewport-bbox math sanity, no ISO needed ---------
@@ -555,6 +537,8 @@ def main():
     #        doesn't block on mp0" requirement, checked for real (timed),
     #        not just asserted by design intent -----------------------------
     data = viewer.MapData(ISO_PATH)
+    if shared is not None:
+        shared["data"] = data
     # NOTE (README §10 "v15 -> v16"): MapData.trim_oscillation's real default
     # flipped to False this session (the oscillation-garbage filter was found
     # net-negative for real dense-urban rendering, see the README section for
@@ -1658,7 +1642,13 @@ def main():
     #        landed on the canvas (not just "didn't crash") -----------
     import tkinter as tk
     from tkinter import ttk
-    root = tk.Tk()
+    root = shared.get("root") if shared is not None else None
+    if root is None:
+        root = tk.Tk()
+        if shared is not None:
+            shared["root"] = root
+    for child in list(root.children.values()):
+        child.destroy()          # run_all_tests.py's status text
     # Label text is baked into one opaque GL texture now
     # (App._build_label_texture()), not individually queryable
     # canvas.itemcget() text items any more -- capture every call's own
@@ -1680,12 +1670,15 @@ def main():
     # Keep the menus' saved destinations/settings out of the user's own
     # viewer_config.json.
     viewer.VIEWER_CONFIG_PATH = os.path.join(tempfile.mkdtemp(prefix="rns510_test_cfg_"), "viewer_config.json")
-    # These checks drive the simple menus; the firmware menus are checked
-    # by test_parcel_reader.py and the firmware smoke run.
-    viewer.FW_HMI_ENABLED = False
     try:
         app = viewer.App(root)
         root.update_idletasks()
+        # The menus are the firmware's: wait for them to load.
+        fw_deadline = time.time() + 90
+        while app.hmi_fw is None and app.hmi_fw_error is None and time.time() < fw_deadline:
+            root.update()
+            time.sleep(0.05)
+        assert app.hmi_fw is not None, "firmware menus did not load: %r" % app.hmi_fw_error
         # Real on-screen window at a known, visible position, sized AFTER
         # App() (its own constructor sets the window geometry) -- needed for
         # _capture_canvas_pixels()'s real screenshots. The map canvas is
@@ -1697,6 +1690,7 @@ def main():
         for _ in range(5):
             root.update()
         log("App widget tree constructed OK (title=%r)" % root.title())
+        root.title("Testing: map drawing and address entry")
 
         # Palette and zoom defaults: Day palette (the head unit's own
         # colours) and real zoom layers on. The pixel/colour checks below
@@ -1783,19 +1777,12 @@ def main():
         # rasterized bitmap, but the underlying "is there a label texture
         # at all" fact is the same).
         rd = app.canvas._render_data
-        marker_dot_key = viewer._hex_to_rgb01(viewer.MARKER_FILL) + (7 * 2,)
-        marker_ring_key = viewer._hex_to_rgb01(viewer.MARKER_OUTLINE) + (2,)
-        marker_halo_key = viewer._hex_to_rgb01(viewer.MARKER_FILL) + (1,)
-        n_marker_dots = len(rd.get("dots", {}).get(marker_dot_key, [])) // 2
-        assert n_marker_dots == 1, \
-            "expected exactly 1 center/search marker dot vertex in the 'dots' bucket, got %d" % n_marker_dots
-        assert marker_ring_key in rd.get("lines", {}) and marker_halo_key in rd.get("lines", {}), \
-            "expected the center/search marker's own 2 real line buckets (ring + outer halo circle) to exist"
+        assert app.canvas._car is not None, "expected the current-position marker (red ring) at the map centre"
         assert rd.get("label_tex") is not None, \
             "expected _redraw() to build a real GL label texture near Tirana (real road+city labels exist here)"
         text_values = [e[2] for e in captured_labels["entries"]]
-        log("_redraw() near Tirana produced a real label texture with %d text label(s); center marker: 1 dot "
-            "vertex + 2 line buckets (ring/halo), confirmed" % len(text_values))
+        log("_redraw() near Tirana produced a real label texture with %d text label(s) and the "
+            "current-position marker, confirmed" % len(text_values))
         log("label text drawn: %s" % text_values)
         assert any("TIRAN" in t.upper() for t in text_values), \
             "expected a real 'Tirana'-ish text label actually queued for drawing, not just decoded data"
@@ -2008,11 +1995,9 @@ def main():
                     continue
                 checked += 1
                 hit = _color_near_any(img_e, spot[0], spot[1], ROAD_COLORS, radius=2)
-                # The capture is a real screen grab (ImageGrab): a frame not
-                # yet on screen, or a window/notification briefly on top,
-                # can miss one sample. A real rendering regression misses on
-                # every attempt, so re-render and re-capture up to twice
-                # before counting it, and log any retry that was needed.
+                # A real rendering regression misses on every attempt, so
+                # re-render and re-capture up to twice before counting a
+                # miss, and log any retry that was needed.
                 for attempt in (1, 2):
                     if hit:
                         break
@@ -2022,7 +2007,7 @@ def main():
                     img_e = _capture_canvas_pixels(root, app)
                     hit = _color_near_any(img_e, spot[0], spot[1], ROAD_COLORS, radius=2)
                     if hit:
-                        log("%s: edge %s<->%s confirmed on re-capture %d (screen-grab timing)" % (
+                        log("%s: edge %s<->%s confirmed on re-capture %d (re-render)" % (
                             label, node_a, node_b, attempt))
                 if hit:
                     confirmed += 1
@@ -2829,9 +2814,7 @@ def main():
 
         # GL-era replacement (REWORKED a later session): no more real
         # per-item canvas images/ovals to count at all -- confirm the
-        # center/search marker's own real GL buckets are present (same
-        # marker_dot_key/marker_ring_key/marker_halo_key established
-        # earlier in this GUI section) and sample a real screen capture for
+        # current-position marker is there and sample a real screen capture for
         # DOT_COLOR pixel counts (its `n_ovals_fast`/`n_ovals_all` variable
         # names/log lines are kept below for continuity with README §10
         # "v4 -> v5"'s original numbers).
@@ -2843,8 +2826,7 @@ def main():
         dt_redraw_fast = time.time() - t0
         n_points_fast = sum(len(f["points"]) for f in app.features)
         rd_fast = app.canvas._render_data
-        assert marker_ring_key in rd_fast.get("lines", {}) and marker_halo_key in rd_fast.get("lines", {}), \
-            "expected the center/search marker's own real GL line buckets to still exist at the Sofia bbox"
+        assert app.canvas._car is not None, "expected the current-position marker at the Sofia bbox"
         n_ovals_fast = _count_color_pixels(_capture_canvas_pixels(root, app), viewer.DOT_COLOR)
         log("_redraw() Sofia-area, 4 FAST layers only (%d points; connected roads ON, so roads draw as lines "
             "and %d per-point dot pixel(s) is expected to be ~0): %.3fs" % (
@@ -2858,8 +2840,7 @@ def main():
         dt_redraw_all = time.time() - t0
         n_points_all = sum(len(f["points"]) for f in app.features)
         rd_all = app.canvas._render_data
-        assert marker_ring_key in rd_all.get("lines", {}) and marker_halo_key in rd_all.get("lines", {}), \
-            "expected the center/search marker's own real GL line buckets to still exist at the Sofia bbox"
+        assert app.canvas._car is not None, "expected the current-position marker at the Sofia bbox"
         n_ovals_all = _count_color_pixels(_capture_canvas_pixels(root, app), viewer.DOT_COLOR)
         log("_redraw() Sofia-area, ALL 5 layers incl. mp0 (%d points; connected roads ON, so roads draw as "
             "lines and %d per-point dot pixel(s) is expected to be ~0): %.3fs" % (
@@ -3016,46 +2997,26 @@ def main():
         # panels only ever COVER the map screen, never rebuild or clear it.
         saved_map_state = (app.center_lon, app.center_lat, app.scale, app.pan_x, app.pan_y, len(app.features))
 
-        before_screen_children = set(app.screen_frame.winfo_children())
         nav_main = app.on_bezel_nav()
         root.update()
-        assert isinstance(nav_main, viewer.hmi.NavMainScreen) and nav_main.winfo_ismapped(), \
-            "NAV must open the Navigation main menu"
-        dest_main = viewer.hmi.DestInputMainScreen(app)
+        assert nav_main is not None and app.hmi_widgets, "NAV must open the firmware Navigation menu"
+        panel = app.hmi_open_address_entry()
         root.update()
-        dest_main._address()
-        root.update()
-
+        assert isinstance(panel, viewer.AddressEntryDialog) and panel.fw_panel is not None, \
+            "Address entry must open as the firmware's own Address entry screen"
         assert count_toplevels() == baseline_toplevels, \
-            "opening Address Entry via the NAV bezel button must NOT create any new tk.Toplevel window " \
-            "(README §10 'v12 -> v13': it must show ON the simulated nav screen, not in a separate window)"
-        new_panels = [w for w in app.screen_frame.winfo_children()
-                      if w not in before_screen_children and isinstance(w, viewer.AddressEntryDialog)]
-        assert len(new_panels) == 1, \
-            "on_bezel_nav() must show exactly one AddressEntryDialog panel embedded in app.screen_frame " \
-            "when data is ready"
-        panel = new_panels[0]
-        assert isinstance(panel, tk.Frame) and not isinstance(panel, tk.Toplevel), \
-            "AddressEntryDialog must be a tk.Frame panel, not a tk.Toplevel window"
-        assert panel.winfo_ismapped(), \
-            "the Address Entry panel must actually be visible (placed) within the simulated screen area"
+            "opening Address entry must NOT create any new tk.Toplevel window"
         assert (app.center_lon, app.center_lat, app.scale, app.pan_x, app.pan_y, len(app.features)) == saved_map_state, \
-            "showing the Address Entry panel on top of the map must not disturb the map's own center/zoom/pan/features"
-
+            "showing Address entry on top of the map must not disturb the map's own center/zoom/pan/features"
         panel.destroy()
-        root.update()
-        assert count_toplevels() == baseline_toplevels
-        assert panel not in app.screen_frame.winfo_children(), \
-            "dismissing the Address Entry panel must actually remove the overlay"
         app.hmi_close_all()
         root.update()
-        assert not app.hmi_widgets and not nav_main.winfo_exists(), "hmi_close_all() must close every menu"
+        assert not [w for w in app.hmi_widgets if not getattr(w, "is_map_bar", False)], \
+            "hmi_close_all() must close every menu (the map's own control bar may come back)"
         assert (app.center_lon, app.center_lat, app.scale, app.pan_x, app.pan_y, len(app.features)) == saved_map_state, \
-            "dismissing the Address Entry panel must restore the map view exactly as it was -- since the map " \
-            "canvas/status bar were only ever covered, never rebuilt, this should be automatic"
-        log("NAV bezel button confirmed to show a real, embedded AddressEntryDialog PANEL within the simulated "
-            "screen area -- NO separate tk.Toplevel window created, and the map's own state (center/zoom/pan/"
-            "feature count) survived showing and dismissing it byte-for-byte (README §10 'v12 -> v13')")
+            "closing Address entry must leave the map view exactly as it was"
+        log("NAV -> Address entry confirmed: the firmware screen opens over the map, no separate window, and the "
+            "map's own state (center/zoom/pan/feature count) survives opening and closing it")
 
         addr_dlg = viewer.AddressEntryDialog(app)
         root.update()
@@ -3085,16 +3046,12 @@ def main():
             "sanity: the Bulgaria-scoped index must be dramatically smaller than the global one"
         sp = addr_dlg._open_speller("city")
         root.update()
-        assert isinstance(sp, viewer.SpellerDialog), "clicking the City row must open a SpellerDialog"
-        assert isinstance(sp, tk.Frame) and not isinstance(sp, tk.Toplevel), \
-            "SpellerDialog must be a tk.Frame panel, not a tk.Toplevel window"
-        assert sp in app.screen_frame.winfo_children(), \
-            "SpellerDialog must be embedded in app.screen_frame (the same simulated screen), not a separate window"
-        assert sp.winfo_ismapped(), "the City speller panel must actually be visible on top of Address entry"
+        assert isinstance(sp, viewer.SpellerDialog) and sp.fw_panel is not None, \
+            "clicking the City row must open the firmware speller"
         assert count_toplevels() == baseline_toplevels, \
             "opening the City speller must NOT create any new tk.Toplevel window either"
         for letter in "SOFI":
-            assert sp.key_buttons[letter]["state"] == "normal", \
+            assert letter in sp.enabled_chars, \
                 "key %r must be enabled at this point in typing SOFIA" % letter
             sp._on_key(letter)
             root.update()
@@ -3109,9 +3066,9 @@ def main():
         # check the actual Tk widget state.
         dead = sorted(set("BCDGJKMQUVWXZ") - bg_scoped_idx.enabled_next_chars("SOFI"))
         assert dead, "expected at least one confidently-dead letter after 'SOFI'"
-        assert sp.key_buttons[dead[0]]["state"] == "disabled", \
+        assert dead[0] not in sp.enabled_chars, \
             "letter %r cannot lead to any real completion of 'SOFI' and must be a disabled button" % dead[0]
-        assert sp.key_buttons["A"]["state"] == "normal", "'A' must stay enabled so SOFIA can be completed"
+        assert "A" in sp.enabled_chars, "'A' must stay enabled so SOFIA can be completed"
         sp._on_key("A")
         root.update()
         assert sp.text_var.get() == "SOFIA"
@@ -3156,7 +3113,7 @@ def main():
             "the Street speller's match-count badge must reflect the real Sofia-scoped count"
         assert sofia_street_idx.count_matches("VITOS") >= 1, \
             "sanity: 'VITOS' must be a real prefix match within Sofia's own scoped street set (VITOSHA)"
-        assert "H" in street_sp.key_buttons and street_sp.key_buttons["H"]["state"] == "normal", \
+        assert "H" in street_sp.enabled_chars, \
             "'H' must stay enabled after 'VITOS' so VITOSHA can be completed"
         street_sp.destroy()
         root.update()
@@ -3198,10 +3155,8 @@ def main():
         assert not addr_dlg.winfo_exists(), "'Start' must close the Address entry dialog on success"
         assert count_toplevels() == baseline_toplevels, \
             "the whole NAV -> City speller -> Start flow must never have created a tk.Toplevel window"
-        assert not any(isinstance(w, (viewer.AddressEntryDialog, viewer.SpellerDialog))
-                        for w in app.screen_frame.winfo_children()), \
-            "'Start' must leave no Address Entry/Speller panel behind -- the map screen must be fully restored"
-        assert app.canvas.winfo_ismapped(), "the map canvas must be visible again once Address Entry is dismissed"
+        assert not [w for w in app.hmi_widgets if not getattr(w, "is_map_bar", False)], \
+            "'Start' must leave no menu behind (only the map's own control bar) -- the map screen must be restored"
         log("NAV 'Start' confirmed: real end-to-end BackgroundTask jump to resolved address (%.5f, %.5f), "
             "matching real Sofia coordinates -- AddressEntryDialog panel closed on success, map screen fully "
             "restored, no tk.Toplevel window ever created -- PASSED" % (
@@ -3227,10 +3182,9 @@ def main():
         addr_dlg2.value_vars["city"].set("SOFIA")
         sp2 = addr_dlg2._open_speller("street")
         root.update()
-        sp2._decorative("Numeric/symbol keyboard")()
-        assert "decorative" in sp2.status_var.get().lower()
         sp2._on_key("Ö")
-        assert sp2.key_buttons["Ö"]["state"] == "normal", "the always-enabled decorative accented keys must never be disabled"
+        assert "decorative" in sp2.status_var.get().lower() and sp2.text_var.get() == "", \
+            "the accented keys are decorative: they report so and type nothing"
         sp2.destroy()
         addr_dlg2.destroy()
         root.update()
@@ -3271,7 +3225,7 @@ def main():
             "with an unresolvable city, the Street speller's backing index must be the exhaustive global " \
             "index, not None/the old trie path"
         for letter in "VITOS":
-            assert street_sp3.key_buttons[letter]["state"] == "normal", \
+            assert letter in street_sp3.enabled_chars, \
                 "%r must be enabled while spelling VITOSHA via the global fallback index" % letter
             street_sp3._on_key(letter)
             root.update()
@@ -3282,7 +3236,7 @@ def main():
         sofia_vitos_count = data.street_name_index_for_city("SOFIA", country_rec=data.resolve_country("BALGARIA")).count_matches("VITOS")
         assert global_vitos_count >= sofia_vitos_count, \
             "sanity: the unscoped global count must be at least as large as Sofia's own scoped count"
-        assert "H" in street_sp3.key_buttons and street_sp3.key_buttons["H"]["state"] == "normal", \
+        assert "H" in street_sp3.enabled_chars, \
             "'H' must stay enabled after 'VITOS' via the global fallback index, so VITOSHA can be completed"
         street_sp3._on_key("H")
         street_sp3._on_key("A")
@@ -3301,8 +3255,10 @@ def main():
             "reach (see the non-GUI section above) -- PASSED" % (NONSENSE_CITY, "VITOSHA"))
     finally:
         viewer.App._build_label_texture = _orig_build_label_texture
-        root.destroy()
-    data.close()
+        if shared is None:
+            root.destroy()
+    if shared is None:
+        data.close()
     log("GUI smoke test PASSED")
 
     log("ALL TESTS PASSED")
