@@ -766,6 +766,76 @@ def cross_list(app, street, crossings, on_pick):
 
 # --------------------------------------------------------------------- MAP
 
+def map_clicked(app, cx, cy):
+    """A touch on the map (SystemEvent_MAP_CLICKED): the objects under it
+    open their options screen (one), Menu_MAP_SEL_OBJECT (several) or
+    Overlay_PO_MAP_CLICKED_NO_OBJECTS (none)."""
+    objs = app.hmi_map_objects(cx, cy)
+    if not objs:
+        return popup(app, "Overlay_PO_MAP_CLICKED_NO_OBJECTS")
+    if len(objs) == 1:
+        return object_options(app, objs[0])
+
+    def pick(r):
+        object_options(app, objs[r])
+    return single_list(app, "Menu_MAP_SEL_OBJECT", None, [o["name"] for o in objs], pick)
+
+
+def popup(app, screen, handlers=None):
+    """A firmware pop-up (Overlay_PO_*) over whatever is shown; its buttons
+    close it unless a handler says otherwise. The rest of the screen is
+    inactive while it is up."""
+    ov = FwOverlay(app, screen, [(0, 0, 800, 480)])
+    tree = ov.tree
+    stack = [tree]
+    while stack:
+        n = stack.pop()
+        if n.get("cls") == "VWPushButton":
+            name = n.get("name")
+            fn = (handlers or {}).get(name)
+            ov.handlers[name] = (lambda f=fn: (ov.destroy(), f() if f else None))
+        stack.extend(n.get("children", []))
+    return ov
+
+
+def _object_text(app, o):
+    lines = [o["category"]] if o.get("category") else []
+    lines += [app.hmi_place_name(o["lon"], o["lat"]).split(" (")[0], "",
+              "%s  %s" % (T(252), hmi.format_dms(o["lat"], "N", "S")),
+              "%s  %s" % (T(253), hmi.format_dms(o["lon"], "E", "W"))]
+    return "\n".join(lines)
+
+
+def object_options(app, o):
+    """Menu_MAP_OBJECT_OPTIONS_<POI|FAV>_NOGUIDANCE or _DESTINATION for one
+    map object."""
+    def entry():
+        return hmi.HmiState.entry(o["name"], o["lon"], o["lat"])
+
+    def start():
+        p.destroy()
+        d = app.hmi.destination
+        if d and (d["lon"], d["lat"]) == (o["lon"], o["lat"]):
+            app.hmi_show_on_map(o["lon"], o["lat"])   # already the destination
+        else:
+            app.hmi_go_to_destination(entry())
+
+    def save():
+        app.hmi.add_to_memory(entry())
+        app._set_status("%s: %s" % (T(1069), o["name"]))
+        p.set_content(states={"ButtonSave_1": "disabled"})
+    if o["type"] == "dest":
+        p = FwPanel(app, "Menu_MAP_OBJECT_OPTIONS_DESTINATION", handlers={"Start_1": start},
+                    texts={"Text_2": "%s\n\n%s" % (o["name"], _object_text(app, o))},
+                    states={"PrevBtn_1": "disabled", "NextBtn_1": "disabled"})
+        return p
+    screen = "Menu_MAP_OBJECT_OPTIONS_%s_NOGUIDANCE" % ("FAV" if o["type"] == "fav" else "POI")
+    p = FwPanel(app, screen, handlers={"ButtonGuidance_1": start, "ButtonSave_1": save},
+                texts={"LabelText_1": o["name"], "Text_2": _object_text(app, o)},
+                states={"ButtonDial_1": "disabled"})
+    return p
+
+
 class MapBar:
     """ControlBar_Map along the bottom of the map and the north-up button
     (Menu_MAP_MAIN), shown on the map. As on the unit: the clock sits on the

@@ -5838,6 +5838,50 @@ class App:
                 return "%s (%.4f, %.4f)" % (near[0].name, lat, lon)
         return "%.5f, %.5f" % (lat, lon)
 
+    def hmi_map_objects(self, cx, cy):
+        """The map objects drawn under canvas pixel (cx, cy), for the
+        firmware's map-touch flow: the destination and stopovers, saved
+        destinations and home (VIP symbols), then the POI icons the last
+        redraw drew, nearest first. Each is a dict with "type" ("dest",
+        "fav" or "poi"), "name", "lon", "lat" and "category"."""
+        k = getattr(self, "_icon_scale", 1.0)
+        found = []
+
+        def near(lon, lat, up, r):
+            x, y = self._to_canvas_nopan(lon, lat)
+            d2 = (x + self.pan_x - cx) ** 2 + (y + self.pan_y - up * k - cy) ** 2
+            return d2 if d2 <= (r * k) ** 2 else None
+
+        def add(kind, e, up, r, category=""):
+            d2 = near(e["lon"], e["lat"], up, r)
+            if d2 is not None:
+                found.append((d2, kind, {"type": kind, "name": e.get("name") or category or "POI",
+                                         "lon": e["lon"], "lat": e["lat"], "category": category}))
+        order = {"dest": 0, "fav": 1, "poi": 2}
+        if self.hmi.destination:
+            add("dest", self.hmi.destination, 20, 24)
+        for e in self.hmi.stopovers:
+            add("dest", e, 20, 24)
+        if self.hmi.settings.get("vip_symbols", True):
+            for e in self.hmi.memory + ([self.hmi.home] if self.hmi.home else []):
+                add("fav", e, 15, 20)
+        if self.show_pois_var.get():
+            icons = self.data.poi_icons if self.data is not None else {}
+            for poi in self._rendered_pois:
+                # Hit circle on the icon's middle, (hotspot_y - h/2) pixels
+                # above the POI point (pins stand on it, rings sit on it).
+                e = icons.get(poi.get("partition_id")) or {}
+                up = e["hotspot_y"] - e["h"] / 2.0 if e else 0.0
+                add("poi", poi, up, POI_PICK_RADIUS_PX + 4, poi.get("category_name") or "")
+        found.sort(key=lambda t: (order[t[1]], t[0]))
+        seen, out = set(), []
+        for _d2, _kind, o in found:
+            key = (o["type"], o["name"], round(o["lon"], 6), round(o["lat"], 6))
+            if key not in seen:
+                seen.add(key)
+                out.append(o)
+        return out
+
     def hmi_show_on_map(self, lon, lat):
         """Centre the map on (lon, lat), loading the area if needed."""
         self._update_breadcrumb_coords(lon, lat)
@@ -8389,11 +8433,20 @@ class App:
         # Reconcile: a real _redraw() from the final pan_x/pan_y, so item
         # positions are exact (not accumulated-move drift) and anything
         # newly revealed at the canvas edges gets drawn.
+        start = self._drag_start
         self._drag_start = None
         if getattr(self, "_click_taken", False):
             self._click_taken = False
             return
         if self.center_lon is not None:
+            # A touch without dragging: the firmware's map-touch flow
+            # (objects under the finger -> options, a list, or "none").
+            if (start is not None and abs(event.x - start[0]) <= 3 and abs(event.y - start[1]) <= 3
+                    and fwm.available(self)):
+                self.pan_x, self.pan_y = start[2], start[3]
+                self.canvas.set_pan(self.pan_x, self.pan_y)
+                fwm.map_clicked(self, event.x, event.y)
+                return
             self._redraw()
 
     def on_knob_zoom(self, direction):
