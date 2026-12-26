@@ -4894,8 +4894,10 @@ class App:
         tk.Label(crumb, textvariable=self.crumb_var3, bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG,
                  font=("Segoe UI", 13, "bold"), anchor="w").pack(fill="x")
 
+        # Address / POI search boxes, results list and Lon/Lat entry: built
+        # (the search methods and tests still use them) but not shown --
+        # destinations are entered through the head unit's own menus (NAV).
         controls = tk.Frame(search_panel, bg=SEARCH_PANEL_BG)
-        controls.pack(fill="x", padx=10, pady=(0, 10))
 
         # --- 2 SEPARATE search boxes (user-requested: "i suggest having 2
         # search text boxes, 1 for addresses, 1 for pois" -- previously one
