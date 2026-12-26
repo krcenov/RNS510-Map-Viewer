@@ -1,8 +1,8 @@
 """The on-screen menus drawn from the head unit's own firmware screens
 (research/hmi_firmware.py): exact layouts, HighLine skin images, VW Thesis
 fonts and English texts from firmware 1500's A_HDD.frg, with the actions of
-rns510_hmi. Used when that firmware image is present; rns510_hmi's simple
-menus are the fallback.
+rns510_hmi. The viewer's only menus: without that firmware image the
+viewer does not bring up the map.
 
 Details: wiki Map Viewer Tool."""
 

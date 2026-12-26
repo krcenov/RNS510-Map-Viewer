@@ -363,7 +363,21 @@ def _frame_subedge(root, app, lon_a, lat_a, lon_b, lat_b, x_frac=0.28):
     app.center_lon = mid_lon + (x_frac * cw - x0) / slope
 
 
-def _road_line_colors(viewer_mod):
+def _capture_geometry_pixels(root, app):
+    """Like _capture_canvas_pixels(), but only the map geometry (areas,
+    lines, dots): the label texture (names, road-number badges) and the
+    icons are left out, so "no road lines" checks can't be fooled by a
+    badge or label in a road colour."""
+    rd = app.canvas._render_data
+    saved = {k: rd.get(k) for k in ("label_tex", "icons")}
+    rd["label_tex"], rd["icons"] = None, []
+    try:
+        return _capture_canvas_pixels(root, app)
+    finally:
+        rd.update(saved)
+
+
+def _road_fill_colors(viewer_mod):
     return (
         viewer_mod.ROAD_COLOR_MAJOR, viewer_mod.ROAD_COLOR_UNNAMED,
         viewer_mod.ARTERIAL_COLOR, viewer_mod.SECONDARY_COLOR,
@@ -371,14 +385,27 @@ def _road_line_colors(viewer_mod):
     )
 
 
+def _road_line_colors(viewer_mod):
+    """Every colour a drawn road shows: the tier fills and their outlines."""
+    outlines = (viewer_mod.ROAD_OUTLINE_MAJOR, viewer_mod.ROAD_OUTLINE_UNNAMED,
+                viewer_mod.ARTERIAL_OUTLINE_COLOR, viewer_mod.SECONDARY_OUTLINE_COLOR)
+    return _road_fill_colors(viewer_mod) + tuple(c for c in outlines if c)
+
+
 def _distinct_road_line_colors(viewer_mod):
-    """Road tier colors safe for "must be ZERO such pixels" checks on a real
-    capture: ROAD_COLOR_UNNAMED is excluded because it sits only a few shades
-    off the beige map background, so anti-aliased text/label edges (road-name
-    labels are feature-driven, so _overlay_free_mask() can't exclude them)
-    pass through it with no road drawn at all. Pair with
-    _road_line_vertex_count(), which checks every tier exactly."""
-    return tuple(c for c in _road_line_colors(viewer_mod) if c != viewer_mod.ROAD_COLOR_UNNAMED)
+    """Road tier fill colours safe for "must be ZERO such pixels" checks on
+    a real frame: fills within a few shades of the map background, of white
+    (label halos) or of a label colour are left out -- anti-aliased label
+    edges (road-name labels are feature-driven, so _overlay_free_mask()
+    can't exclude them) pass through those with no road drawn at all.
+    Pair with _road_line_vertex_count(), which checks every tier exactly."""
+    def rgb(c):
+        return tuple(int(c[k:k + 2], 16) for k in (1, 3, 5))
+    near = [viewer_mod.BG_COLOR, "#ffffff", viewer_mod.ROAD_LABEL_COLOR, viewer_mod.CITY_LABEL_COLOR]
+    if viewer_mod.LABEL_SHADOW_COLOR:
+        near.append(viewer_mod.LABEL_SHADOW_COLOR)
+    return tuple(c for c in _road_fill_colors(viewer_mod)
+                 if all(max(abs(a - b) for a, b in zip(rgb(c), rgb(n))) >= 32 for n in near))
 
 
 def _road_line_vertex_count(app, viewer_mod):
@@ -1386,13 +1413,6 @@ def main(shared=None):
     log("intersections_for(SOFIA, TSAR BORIS III): %d crossings, Totleben junction at (%.5f, %.5f) -- PASSED" % (
         len(crossings), tot["lon"], tot["lat"]))
 
-    # Address-search queries naming a TMC location ("801 3209") take the TMC
-    # path; ordinary addresses with numbers must not.
-    assert viewer.TMC_QUERY_RE.match("801 3209").groups() == ("801", "3209")
-    assert viewer.TMC_QUERY_RE.match("d01 12345").groups() == ("d01", "12345")
-    for q in ("SOFIA 12", "VITOSHA 5", "801", "8013209"):
-        assert viewer.TMC_QUERY_RE.match(q) is None, q
-    log("TMC location query pattern -- PASSED")
 
     # 8h-vi. Country field: same style of live narrowing over the small,
     # exhaustive eeu.ctr list.
@@ -1692,23 +1712,23 @@ def main(shared=None):
         log("App widget tree constructed OK (title=%r)" % root.title())
         root.title("Testing: map drawing and address entry")
 
-        # Palette and zoom defaults: Day palette (the head unit's own
-        # colours) and real zoom layers on. The pixel/colour checks below
-        # were written against the Custom look and the all-checked-layers
-        # pooling, so switch to those for the rest of this run.
+        # Palette and zoom defaults: the Day palette, read from the
+        # firmware's mapconfig_day.xml (as power-on does before the map
+        # comes up), and real zoom layers on. The checks below use the
+        # all-checked-layers pooling, so switch to that for the rest of
+        # this run.
+        app._apply_fw_palettes()
         assert app.palette_var.get() == "Day" and viewer.CURRENT_PALETTE == "Day"
+        assert viewer.PALETTE_NAMES == ("Day", "Night") and set(viewer.PALETTES) == {"Day", "Night"}
         assert viewer.BG_COLOR == "#d8e0d0" and viewer.ARTERIAL_OUTLINE_COLOR == "#707070"
         assert app.real_zoom_var.get() is True
         assert [s[0] for s in viewer.MAP_SCALE_STEPS][:4] == [5000, 10000, 20000, 50000]
         assert len(viewer.ZOOM_LEVELS_M) == 13 and viewer.ZOOM_LEVELS_M[-1] < viewer.ZOOM_LEVELS_M[0]
-        app.palette_var.set("Custom")
-        app._on_palette_changed()
-        assert viewer.BG_COLOR == "#f1e9d2" and viewer.ARTERIAL_OUTLINE_COLOR is None
         app.real_zoom_var.set(False)
         assert app.show_oneway_var.get() is True, "one-way arrows are on by default"
         app.show_oneway_var.set(False)
-        log("Defaults: Day palette + real zoom layers + one-way arrows; switched to Custom + all layers, "
-            "no arrows, for the checks below -- PASSED")
+        log("Defaults: Day palette from the firmware + real zoom layers + one-way arrows; switched to all "
+            "layers, no arrows, for the checks below -- PASSED")
 
         # "Hide decode garbage" checkbox REMOVAL check (later session, user
         # request: "remove the hide decode garbage mechanism, i keep it
@@ -1730,12 +1750,11 @@ def main(shared=None):
             yield w
             for c in w.winfo_children():
                 yield from all_widgets(c)
-        # The only dropdown allowed is the map Palette one (Day/Night/Custom).
+        # The only dropdowns allowed are the menu-skin ones.
         combo_texts = [str(w) for w in all_widgets(root) if isinstance(w, ttk.Combobox)
-                       and w is not app.palette_combo
                        and tuple(w.cget("values")) != tuple(viewer.fwm.SKIN_NAMES)]
         assert not combo_texts, "a layer dropdown/Combobox is still present in the UI: %s" % combo_texts
-        assert tuple(app.palette_combo.cget("values")) == viewer.PALETTE_NAMES
+        assert not hasattr(app, "palette_combo"), "no Palette dropdown: Day / Night is the firmware's Setup"
         assert not hasattr(app, "layer_var"), "App must not keep a user-facing layer selection variable"
         log("Confirmed: no layer dropdown/Combobox anywhere in the widget tree")
 
@@ -2917,7 +2936,7 @@ def main(shared=None):
             dt_off = time.time() - t0
             n_line_verts_off = _road_line_vertex_count(app, viewer)
             img_off = _capture_canvas_pixels(root, app)
-            n_lines_off = sum(_count_color_pixels(img_off, c, where=free_perf)
+            n_lines_off = sum(_count_color_pixels(_capture_geometry_pixels(root, app), c, where=free_perf)
                               for c in _distinct_road_line_colors(viewer))
             n_ovals_off = _count_color_pixels(img_off, viewer.DOT_COLOR)
 

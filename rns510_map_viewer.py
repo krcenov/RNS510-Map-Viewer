@@ -228,7 +228,6 @@ IDLE_RPM = 800.0
 TMC_MIN_JUMP_SPAN_DEG = 0.003     # TMC-code search loads at least this much around the stretch
 TMC_MIN_ZOOM_SPAN_M = 600         # ... and zooms to fit it, no closer than this
 # Address search query naming a TMC location: table code + number, "801 3209".
-TMC_QUERY_RE = re.compile(r"^\s*([0-9A-Fa-f][0-9]{2})\s+([0-9]{1,6})\s*$")
 
 # Address-entry keyboard feature (README §10 "v11 -> v12"): eeuz.rt (street
 # name character-trie, research/road_index_reader.py) and eeu.ctr (country
@@ -708,7 +707,8 @@ CITY_DOT_COLOR = "#20304a"       # dark navy square markers (photo #4 style, ada
 CITY_LABEL_COLOR = "#141c28"
 
 # Outline colours drawn under the arterial / secondary / named / unnamed road
-# tiers (None = no outline, the Custom look). Set by apply_palette().
+# tiers. Set by apply_palette() from the firmware's palettes; the values
+# here and above are only the start values until then.
 ARTERIAL_OUTLINE_COLOR = None
 SECONDARY_OUTLINE_COLOR = None
 ROAD_OUTLINE_MAJOR = None
@@ -718,16 +718,15 @@ ROAD_TIER_WIDTHS = {"arterial": (2.0, 3.6), "secondary": (1.6, 3.0),
                     "named": (1.6, 2.8), "unnamed": (1.0, 2.2)}
 
 # Shadow under city names (maplabel.cfg ".CT" style "shadow", colour 9 =
-# Labeling/Colors/Label_custom_09); None = no shadow (Custom).
+# Labeling/Colors/Label_custom_09); None = no shadow.
 LABEL_SHADOW_COLOR = None
 
-# Map palettes ("Palette" dropdown). Day and Night are the head unit's own
+# Map palettes. Day and Night are the head unit's own
 # colours from firmware 1500's mapconfig_day.xml / mapconfig_night.xml
 # (A_HDD.frg): RoadNetwork/Design/Class0-4 for the road tiers (highway,
 # arterial, secondary, named, unnamed), Feature/* for areas and lines,
 # Labeling/Colors/Label_custom_10/12/13/09 for city / road / area text and
 # the city-name shadow (maplabel.cfg .CT/.RD/.AR).
-# Custom is this viewer's own original look.
 def _day_night(bg, roads, ferry, water, city, wood, park, airport, airportroad,
                hospital, parking, industry, beach, river, border, railway,
                labels, city_dot):
@@ -754,37 +753,20 @@ def _day_night(bg, roads, ferry, water, city, wood, park, airport, airportroad,
     }
 
 
-PALETTES = {
-    "Day": _day_night(
-        "#d8e0d0",
-        (("#f0f0f0", "#204098"), ("#e0e010", "#707070"), ("#f8f8b0", "#686868"),
-         ("#f8f8f8", "#787878"), ("#c8c8c8", "#787878")),
-        "#30469e", "#80a8c8", "#c8b898", "#90c090", "#88a870", "#989898", "#b8b8b8",
-        "#a8a8a8", "#a09070", "#b4b4b4", "#d0df93", "#80a8c8", "#484810", "#787878",
-        ("#000000", "#000000", "#3828b8", "#ffffff"), "#503828"),
-    "Night": _day_night(
-        "#101818",
-        (("#b0b0c0", "#2848b0"), ("#a09000", "#c8c8c8"), ("#706840", "#a0a0a0"),
-         ("#484848", "#888888"), ("#282828", "#585858")),
-        "#183080", "#282848", "#383010", "#002818", "#002010", "#282828", "#404040",
-        "#303030", "#181800", "#282828", "#303050", "#282848", "#283010", "#586464",
-        ("#f0f0f0", "#f0f0f0", "#a59cff", "#000000"), "#908080"),
-}
+# Filled from the firmware image's mapconfig XMLs (load_firmware_palettes()).
+PALETTES = {}
 # One-way arrows (firmware OneWaySymbols/Outlinecolor, Innercolor).
 ONEWAY_OUTLINE_COLOR = "#2048a8"
 ONEWAY_INNER_COLOR = "#ffffff"
-PALETTES["Day"].update(ONEWAY_OUTLINE_COLOR="#2048a8", ONEWAY_INNER_COLOR="#ffffff")
-PALETTES["Night"].update(ONEWAY_OUTLINE_COLOR="#1840a0", ONEWAY_INNER_COLOR="#ffffff")
+ONEWAY_COLORS = {"Day": ("#2048a8", "#ffffff"), "Night": ("#1840a0", "#ffffff")}
 # One-way arrows are drawn at map scales up to this (the mp0 steps; the
 # firmware's own OneWaySymbols/MaxScale value is not on disc).
 ONEWAY_MAX_SCALE = 20_000
 ONEWAY_SPACING_PX = 70.0
 ONEWAY_SIZE_PX = 6.0   # half the symbol's side
-PALETTES["Custom"] = {k: (dict(v) if isinstance(v, dict) else v)
-                      for k, v in ((k, globals()[k]) for k in PALETTES["Day"])}
-PALETTE_NAMES = ("Day", "Night", "Custom")
+PALETTE_NAMES = ("Day", "Night")
 DEFAULT_PALETTE = "Day"
-CURRENT_PALETTE = "Custom"
+CURRENT_PALETTE = None       # until the firmware's palettes are applied
 # Bumped when Day / Night are re-read from a firmware image, so cached render
 # plans built with the old colours are not reused.
 PALETTE_REV = 0
@@ -827,6 +809,7 @@ def load_firmware_palettes(fw):
             pal = None
         if pal is None:
             return False
+        pal["ONEWAY_OUTLINE_COLOR"], pal["ONEWAY_INNER_COLOR"] = ONEWAY_COLORS[name]
         new[name] = pal
     PALETTES.update(new)
     PALETTE_REV += 1
@@ -2793,46 +2776,6 @@ class MapData:
         return out
 
     # --------------------------------------------------------------- search
-
-    def search_address(self, query, limit=40):
-        """Road + city search only, no POIs -- backs the "Address" search
-        box (App.on_search_address(), user-requested: 2 separate search
-        boxes instead of 1 unified one). Same underlying road/city search
-        calls as search_combined() below, just without the POI part.
-        Returns (hits: list[SearchHit], road_total: int, city_total: int)."""
-        hits = []
-        road_total = city_total = 0
-        if self.search_project is not None:
-            road_results, road_total = self.search_project.search(query, limit=limit)
-            for r in road_results:
-                hits.append(SearchHit("road", r.name, r.lon, r.lat, r))
-        if self.cty_cache is not None:
-            city_results, city_total = self.cty_cache.search(query, limit=limit)
-            for c in city_results:
-                hits.append(SearchHit("city", c.name, c.repr_point[0], c.repr_point[1], c))
-        return hits, road_total, city_total
-
-    def search_all_pois(self, query, limit=40):
-        """Regular POI + Sirius POI search only, no roads/cities -- backs
-        the "POI" search box (App.on_search_poi()). Sirius hits are
-        tagged `SearchHit("sirius", ...)`, not `"poi"` -- distinct enough
-        for label() to show "[Sirius]" instead of "[POI]", but otherwise
-        handled identically (same category_name suffix, same jump
-        behavior -- SearchHit.jump_span_deg()'s default branch covers
-        both). Returns (hits: list[SearchHit], poi_total: int,
-        sirius_total: int) -- sirius_total is always 0 if no Sirius
-        database has been loaded (MapData.sirius_ready)."""
-        hits = []
-        poi_total = sirius_total = 0
-        if self.poi_ready and self.poi_cache is not None:
-            poi_results, poi_total = poidb.search_pois(self.poi_cache, query, limit=limit)
-            for p in poi_results:
-                hits.append(SearchHit("poi", p["name"], p["lon"], p["lat"], p))
-        if self.sirius_ready and self.sirius_cache is not None:
-            sirius_results, sirius_total = poidb.search_pois(self.sirius_cache, query, limit=limit)
-            for p in sirius_results:
-                hits.append(SearchHit("sirius", p["name"], p["lon"], p["lat"], p))
-        return hits, poi_total, sirius_total
 
     def search_combined(self, query, limit=40):
         """Unified road+city+POI search (README §10 "v22 -> v23" added
@@ -4871,7 +4814,6 @@ class App:
         # "800"/"480" constant, so a different firmware build's own real
         # resolution (if it ever differs) would be picked up automatically.
         self.firmware_resolution = None
-        self.search_results = []  # last search hits: list[SearchHit]
         self.features = []        # currently rendered, NAMED features
         self.center_lon = None
         self.center_lat = None
@@ -5034,10 +4976,9 @@ class App:
         # the roads, plus water/park/island names. Toggling is a plain redraw.
         self.show_land_water_var = tk.BooleanVar(value=True)
 
-        # "Palette" dropdown: Day / Night (the head unit's own map colours)
-        # or Custom (this viewer's original look). Day by default.
+        # Map palette: Day / Night, the head unit's own map colours from the
+        # firmware, chosen by Setup Display "Day / Night" (hmi_apply_day_night).
         self.palette_var = tk.StringVar(value=DEFAULT_PALETTE)
-        apply_palette(DEFAULT_PALETTE)
 
         # "Real zoom layers" checkbox: draw only the road layer the head
         # unit's own scale table picks for the current zoom step
@@ -5227,89 +5168,6 @@ class App:
             anchor="w", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM, font=("Segoe UI", 8))
         self.iso_label.pack(side="left", fill="x", expand=True)
 
-        # Country / city / street of the last search, selection or jump
-        # (_update_breadcrumb_from_hit()/_update_breadcrumb_coords()): kept
-        # as values, no longer shown -- the NAV menus and the map show it.
-        self.crumb_var1 = tk.StringVar(value="NO MAP LOADED")
-        self.crumb_var2 = tk.StringVar(value="")
-        self.crumb_var3 = tk.StringVar(value="")
-
-        # Address / POI search boxes, results list and Lon/Lat entry: built
-        # (the search methods and tests still use them) but not shown --
-        # destinations are entered through the head unit's own menus (NAV).
-        controls = tk.Frame(search_panel, bg=SEARCH_PANEL_BG)
-
-        # --- 2 SEPARATE search boxes (user-requested: "i suggest having 2
-        # search text boxes, 1 for addresses, 1 for pois" -- previously one
-        # unified box covered road+city+POI at once via search_combined();
-        # that method is UNCHANGED/kept, since test_map_viewer.py's own
-        # tests call it directly, but the UI no longer uses it -- each box
-        # now calls its own focused MapData method, search_address() (road+
-        # city only) or search_all_pois() (regular POI + Sirius POI), so a
-        # POI-name search can't get buried under unrelated road/city
-        # matches and vice versa) -- both share ONE results list below
-        # (whichever box was searched last simply replaces its contents,
-        # same "search replaces previous results" behavior the single box
-        # already had) rather than doubling the vertical space this
-        # already-compact panel has to work with.
-        search_frame = tk.Frame(controls, bg=SEARCH_PANEL_BG)
-        search_frame.pack(side="left", fill="both", expand=True, padx=(0, 10))
-
-        addr_row = tk.Frame(search_frame, bg=SEARCH_PANEL_BG)
-        addr_row.pack(fill="x")
-        tk.Label(addr_row, text="Address:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
-                 font=("Segoe UI", 8), width=8, anchor="w").pack(side="left")
-        self.search_var = tk.StringVar()
-        search_entry = tk.Entry(addr_row, textvariable=self.search_var,
-                                 bg="#0f2130", fg=SEARCH_PANEL_FG, insertbackground=SEARCH_PANEL_FG,
-                                 relief="flat", highlightthickness=1,
-                                 highlightbackground="#3a5a72", highlightcolor=TEAL_ACCENT_ACTIVE)
-        search_entry.pack(side="left", fill="x", expand=True, ipady=4)
-        search_entry.bind("<Return>", lambda e: self.on_search_address())
-        search_btn = self._make_pill_button(addr_row, "Search", self.on_search_address)
-        search_btn.pack(side="left", padx=(6, 0))
-
-        poi_row = tk.Frame(search_frame, bg=SEARCH_PANEL_BG)
-        poi_row.pack(fill="x", pady=(4, 0))
-        tk.Label(poi_row, text="POI:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
-                 font=("Segoe UI", 8), width=8, anchor="w").pack(side="left")
-        self.poi_search_var = tk.StringVar()
-        poi_search_entry = tk.Entry(poi_row, textvariable=self.poi_search_var,
-                                     bg="#0f2130", fg=SEARCH_PANEL_FG, insertbackground=SEARCH_PANEL_FG,
-                                     relief="flat", highlightthickness=1,
-                                     highlightbackground="#3a5a72", highlightcolor=TEAL_ACCENT_ACTIVE)
-        poi_search_entry.pack(side="left", fill="x", expand=True, ipady=4)
-        poi_search_entry.bind("<Return>", lambda e: self.on_search_poi())
-        poi_search_btn = self._make_pill_button(poi_row, "Search", self.on_search_poi)
-        poi_search_btn.pack(side="left", padx=(6, 0))
-
-        self.results_list = tk.Listbox(search_frame, height=6, bg="#132635", fg=SEARCH_PANEL_FG,
-                                        selectbackground=TEAL_ACCENT, selectforeground=TEAL_ACCENT_FG,
-                                        relief="flat", highlightthickness=1, highlightbackground="#3a5a72",
-                                        font=("Segoe UI", 9))
-        self.results_list.pack(fill="both", expand=True, pady=(6, 0))
-        self.results_list.bind("<Double-Button-1>", lambda e: self.on_go_to_result())
-        self.results_list.bind("<<ListboxSelect>>", lambda e: self._on_result_selected())
-
-        # --- direct coordinate entry ("Curr. pos." row style) ---
-        coord_frame = tk.Frame(controls, bg=SEARCH_PANEL_BG)
-        coord_frame.pack(side="left", fill="y")
-
-        tk.Label(coord_frame, text="Lon:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
-                 font=("Segoe UI", 9)).grid(row=0, column=0, sticky="w")
-        self.lon_var = tk.StringVar()
-        tk.Entry(coord_frame, textvariable=self.lon_var, width=12, bg="#0f2130", fg=SEARCH_PANEL_FG,
-                 insertbackground=SEARCH_PANEL_FG, relief="flat", highlightthickness=1,
-                 highlightbackground="#3a5a72").grid(row=0, column=1, pady=1)
-        tk.Label(coord_frame, text="Lat:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
-                 font=("Segoe UI", 9)).grid(row=1, column=0, sticky="w")
-        self.lat_var = tk.StringVar()
-        tk.Entry(coord_frame, textvariable=self.lat_var, width=12, bg="#0f2130", fg=SEARCH_PANEL_FG,
-                 insertbackground=SEARCH_PANEL_FG, relief="flat", highlightthickness=1,
-                 highlightbackground="#3a5a72").grid(row=1, column=1, pady=1)
-        go_btn = self._make_pill_button(coord_frame, "Go", self.on_go_to_coords)
-        go_btn.grid(row=0, column=2, rowspan=2, padx=(10, 0))
-
         # ---- per-layer visibility checkboxes (README §10 "v8 -> v9") ----
         # User request (verbatim): "add an option for me to see only ...
         # (Details: wiki Map Viewer Tool.)
@@ -5491,15 +5349,6 @@ class App:
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
             font=("Segoe UI", 9), highlightthickness=0)
         self.traffic_cb.pack(side="left", padx=(10, 0))
-
-        # ---- "Palette" dropdown ---- see palette_var.
-        self._status_divider(data_row)
-        tk.Label(data_row, text="Palette:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
-                 font=("Segoe UI", 9)).pack(side="left", padx=(10, 4))
-        self.palette_combo = ttk.Combobox(data_row, textvariable=self.palette_var, values=PALETTE_NAMES,
-                                          state="readonly", width=7, font=("Segoe UI", 9))
-        self.palette_combo.pack(side="left")
-        self.palette_combo.bind("<<ComboboxSelected>>", lambda e: self._on_palette_changed())
 
         # ---- "Menu skin" Day / Night dropdowns: which firmware skin
         # (colour table, images, fonts) the menus use in daytime and at night.
@@ -5808,8 +5657,7 @@ class App:
         points_scroll.pack(side="left", fill="y")
         self.points_text.insert("end", POINTS_PANEL_HEADER)
 
-        self._controls = [search_entry, search_btn, poi_search_entry, poi_search_btn,
-                          self.results_list, go_btn, clear_points_btn]
+        self._controls = [clear_points_btn]
         self._controls.extend(self._layer_checkbuttons.values())
         self._controls.append(self.connected_roads_cb)
         self._tick_clock()
@@ -6012,41 +5860,6 @@ class App:
         c.create_line(4, y - 2, 4, y + 2, fill="white", width=1)
         c.create_line(4 + bar_px, y - 2, 4 + bar_px, y + 2, fill="white", width=1)
 
-    def _update_breadcrumb_from_hit(self, hit):
-        """Best-effort breadcrumb-style display (photo #2's country/city/
-        street build-up) from a single flat SearchHit -- this tool has no
-        real country->city->street drill-down data, so this is a loose
-        evocation, not a faithful reproduction."""
-        if hit.kind == "city" and "," in hit.name:
-            place, parent = hit.name.split(",", 1)
-            self.crumb_var1.set(parent.strip().upper())
-            self.crumb_var2.set("CITY")
-            self.crumb_var3.set(place.strip().upper())
-        elif hit.kind == "city":
-            self.crumb_var1.set("")
-            self.crumb_var2.set("CITY")
-            self.crumb_var3.set(hit.name.upper())
-        elif hit.kind == "poi":
-            category = hit.extra.get("category_name") if hit.extra else None
-            self.crumb_var1.set((category or "").upper())
-            self.crumb_var2.set("POI")
-            self.crumb_var3.set((hit.name or "").upper())
-        else:
-            self.crumb_var1.set(getattr(self, "_last_query", "").upper())
-            self.crumb_var2.set("ROAD")
-            self.crumb_var3.set(hit.name.upper())
-
-    def _update_breadcrumb_coords(self, lon, lat):
-        self.crumb_var1.set("DIRECT COORDINATES")
-        self.crumb_var2.set("")
-        self.crumb_var3.set("%.5f, %.5f" % (lon, lat))
-
-    def _on_result_selected(self):
-        sel = self.results_list.curselection()
-        if not sel:
-            return
-        self._update_breadcrumb_from_hit(self.search_results[sel[0]])
-
     # -------------------------------------------------------- bezel actions
 
     def on_bezel_map(self):
@@ -6170,8 +5983,6 @@ class App:
         map screen's own centre point (Menu_MAP_MAIN: (400, 330) of the
         800x480 screen, below the middle), else the canvas centre."""
         w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
-        if not fwm.available(self):
-            return w / 2.0, h / 2.0
         fx, fy = fwm.centre_point(self, getattr(self, "map_focus_screen", fwm.MAP_SCREEN))
         return fx * w / 800.0, fy * h / 480.0
 
@@ -6184,7 +5995,7 @@ class App:
     def set_map_focus(self, screen):
         """Switch to another firmware map screen's centre point, keeping the
         place under the old one under the new one."""
-        if self.center_lon is None or not fwm.available(self):
+        if self.center_lon is None:
             self.map_focus_screen = screen
             return
         ox, oy = self.map_focus_px()
@@ -6288,7 +6099,6 @@ class App:
 
     def hmi_show_on_map(self, lon, lat):
         """Centre the map on (lon, lat), loading the area if needed."""
-        self._update_breadcrumb_coords(lon, lat)
         self._follow_car = False
         if (self.center_lon is not None and self.features
                 and abs(lon - self.center_lon) < 0.3 and abs(lat - self.center_lat) < 0.3):
@@ -6315,7 +6125,7 @@ class App:
             self._next_dest_stopover = False
             if cur:
                 return self.hmi_add_stopover(entry)
-        if ask and fwm.available(self) and cur and (cur["lon"], cur["lat"]) != (entry["lon"], entry["lat"]):
+        if ask and cur and (cur["lon"], cur["lat"]) != (entry["lon"], entry["lat"]):
             def stopover():
                 self.hmi_add_stopover(entry)
             fwm.pushup(self, [(hmi.T(734), lambda: self.hmi_go_to_destination(entry, ask=False), True),
@@ -6369,7 +6179,7 @@ class App:
         self._schedule_viewport_check()
 
     def view_3d(self):
-        return bool(fwm.available(self) and self.hmi.settings.get("view_3d"))
+        return bool(self.hmi.settings.get("view_3d"))
 
     def _apply_view_tilt(self):
         """The 3D view's tilt about the map's centre point (the car)."""
@@ -6682,7 +6492,7 @@ class App:
         if getattr(self, "_follow_car", True):
             fx, fy = self.map_focus_px()
             self.pan_x, self.pan_y = pan = (fx - x, fy - y)
-        car = self._car_marker(x, y) if fwm.available(self) else None
+        car = self._car_marker(x, y)
         self.canvas.set_car(car, (delta, x, y) if abs(delta) > 1e-6 else None, pan)
         if self._sim_redraw_job is None:
             self._sim_redraw_job = self.root.after(SIM_REDRAW_MS, self._sim_rebuild)
@@ -6786,7 +6596,7 @@ class App:
         self._route_busy = True
         t0 = time.time()
 
-        alternatives = bool(offer_alternatives and self.hmi.settings.get("alt_routes") and fwm.available(self))
+        alternatives = bool(offer_alternatives and self.hmi.settings.get("alt_routes"))
 
         def work(progress):
             if alternatives:
@@ -6827,7 +6637,7 @@ class App:
                 self._refine_route(result, opts)
             if self.center_lon is not None:
                 self._redraw()
-            fwm.refresh_all(self) if fwm.available(self) else None
+            fwm.refresh_all(self)
             if self._route_again:
                 self._route_again = False
                 self.hmi_route_changed()
@@ -6945,7 +6755,7 @@ class App:
         category to an icon number, the alphabetical index of map/*_G.png /
         *_R.png (_R on the route)."""
         names = getattr(self, "_traffic_icon_names", None)
-        if names is None and fwm.available(self):
+        if names is None:
             fw = self.hmi_fw.fw
             names = self._traffic_icon_names = sorted(set(
                 p[4:-6] for p in fw.files() if p.startswith("map/") and p.endswith(("_G.png", "_R.png"))))
@@ -7288,7 +7098,7 @@ class App:
 
     def _split_screen_watch(self):
         """Show the split screen (Setup Map "Split-screen") with the map."""
-        want = (fwm.available(self) and self.center_lon is not None and self.hmi.settings.get("split_screen")
+        want = (self.center_lon is not None and self.hmi.settings.get("split_screen")
                 and fwm.map_bar_open(self) and not any(not getattr(w, "is_map_bar", False)
                                                        for w in self.hmi_widgets))
         if want and self._split_screen is None:
@@ -7303,7 +7113,7 @@ class App:
     # ------------------------------------------------------- Map/GPS joystick
 
     def _joystick_spec(self):
-        if not (self.joystick_var.get() and fwm.available(self)) or self.center_lon is None:
+        if not self.joystick_var.get() or self.center_lon is None:
             return None
         return fwm.joystick_spec(self, getattr(self, "map_focus_screen", fwm.MAP_SCREEN))
 
@@ -7385,17 +7195,24 @@ class App:
             self.palette_var.set(name)
             self._on_palette_changed()
 
+    def _apply_fw_palettes(self):
+        """The map colours of the firmware just read (mapconfig XMLs):
+        Day / Night and the blocked-road colour. Once per firmware load."""
+        if getattr(self, "_fw_palettes_for", None) is self.hmi_fw:
+            return
+        self._fw_palettes_for = self.hmi_fw
+        if not load_firmware_palettes(self.hmi_fw.fw):
+            raise RuntimeError("the firmware's map colours (map/mapconfig_day/night.xml) could not be read")
+        self._on_palette_changed()
+        global BLOCKED_ROAD_COLOR
+        BLOCKED_ROAD_COLOR = self.hmi_fw.fw.map_config("day").get("Highlight/BlockedRoad/color",
+                                                                  BLOCKED_ROAD_COLOR)
+
     def _map_bar_watch(self):
         try:
-            if fwm.available(self) and getattr(self, "_fw_palettes_for", None) is not self.hmi_fw:
-                # The map colours of the firmware just read (mapconfig XMLs).
-                self._fw_palettes_for = self.hmi_fw
-                if load_firmware_palettes(self.hmi_fw.fw) and self.palette_var.get() in ("Day", "Night"):
-                    self._on_palette_changed()
-                global BLOCKED_ROAD_COLOR
-                BLOCKED_ROAD_COLOR = self.hmi_fw.fw.map_config("day").get("Highlight/BlockedRoad/color",
-                                                                          BLOCKED_ROAD_COLOR)
-            if fwm.available(self) and self.center_lon is not None:
+            if fwm.available(self):
+                self._apply_fw_palettes()
+            if self.center_lon is not None:
                 # Keep a map that sits on its centre point there when that
                 # point moves (firmware just read, canvas resized).
                 hp = self.home_pan()
@@ -7406,7 +7223,7 @@ class App:
                     self.pan_x, self.pan_y = hp
                     self._redraw()
                 self._last_home_pan = hp
-            if (fwm.available(self) and self.center_lon is not None and not self._map_bar_hidden
+            if (self.center_lon is not None and not self._map_bar_hidden
                     and not self.hmi_widgets and not self.busy):
                 fwm.MapBar(self)
             self._split_screen_watch()
@@ -7430,8 +7247,7 @@ class App:
 
     def hmi_display_off(self):
         self.hmi_close_all()
-        if fwm.available(self):
-            fwm.blank_screen(self)
+        fwm.blank_screen(self)
 
     def hmi_about_text(self):
         return ("%s\n\nRead-only viewer for reverse-engineered VW RNS510 navigation map data. "
@@ -7497,6 +7313,9 @@ class App:
         on failure (an error dialog over a frozen boot screen is an
         honest reflection of "it didn't come up", not a bug to hide)."""
         if self.busy:
+            return
+        if self.hmi_fw_error is not None:
+            messagebox.showerror("Power", "The firmware menus could not be loaded:\n%s" % self.hmi_fw_error)
             return
         path = self.iso_path_var.get().strip()
         if not path:
@@ -7606,9 +7425,23 @@ class App:
             # progressive background enhancements by this whole app's
             # existing design (the user can already search/pan/zoom while
             # those finish), not something a first view needs to wait on.
-            self._jump_to(SOFIA_LON, SOFIA_LAT)
+            # The map comes up with the firmware menus, which may still be
+            # loading.
+            self._when_firmware(lambda: self._jump_to(SOFIA_LON, SOFIA_LAT))
 
         BackgroundTask(self.root, do_load, self._set_status, done).start()
+
+    def _when_firmware(self, fn):
+        """Run `fn` once the firmware menus have loaded."""
+        if fwm.available(self):
+            self._apply_fw_palettes()
+            fn()
+        elif self.hmi_fw_error is not None:
+            self._set_status("The firmware menus could not be loaded (%s)." % self.hmi_fw_error)
+            messagebox.showerror("Power", "The firmware menus could not be loaded:\n%s" % self.hmi_fw_error)
+        else:
+            self._set_status("Waiting for the firmware menus to load...")
+            self.root.after(200, lambda: self._when_firmware(fn))
 
     def _start_poi_load(self):
         """Kick off POI.DB3 extraction + decode in its OWN background
@@ -7795,137 +7628,6 @@ class App:
             self._maybe_reload_viewport(force=True)
 
         BackgroundTask(self.root, do_load, lambda msg: self.mp0_status_var.set(msg), done).start()
-
-    def on_search_address(self):
-        """"Address" search box -- roads + cities only (MapData.
-        search_address()). Replaces the old unified on_search(); see the
-        "2 SEPARATE search boxes" comment in _build_widgets() for why."""
-        if self.busy or self.data is None:
-            return
-        query = self.search_var.get().strip()
-        if not query:
-            return
-        m = TMC_QUERY_RE.match(query)
-        if m:
-            self._search_tmc_location(m.group(1).upper(), int(m.group(2)))
-            return
-        self._last_query = query
-        self._begin_busy("Searching addresses for %r ..." % query)
-
-        def do_search(progress):
-            return self.data.search_address(query, limit=40)
-
-        def done(result, error):
-            self._end_busy()
-            if error:
-                messagebox.showerror("Search failed", str(error))
-                return
-            hits, road_total, city_total = result
-            self.search_results = hits
-            self.results_list.delete(0, "end")
-            for h in hits:
-                self.results_list.insert("end", h.label())
-            self._set_status(
-                "Address search: %d result(s) shown (%d road match(es) of %d total, "
-                "%d city match(es) of %d total). Double-click a result to jump there." % (
-                    len(hits), sum(1 for h in hits if h.kind == "road"), road_total,
-                    sum(1 for h in hits if h.kind == "city"), city_total))
-
-        BackgroundTask(self.root, do_search, self._set_status, done).start()
-
-    def _search_tmc_location(self, code, number):
-        """Address search for a TMC location ("801 3209"): walk its segment
-        chains, highlight them and jump to the middle of the stretch."""
-        self._begin_busy("Looking up TMC location %s %d ..." % (code, number))
-        data = self.data
-
-        def lookup(progress):
-            return data.tmc_location_polylines(code, number)
-
-        def done(lines, error):
-            self._end_busy()
-            if error or not lines:
-                self._set_status(
-                    "TMC location %s %d: not found (or the detailed road layer is still loading)." % (code, number))
-                return
-            self.tmc_highlight = lines
-            self.tmc_highlight_label = "TMC location %s %d" % (code, number)
-            lons = [p[0] for line in lines for p in line]
-            lats = [p[1] for line in lines for p in line]
-            clat = (min(lats) + max(lats)) / 2
-            extent_m = max((max(lons) - min(lons)) * math.cos(math.radians(clat)),
-                           max(lats) - min(lats)) * rdn.METERS_PER_DEG_LAT
-            span = max(max(lons) - min(lons), max(lats) - min(lats)) * 0.75
-            self._jump_to((min(lons) + max(lons)) / 2, clat,
-                          span_deg=max(span, TMC_MIN_JUMP_SPAN_DEG),
-                          zoom_span_m=max(extent_m * 1.6, TMC_MIN_ZOOM_SPAN_M))
-            self._set_status("TMC location %s %d: %d road segment(s) highlighted." % (code, number, len(lines)))
-
-        BackgroundTask(self.root, lookup, self._set_status, done).start()
-
-    def on_search_poi(self):
-        """"POI" search box -- regular POIs + Sirius POIs only (MapData.
-        search_all_pois())."""
-        if self.busy or self.data is None:
-            return
-        query = self.poi_search_var.get().strip()
-        if not query:
-            return
-        self._last_query = query
-        self._begin_busy("Searching POIs for %r ..." % query)
-
-        def do_search(progress):
-            return self.data.search_all_pois(query, limit=40)
-
-        def done(result, error):
-            self._end_busy()
-            if error:
-                messagebox.showerror("Search failed", str(error))
-                return
-            hits, poi_total, sirius_total = result
-            self.search_results = hits
-            self.results_list.delete(0, "end")
-            for h in hits:
-                self.results_list.insert("end", h.label())
-            self._set_status(
-                "POI search: %d result(s) shown (%d POI match(es) of %d total, "
-                "%d Sirius match(es) of %d total). Double-click a result to jump there." % (
-                    len(hits), sum(1 for h in hits if h.kind == "poi"), poi_total,
-                    sum(1 for h in hits if h.kind == "sirius"), sirius_total))
-
-        BackgroundTask(self.root, do_search, self._set_status, done).start()
-
-    def on_go_to_result(self):
-        sel = self.results_list.curselection()
-        if not sel:
-            return
-        hit = self.search_results[sel[0]]
-        self._update_breadcrumb_from_hit(hit)
-        self._jump_to(hit.lon, hit.lat, span_deg=hit.jump_span_deg(DEFAULT_JUMP_SPAN_DEG))
-        if hit.kind == "road":
-            # Nearby-streets lookup (eeu.iof/.il, MapData.nearby_streets_
-            # for_point()) only needs rd_cache/search_project -- both
-            # already resident, independent of the async tile load
-            # _jump_to() just kicked off -- so this runs synchronously,
-            # right here, rather than racing _jump_to()'s own done()
-            # callback for the status bar. Previously this lookup only
-            # fired after a map click (on_canvas_click's point-pick path);
-            # a road SEARCH result jump never surfaced it even though the
-            # data was equally available. Silent no-op if this road isn't
-            # near a real eeu.iof anchor -- same "bonus enrichment" design
-            # as the click path, see _append_nearby_streets_row()'s own
-            # docstring.
-            self._append_nearby_streets_row(hit.lon, hit.lat)
-
-    def on_go_to_coords(self):
-        try:
-            lon = float(self.lon_var.get())
-            lat = float(self.lat_var.get())
-        except ValueError:
-            messagebox.showerror("Invalid input", "Longitude/Latitude must be numbers.")
-            return
-        self._update_breadcrumb_coords(lon, lat)
-        self._jump_to(lon, lat)
 
     def _jump_to(self, lon, lat, span_deg=None, zoom_span_m=None):
         """Load the area around (lon, lat) and centre the map there, at
@@ -8553,8 +8255,6 @@ class App:
     # ------------------------------------------- firmware map icons (map/*.png)
 
     def _fw_poi_rules(self):
-        if not fwm.available(self):
-            return None
         rules = getattr(self.hmi_fw, "_poi_rules", None)
         if rules is None:
             rules = self.hmi_fw._poi_rules = self.hmi_fw.fw.poi_icon_rules()
@@ -8578,10 +8278,9 @@ class App:
         cache = self.__dict__.setdefault("_fw_icon_images", {})
         if name not in cache:
             img = None
-            if fwm.available(self):
-                blob = self.hmi_fw.fw.map_icon(name)
-                if blob:
-                    img = Image.open(io.BytesIO(blob)).convert("RGBA")
+            blob = self.hmi_fw.fw.map_icon(name)
+            if blob:
+                img = Image.open(io.BytesIO(blob)).convert("RGBA")
             anchor = (0, 0)
             if img is not None:
                 a = np.array(img)[..., 3]
@@ -8617,7 +8316,7 @@ class App:
         saved destinations and home, lettered POI result pins (GooglePin_A-J)
         and the shown POI (google_blue), and the TMC sign on a highlighted
         TMC location."""
-        if not fwm.available(self) or self.center_lon is None:
+        if self.center_lon is None:
             return [], []
         shadows, icons = [], []
 
@@ -9872,25 +9571,24 @@ class App:
             img = self._get_poi_icon(partition_id)
             entry = self.data.poi_icons.get(partition_id)
             x0, y0 = px - entry["hotspot_x"] * isc, py - entry["hotspot_y"] * isc
-            if rules:
-                # Firmware map/mappoiicons.prop: a shadow under every POI
-                # (per-category shapes) and the firmware's own 2D icon for
-                # city centres and motorway exits / intersections.
-                cat = (partitions.get(partition_id) or {}).get("category_id")
-                shadow = rules["shadows"].get(rules["category_shadow"].get(cat, 0))
-                if shadow and self._poi_icon_is_tile(partition_id, img):
-                    sh = self._fw_icon_draw(shadow[0], x0, y0)
-                    if sh:
-                        # Shadows are drawn for the firmware's 34x39 icons;
-                        # scale them to this icon's size.
-                        tex, sx, sy, sw, shh = sh
-                        shadows.append((tex, sx, sy, sw * entry["w"] / 34.0, shh * entry["h"] / 39.0))
-                special = rules["perspective"].get(cat)
-                if special:
-                    d = self._fw_icon_draw(special[0], x0, y0)
-                    if d:
-                        icons.append(d)
-                        continue
+            # Firmware map/mappoiicons.prop: a shadow under every POI
+            # (per-category shapes) and the firmware's own 2D icon for
+            # city centres and motorway exits / intersections.
+            cat = (partitions.get(partition_id) or {}).get("category_id")
+            shadow = rules["shadows"].get(rules["category_shadow"].get(cat, 0))
+            if shadow and self._poi_icon_is_tile(partition_id, img):
+                sh = self._fw_icon_draw(shadow[0], x0, y0)
+                if sh:
+                    # Shadows are drawn for the firmware's 34x39 icons;
+                    # scale them to this icon's size.
+                    tex, sx, sy, sw, shh = sh
+                    shadows.append((tex, sx, sy, sw * entry["w"] / 34.0, shh * entry["h"] / 39.0))
+            special = rules["perspective"].get(cat)
+            if special:
+                d = self._fw_icon_draw(special[0], x0, y0)
+                if d:
+                    icons.append(d)
+                    continue
             tex_id = self._icon_gl_texture(partition_id, img, self._poi_icon_tex_cache)
             icons.append((tex_id, x0, y0, entry["w"] * isc, entry["h"] * isc))
         for partition_id, px, py in sirius_icon_draws:
@@ -10000,8 +9698,6 @@ class App:
         without it any movement drags."""
         if start is None:
             return False
-        if not fwm.available(self):
-            return event.x == start[0] and event.y == start[1]
         thr = fwm.drag_threshold(self, getattr(self, "map_focus_screen", fwm.MAP_SCREEN))
         w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
         return abs(event.x - start[0]) <= thr * w / 800.0 and abs(event.y - start[1]) <= thr * h / 480.0
@@ -10029,7 +9725,7 @@ class App:
         if self.center_lon is not None:
             # A touch that never became a drag: the firmware's map-touch
             # flow (objects under the finger -> options, a list, or "none").
-            if not live and fwm.available(self) and self._within_tap(event, start):
+            if not live and self._within_tap(event, start):
                 self.pan_x, self.pan_y = start[2], start[3]
                 self.canvas.set_pan(self.pan_x, self.pan_y)
                 fwm.map_clicked(self, event.x, event.y)
@@ -10047,7 +9743,7 @@ class App:
             pass
         ev = _Centre()
         fx, fy = self.map_focus_px()
-        ev.x, ev.y = (fx, fy) if fwm.available(self) else (int(fx), int(fy))
+        ev.x, ev.y = fx, fy
         self._on_zoom(ev, delta=120 if direction > 0 else -120)
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
         n, label, _ = map_scale_step(self.scale, w, h)
@@ -10849,8 +10545,11 @@ class App:
         self._redraw()
 
     def _on_palette_changed(self):
-        """Palette dropdown: switch the map colours and redraw (render plans
-        are keyed by palette, so they rebuild with the new colours)."""
+        """Switch the map colours to palette_var and redraw (render plans
+        are keyed by palette, so they rebuild with the new colours). Until
+        the firmware's palettes are read, the choice is only remembered."""
+        if self.palette_var.get() not in PALETTES:
+            return
         apply_palette(self.palette_var.get())
         self.canvas.set_bg_color(_hex_to_rgb01(BG_COLOR))
         if hasattr(self, "skin_day_var"):
@@ -11142,7 +10841,6 @@ class AddressEntryDialog(tk.Frame):
             return
         if hasattr(self.app, "hmi"):
             self.app.hmi.set_destination(hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"]))
-        self.app._update_breadcrumb_coords(entry["lon"], entry["lat"])
         self.app._jump_to(entry["lon"], entry["lat"])
         self.app._set_status("NAV Start: jumped to %s (%.5f, %.5f)." % (entry["name"], entry["lon"], entry["lat"]))
         if hasattr(self.app, "hmi_close_all"):
