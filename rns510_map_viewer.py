@@ -99,7 +99,7 @@ BEZEL_BUTTON_BOXES = {
     "SETUP": (1335, 440, 1458, 535),
 }
 BEZEL_LEFT_KNOB_BOX = (38, 580, 210, 755)     # power button (see on_power_button())
-BEZEL_RIGHT_KNOB_BOX = (1322, 590, 1495, 760)  # decorative
+BEZEL_RIGHT_KNOB_BOX = (1322, 590, 1495, 760)  # zoom: left half out, right half in
 BEZEL_DECORATIVE_BOXES = [
     (90, 58, 193, 110), (200, 58, 302, 110),      # top-left "<"/">" transport buttons
     (1237, 57, 1340, 110), (1350, 57, 1452, 110),  # top-right eject/favorite-star buttons
@@ -280,7 +280,7 @@ MAP_SCALE_STEPS = (
 # Height of the unit's 6.5" 5:3 screen: a 1:n step spans n x this many
 # metres across the canvas's smaller dimension (1:5000 -> 423 m).
 SCREEN_HEIGHT_M = 0.0849
-# Discrete zoom levels the mouse wheel steps through (span in metres of the
+# Discrete zoom levels the right knob steps through (span in metres of the
 # smaller canvas dimension), widest first: the real steps above.
 ZOOM_LEVELS_M = tuple(n * SCREEN_HEIGHT_M for n, _, _ in reversed(MAP_SCALE_STEPS))
 # Road layer name for each table layer number.
@@ -5201,7 +5201,12 @@ class App:
             _add_hotspot(box, label, command)
 
         _add_hotspot(BEZEL_LEFT_KNOB_BOX, "POWER", self.on_power_button)
-        _add_hotspot(BEZEL_RIGHT_KNOB_BOX, "(decorative rotary knob)", None)
+        # Right knob = zoom, like turning it on the unit: its left half zooms
+        # out, its right half zooms in (one real zoom step per click).
+        kx0, ky0, kx1, ky1 = BEZEL_RIGHT_KNOB_BOX
+        kmid = (kx0 + kx1) // 2
+        _add_hotspot((kx0, ky0, kmid, ky1), "ZOOM OUT", lambda: self.on_knob_zoom(-1))
+        _add_hotspot((kmid, ky0, kx1, ky1), "ZOOM IN", lambda: self.on_knob_zoom(1))
         for box in BEZEL_DECORATIVE_BOXES:
             _add_hotspot(box, "(decorative hardware button)", None)
 
@@ -5242,9 +5247,8 @@ class App:
         self.canvas.bind("<ButtonPress-1>", self._on_drag_start)
         self.canvas.bind("<B1-Motion>", self._on_drag_move)
         self.canvas.bind("<ButtonRelease-1>", self._on_drag_end)
-        self.canvas.bind("<MouseWheel>", self._on_zoom)       # Windows/macOS
-        self.canvas.bind("<Button-4>", lambda e: self._on_zoom(e, delta=120))   # Linux scroll up
-        self.canvas.bind("<Button-5>", lambda e: self._on_zoom(e, delta=-120))  # Linux scroll down
+        # Zoom is on the right hardware knob (on_knob_zoom()); the mouse
+        # wheel is deliberately not bound.
         # Click-to-identify a point (README §10 "v6 -> v7"): RIGHT-click,
         # not left-click -- left-click (<ButtonPress-1>/<B1-Motion>/
         # <ButtonRelease-1> above) is already the pan-drag gesture, and
@@ -7930,6 +7934,23 @@ class App:
         self._drag_start = None
         if self.center_lon is not None:
             self._redraw()
+
+    def on_knob_zoom(self, direction):
+        """Right-knob click: one real zoom step around the screen centre
+        (direction +1 = in, -1 = out)."""
+        if self.center_lon is None:
+            self._set_status("No map loaded -- press the power button (left knob) first.")
+            return
+
+        class _Centre:
+            pass
+        ev = _Centre()
+        ev.x = self.canvas.winfo_width() // 2
+        ev.y = self.canvas.winfo_height() // 2
+        self._on_zoom(ev, delta=120 if direction > 0 else -120)
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        n, label, _ = map_scale_step(self.scale, w, h)
+        self._set_status("Zoom %s: 1:%s (%s)." % ("in" if direction > 0 else "out", format(n, ","), label))
 
     def _on_zoom(self, event, delta=None):
         """Step exactly one discrete real-world ZOOM_LEVELS_M entry per
