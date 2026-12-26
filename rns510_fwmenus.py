@@ -414,7 +414,7 @@ def tour_text(app, screen):
     idx = fwh.rule_text(screen, 3)
     if idx is None:
         return T(1048, d["name"])
-    return fwh.text(idx, "—", d["name"], stops[0]["name"] if stops else "—")
+    return fwh.text(idx, app.hmi.tour_name or "—", d["name"], stops[0]["name"] if stops else "—")
 
 
 def nav_main(app):
@@ -447,22 +447,39 @@ def nav_main(app):
         if p.screen.endswith("TOURMODE"):
             tour_plan(app)
 
+    def route_menu():
+        """Route: with guidance the manoeuvre list and route list too."""
+        if getattr(app, "route", None) is None or not p.screen.startswith("Menu_NAV_MAIN_GUIDANCE"):
+            return route_options(app)
+        fwh = app.hmi_fw
+        pushup(app, [(T(973), lambda: route_options(app), True),
+                     (fwh.text(667) or "Manoeuvre list", lambda: maneuver_list(app), True),
+                     (fwh.text(711) or "Route list", lambda: route_list(app), True)])
+
     def save():
         if app.hmi.destination:
             app.hmi.add_to_memory(app.hmi.destination)
             app._set_status("%s: %s" % (T(811), app.hmi.destination["name"]))
 
     def memory():
+        if p.screen.endswith("TOURMODE"):
+            # Tour mode: Load tour / Save tour / Edit tour memory.
+            pushup(app, [(screen_title(app, "Menu_NAV_LOAD_TOUR_LIST"), lambda: load_tour_list(app), True),
+                         (tour_save_label(app), lambda: save_tour(app), True),
+                         (screen_title(app, "Menu_NAV_TOUR_MEM_MANAGE_MAIN"), lambda: tour_memory(app), True)])
+            return
         pushup(app, [(T(799), lambda: dest_list(app, "memory"), True),
                      (T(811), save, app.hmi.destination is not None),
-                     (T(804), lambda: dest_list(app, "memory", edit=True), True)])
+                     (T(804), lambda: dest_list(app, "memory", edit=True), True),
+                     (screen_title(app, "Menu_NAV_LOAD_TOUR_LIST"), lambda: load_tour_list(app),
+                      bool(app.hmi.tours))])
 
     def extras():
         pushup(app, [(T(817), lambda: curr_pos(app), True), (T(846), lambda: home(app), True),
                      (T(2716), lambda: route_options(app), True)])
 
     p = FwPanel(app, nav_screen(app), handlers={
-        "Button_1": lambda: dest_input(app), "Button_2": memory, "Button_4": lambda: route_options(app),
+        "Button_1": lambda: dest_input(app), "Button_2": memory, "Button_4": route_menu,
         "Button_5": extras, "Button_6": start_stop, "Text_Area_BTNField_1": text_area,
         "Button_Act_Pos_1": lambda: curr_pos(app), "Button_Route_Opt_1": lambda: route_options(app),
         "Button_Save_1": save})
@@ -513,6 +530,22 @@ def tour_detail(app, k, on_change=None):
     def body(e):
         return "%s\n%s  %s" % (e["name"], hmi.format_dms(e["lat"], "N", "S"), hmi.format_dms(e["lon"], "E", "W"))
 
+    def leg_info(i):
+        """(time text, distance text, "Remaining time" / "Arrival time") to
+        tour item i from the route, or None without one."""
+        r = getattr(app, "route", None)
+        if r is None or i - 1 >= len(r.leg_end):
+            return None
+        from rns510_route import format_distance
+        along = app.route_along()
+        end = r.leg_end[i - 1]
+        secs = max(0.0, r.time_at(end) - r.time_at(along))
+        if app.hmi.settings.get("time_display") == "Remaining time":
+            when, need = "%d:%02d h" % (secs // 3600, (secs % 3600) // 60), "Remaining time"
+        else:
+            when, need = time.strftime("%H:%M", time.localtime(time.time() + secs)), "Arrival time"
+        return when, format_distance(max(0.0, end - along)), need
+
     def texts():
         its = items()
         i = cur[0]
@@ -520,9 +553,18 @@ def tour_detail(app, k, on_change=None):
         if i == 0:
             idx = fwh.rule_text(screen, 1, 1)                      # "Tour starting point:\n%1"
             return {"Text_2": fwh.text(idx, body(e)) if idx is not None else body(e)}
+        li = leg_info(i)
         if i == len(its) - 1:
+            if li:                                                 # "Destination: %1\n<time>: %2\nDistance: %3"
+                idx = fwh.rule_text(screen, 3, 0, need=li[2])
+                if idx is not None:
+                    return {"Text_2": fwh.text(idx, body(e), li[0], li[1])}
             idx = fwh.rule_text(screen, 1, 0)                      # "Destination:\n%1"
             return {"Text_2": fwh.text(idx, body(e)) if idx is not None else body(e)}
+        if li:                                                     # "Stopover destination %1 (direct):\n%2\n<time>..."
+            idx = fwh.rule_text(screen, 4, 0, need=li[2])
+            if idx is not None:
+                return {"Text_2": fwh.text(idx, i, body(e), li[0], li[1])}
         idx = fwh.rule_text(screen, 2, 0)                          # "Stopover destination %1 (direct):\n%2"
         return {"Text_2": fwh.text(idx, i, body(e)) if idx is not None else body(e)}
 
@@ -556,6 +598,7 @@ def tour_detail(app, k, on_change=None):
             del tour[cur[0] - 1]
             app.hmi.set_tour(tour)
             app._redraw()
+            app.hmi_route_changed()
             update()
         pop = popup(app, "Overlay_PO_NAV_TP_INTDEST_DELETE_CONFIRM", {"Button1_1": ok})
         idx = fwh.rule_text("Overlay_PO_NAV_TP_INTDEST_DELETE_CONFIRM", 1)
@@ -572,6 +615,7 @@ def tour_detail(app, k, on_change=None):
             cur[0] = r + 1
             sel.destroy()
             app._redraw()
+            app.hmi_route_changed()
             update()
         sel = single_list(app, "Menu_NAV_TP_INTDEST_MOVE_SEL", None, [e["name"] for e in tour], pick)
 
@@ -749,11 +793,13 @@ def route_options(app):
         s[key] = keys[(keys.index(cur) + 1) % len(keys)] if cur in keys else keys[0]
         app.hmi.save()
         p.set_content(texts())
+        app.hmi_route_changed()
 
     def toggle(b):
         s[boxes[b]] = not s.get(boxes[b])
         app.hmi.save()
         p.set_content(states=states())
+        app.hmi_route_changed()
     handlers = {"ButtonLeft_1": lambda: cycle(route_vals, "route"),
                 "ButtonRight_1": lambda: cycle(route_vals, "route"),
                 "ButtonLeft_2": lambda: cycle(dyn_vals, "dynamic_route"),
@@ -1084,10 +1130,21 @@ MAP_SCREEN = "Menu_MAP_MAIN"
 MAP_GPS_SCREEN = "Menu_NAV_DEST_INPUT_MAP_GPS_MAIN"
 
 
+# Menu_MAP_MAINRules moves the map's centre point at run time: CenterPointY
+# 240 north up (2D), 330 heading up; CenterPointX 600 with the split screen
+# on the left (visible area 400.75.300.320), 200 on the right, 400 without.
+MAP_MAIN_Y_NORTH_UP, MAP_MAIN_Y_HEADING_UP = 240, 330
+MAP_MAIN_X_SPLIT_LEFT, MAP_MAIN_X_FULL = 600, 400
+
+
 def centre_point(app, screen):
     """The (CenterPointX, CenterPointY) of the map in a firmware screen: the
-    point of the 800x480 screen the map is centred on (Menu_MAP_MAIN puts
-    the car at (400, 330), below the middle)."""
+    point of the 800x480 screen the map is centred on. Menu_MAP_MAIN's
+    depends on the orientation and the split screen (see above)."""
+    if screen == MAP_SCREEN:
+        north = app.hmi.settings.get("north_up", True)
+        x = MAP_MAIN_X_SPLIT_LEFT if split_screen_on(app) else MAP_MAIN_X_FULL
+        return x, (MAP_MAIN_Y_NORTH_UP if north else MAP_MAIN_Y_HEADING_UP)
     stack = [app.hmi_fw.screens[screen]]
     while stack:
         n = stack.pop()
@@ -1876,4 +1933,467 @@ def address_panel(dlg):
     for var in dlg.value_vars.values():
         var.trace_add("write", changed)
     dlg.status_var.trace_add("write", lambda *_a: dlg.status_var.get() and app._set_status(dlg.status_var.get()))
+    return p
+
+
+# ---------------------------------------------------------------- guidance
+
+def _guidance(app):
+    fwh = app.hmi_fw
+    g = getattr(fwh, "_guidance", None)
+    if g is None:
+        g = fwh._guidance = fwh.fw.guidance_pictograms("VWHU_2D")
+    return g
+
+
+def pictogram_image(app, name, groups=(0,)):
+    """Firmware guidance pictogram `name` (Turn-090_r, Follow, Arrived ...)
+    as a 400x250 RGBA image in the guidance canvas's coordinates, or None."""
+    g = _guidance(app)
+    pid = g["names"].get(name)
+    if pid is None:
+        return None
+    cache = app.hmi_fw.__dict__.setdefault("_picto_cache", {})
+    k = (app.hmi_fw.skin_name, pid, tuple(groups))
+    if k not in cache:
+        cache[k] = app.hmi_fw.skin.pictogram(g["layers"].get(pid, []), groups=groups)
+    return cache[k]
+
+
+def guidance_node(app):
+    """The VWGUICanvasGuidance (NavSymbol_1 of Splitscreen_Container)."""
+    return hfw.find_node(app.hmi_fw.screens.get("Splitscreen_Container", {}), "NavSymbol_1") or {}
+
+
+# The distance bar counts down the last BAR_RANGE_M before a manoeuvre, in
+# the DistanceBar pictogram's 13 steps (the viewer's choice of range).
+BAR_RANGE_M = 300.0
+
+
+def guidance_canvas(app, info):
+    """The guidance display as the firmware lays it out (VWGUICanvasGuidance
+    properties): the pictogram, the distance bar in Bargraph2DBounds, the
+    distance in Distance2DBounds, the destination on top
+    (DestStreet2DBounds) and the road at the bottom (CurrentStreet2DBounds),
+    in the canvas's colours and font. `info`: {"pictogram", "distance" (m or
+    None), "street", "dest"}. RGBA image of the canvas's size (400x309)."""
+    from PIL import ImageDraw
+    node = guidance_node(app)
+    W, H = (node.get("Bounds") or [0, 0, 400, 309])[2:]
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 255))
+    pic = pictogram_image(app, info.get("pictogram") or "Follow")
+    if pic is not None:
+        img.alpha_composite(pic.crop((0, 0, min(W, pic.width), min(H, pic.height))), (0, 0))
+    dist = info.get("distance")
+    bx, by, bw, bh = node.get("Bargraph2DBounds") or [337, 60, 32, 166]
+    bar_shown = False
+    if dist is not None and dist <= BAR_RANGE_M and info.get("pictogram") not in ("Follow", None):
+        steps = max(1, min(13, int(math.ceil(dist / BAR_RANGE_M * 13))))
+        bar = pictogram_image(app, "DistanceBar", groups=(0, steps))
+        if bar is not None:
+            img.alpha_composite(bar.crop((0, 0, bw, bh)), (bx, by))
+            bar_shown = True
+    skin = app.hmi_fw.skin
+    draw = ImageDraw.Draw(img)
+
+    def text(key, value):
+        b = node.get(key + "2DBounds")
+        if not b or not value:
+            return
+        x, y, w, h = b
+        font = skin.font(node.get(key + "FontNameIdx2D", node.get("CurrentStreetFontNameIdx2D", 1)),
+                         node.get(key + "FontSizeIdx2D", 0))
+        col = skin.color(node.get(key + "Foreground2D", 64)) or (192, 192, 192, 255)
+        align = node.get(key + "2DAlignment", 0)
+        while draw.textlength(value, font=font) > w and len(value) > 3:
+            value = value[:-2].rstrip() + "…" if not value.endswith("…") else value[:-2] + "…"
+        tw = draw.textlength(value, font=font)
+        tx = x + (w - tw if align == 2 else (w - tw) / 2 if align == 1 else 0)
+        draw.text((tx, y + h / 2), value, fill=tuple(col), font=font, anchor="lm")
+    from rns510_route import format_distance
+    if bar_shown:
+        # The firmware's distance box reaches into the bar: end it before.
+        node = dict(node, Distance2DBounds=[node.get("Distance2DBounds", [235, 194, 145, 41])[0], 194,
+                                            bx - 8 - node.get("Distance2DBounds", [235])[0], 41])
+    text("Distance", format_distance(dist) if dist is not None else "")
+    text("CurrentStreet", info.get("street") or "")
+    text("DestStreet", info.get("dest") or "")
+    return img
+
+
+def split_screen_on(app):
+    """Setup Map "Split-screen" is on and the map is shown."""
+    return bool(getattr(app, "hmi", None) and app.hmi.settings.get("split_screen")
+                and getattr(app, "_split_screen", None) is not None)
+
+
+class SplitScreen:
+    """Splitscreen_Container on the left of the map (Menu_MAP_MAIN with
+    Nav_SplitScreen_Content <= 1: the map's centre point moves to x 600):
+    the guidance display while a route is guided, else the compass. Its
+    close button turns the split screen off."""
+
+    def __init__(self, app):
+        import copy
+        self.app = app
+        tree = copy.deepcopy(app.hmi_fw.screens["Splitscreen_Container"])
+        self.node = guidance_node(app)
+        hidden = {"Tourplan_1", "OffroadCarInfo_1", "GPSViewer_1", "OverallMap_1", "PositionMap_1",
+                  "Compass_1", "ManeuverList_1", "WaypointList_1", "ControlDropDown_1"}
+
+        def close():
+            app.hmi.settings["split_screen"] = False
+            app.hmi.save()
+            app.hmi_split_screen_changed()
+        self.ov = FwOverlay(app, tree, [(0, 0, 400, 384)], handlers={"Close_Button_1": close},
+                            hidden=hidden, shown={"Splitscreen_Container_1"}, extra=self._extra)
+        self.ov.is_map_bar = True
+        self.ov._on_destroy = [lambda: setattr(app, "_split_screen", None)]
+        self._last = None
+
+    def _extra(self, cw, ch):
+        info = self.app.guidance_info()
+        img = guidance_canvas(self.app, info)
+        x, y, w, h = self.node.get("Bounds") or [0, 75, 400, 309]
+        sx, sy = cw / 800.0, ch / 480.0
+        sw, sh = max(1, int(round(w * sx))), max(1, int(round(h * sy)))
+        return [(img.resize((sw, sh), Image.LANCZOS), int(round(x * sx)), int(round(y * sy)), sw, sh)]
+
+    def update(self):
+        info = self.app.guidance_info()
+        key = tuple(sorted((k, str(v)) for k, v in info.items()))
+        if key != self._last and self.ov.winfo_exists():
+            self._last = key
+            self.ov.refresh_extra()
+
+    def destroy(self):
+        self.ov.destroy()
+
+
+def maneuver_list(app):
+    """Menu_NAV_ROUTE_MANEUVERLIST_LIST: the route's manoeuvres, each "in
+    <distance> <pictogram>: <road>"; a row opens the details (669 / 670)."""
+    route = getattr(app, "route", None)
+    if route is None:
+        return None
+    from rns510_route import format_distance
+    along = app.route_along()
+    mans = [m for m in route.maneuvers if m["at"] >= along]
+    words = {"Turn-045_r": "slight right", "Turn-045_l": "slight left", "Turn-090_r": "right",
+             "Turn-090_l": "left", "Turn-135_r": "sharp right", "Turn-135_l": "sharp left",
+             "U-Turn-Left": "U-turn", "U-Turn-Right": "U-turn", "Exit_R": "exit right",
+             "Exit_L": "exit left", "Arrived": "destination"}
+    rows = ["%s  %s  %s" % (format_distance(m["at"] - along), words.get(m["pictogram"], m["pictogram"]),
+                            m["name"]) for m in mans]
+
+    def pick(r):
+        m = mans[r]
+        idx = app.hmi_fw.rule_text("Menu_NAV_ROUTE_MANEUVERLIST_DETAIL", 3)
+        body = app.hmi_fw.text(idx, format_distance(m["at"] - along), words.get(m["pictogram"], ""),
+                               m["name"] or "—") if idx is not None else rows[r]
+        p = FwPanel(app, "Menu_NAV_ROUTE_MANEUVERLIST_DETAIL", texts={"Text_2": body})
+
+        def icon(cw, ch, name=m["pictogram"]):
+            pic = pictogram_image(app, name)
+            node = hfw.find_node(app.hmi_fw.screens["Menu_NAV_ROUTE_MANEUVERLIST_DETAIL"], "Icon_5") or {}
+            if pic is None or not node:
+                return []
+            bbox = pic.getbbox() or (0, 0, pic.width, pic.height)
+            x, y, w, h = node["Bounds"]
+            sx, sy = cw / 800.0, ch / 480.0
+            sw, sh = max(1, int(w * 2 * sx)), max(1, int(h * 2 * sy))
+            return [(pic.crop(bbox).resize((sw, sh), Image.LANCZOS), int(x * sx), int(y * sy), sw, sh)]
+        p.extra = icon
+        p.refresh()
+        return p
+    return single_list(app, "Menu_NAV_ROUTE_MANEUVERLIST_LIST", None, rows, pick)
+
+
+def route_list(app):
+    """Menu_NAV_ROUTE_ROUTELIST_LIST: the roads of the route with their
+    lengths, then the destination."""
+    route = getattr(app, "route", None)
+    if route is None:
+        return None
+    from rns510_route import format_distance
+    rows, cur, acc = [], None, 0.0
+    for leg in route.legs:
+        for st in leg.steps:
+            name = st.name or "—"
+            if cur is not None and name == cur:
+                acc += st.length
+                continue
+            if cur is not None:
+                rows.append("%s  %s" % (format_distance(acc), cur))
+            cur, acc = name, st.length
+    if cur is not None:
+        rows.append("%s  %s" % (format_distance(acc), cur))
+    d = app.hmi.destination
+    idx = app.hmi_fw.rule_text("Menu_NAV_ROUTE_ROUTELIST_LIST", 1)
+    if d:
+        rows.append((app.hmi_fw.text(idx, d["name"]) if idx is not None else d["name"]).replace("\n", " "))
+    return single_list(app, "Menu_NAV_ROUTE_ROUTELIST_LIST", None, rows, lambda r: None)
+
+
+# ------------------------------------------------------- instrument cluster
+
+CLUSTER_PHOTO = os.path.join(HERE, "assets", "cluster_photo.png")
+# The middle display of the cluster photo, in a 1600x1200 photo's pixels
+# (scaled to the photo's real size).
+CLUSTER_SCREEN_BOX = (622, 396, 966, 648)
+
+
+CLUSTER_OUTLINE = os.path.join(HERE, "assets", "cluster_photo_outline.png")
+
+
+def _cluster_mask(photo):
+    """The cluster's screen as a mask (L image, photo size): the inside of
+    the red outline drawn on a copy of the photo (cluster_photo_outline.png)
+    when there is one, else the dark pixels inside CLUSTER_SCREEN_BOX, so
+    the dial rims that overlap the screen stay in front."""
+    import numpy as np
+    from PIL import ImageDraw
+    fx, fy = photo.width / 1600.0, photo.height / 1200.0
+    x0, y0, x1, y1 = [int(round(v * f)) for v, f in zip(CLUSTER_SCREEN_BOX, (fx, fy, fx, fy))]
+    if os.path.exists(CLUSTER_OUTLINE):
+        o = np.asarray(Image.open(CLUSTER_OUTLINE).convert("RGB").resize(photo.size)).astype(int)
+        orig = np.asarray(photo).astype(int)
+        # the drawn line: red where the copy differs from the photo (the
+        # dial needles are red in both)
+        red = ((o[..., 0] > 190) & (o[..., 1] < 80) & (o[..., 2] < 80)
+               & (np.abs(o - orig).sum(axis=2) > 60))
+        if red.sum() > 50:
+            wall = Image.fromarray((red * 255).astype(np.uint8), "L")
+            ys, xs = np.nonzero(red)
+            seed = (int(xs.mean()), int(ys.mean()))
+            filled = wall.copy()
+            ImageDraw.floodfill(filled, seed, 128)
+            m = np.asarray(filled)
+            return Image.fromarray(((m == 128) | red).astype(np.uint8) * 255, "L")
+    g = np.asarray(photo.convert("L")).astype(int)
+    mask = np.zeros_like(g, dtype=np.uint8)
+    box = g[y0:y1, x0:x1]
+    mask[y0:y1, x0:x1] = np.where(box < 70, 255, 0)
+    from PIL import ImageFilter
+    return Image.fromarray(mask, "L").filter(ImageFilter.MedianFilter(5))
+
+
+def cluster_image(app, info, width=900):
+    """The instrument cluster: the photo with the guidance display (the
+    firmware pictogram, bar, distance and road) in its middle screen
+    (_cluster_mask()); a plain dark frame if the photo is missing. PIL RGB."""
+    canvas = guidance_canvas(app, info).convert("RGB")
+    if os.path.exists(CLUSTER_PHOTO):
+        photo = getattr(app, "_cluster_photo", None)
+        if photo is None:
+            photo = app._cluster_photo = Image.open(CLUSTER_PHOTO).convert("RGB")
+            app._cluster_mask = _cluster_mask(photo)
+        mask = app._cluster_mask
+        bx0, by0, bx1, by1 = mask.getbbox() or (0, 0, photo.width, photo.height)
+        sw, sh = bx1 - bx0, by1 - by0
+        k = min(sw / float(canvas.width), sh / float(canvas.height))
+        cw, ch = int(canvas.width * k), int(canvas.height * k)
+        screen = Image.new("RGB", (sw, sh), (0, 0, 0))
+        screen.paste(canvas.resize((cw, ch), Image.LANCZOS), ((sw - cw) // 2, (sh - ch) // 2))
+        out = photo.copy()
+        out.paste(screen, (bx0, by0), mask.crop((bx0, by0, bx1, by1)))
+        kk = width / float(photo.width)
+        return out.resize((width, int(photo.height * kk)), Image.LANCZOS)
+    base = Image.new("RGB", (width, int(width * 0.42)), (24, 24, 26))
+    x0, y0 = int(width * 0.36), int(width * 0.06)
+    x1, y1 = int(width * 0.64), int(width * 0.36)
+    sw, sh = x1 - x0, y1 - y0
+    k = min(sw / float(canvas.width), sh / float(canvas.height))
+    cw, ch = int(canvas.width * k), int(canvas.height * k)
+    base.paste(canvas.resize((cw, ch), Image.LANCZOS), (x0 + (sw - cw) // 2, y0 + (sh - ch) // 2))
+    return base
+
+
+# ------------------------------------------------------------- tour memory
+
+def screen_title(app, screen):
+    """The text of a screen's title (its Title_2 label)."""
+    tree = app.hmi_fw.screens.get(screen) or {}
+    node = hfw.find_node(tree, "Title_2") or {}
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n.get("LabelIdx"), int):
+            return app.hmi_fw.text(n["LabelIdx"]).replace("\n", " ")
+        stack.extend(n.get("children", []))
+    return screen
+
+
+def tour_save_label(app):
+    """"Save tour": no screen has it as its title, so it is the firmware
+    text "Save <word>" matching the "Load <word>" title of the tour list."""
+    fwh = app.hmi_fw
+    load = screen_title(app, "Menu_NAV_LOAD_TOUR_LIST")
+    texts = fwh.__dict__.get("_texts") or fwh.fw.texts()
+    words = load.split()
+    for t in texts:
+        if t and t != load and len(t) < 20 and len(t.split()) == len(words) and t.split()[-1] == words[-1] \
+                and t.split()[0].lower().startswith("sav"):
+            return t
+    return "Save " + words[-1] if words else "Save"
+
+
+def _fill_lines(text, args):
+    """Fill %1.. in `text`; lines still holding a placeholder are dropped."""
+    for i in range(len(args), 0, -1):
+        text = text.replace("%%%d" % i, str(args[i - 1]))
+    return "\n".join(line for line in text.split("\n") if not re.search(r"%\d", line))
+
+
+def tour_lines(app, screen, tour_name, entries):
+    """A tour as the screen's Rules format it ("Tour: %1 / Destination: %2
+    / Stopover dest. 1: %3 ..."), using the text with enough places."""
+    fwh = app.hmi_fw
+    if not hasattr(fwh, "_texts"):
+        fwh._texts = fwh.fw.texts()
+    ids = fwh.__dict__.setdefault("_rule_ids", {}).get(screen)
+    if ids is None:
+        ids = fwh._rule_ids[screen] = fwh.fw.rule_text_ids(screen)
+    need = 2 + max(0, len(entries) - 1)
+    best = None
+    for i in ids:
+        t = fwh._texts[i] if 0 <= i < len(fwh._texts) else ""
+        n = len(set(re.findall(r"%(\d+)", t)))
+        if n >= need and (best is None or n < best[0]):
+            best = (n, t)
+    args = [tour_name, entries[-1]["name"] if entries else "—"] + [e["name"] for e in entries[:-1]]
+    if best is None:
+        return "\n".join([tour_name] + [e["name"] for e in entries])
+    return _fill_lines(best[1], args)
+
+
+def text_speller(app, screen, value, on_ok, keyboard="Free_Upper_Latin"):
+    """A free-text speller screen (VWGUISpellerFree, e.g.
+    Menu_NAV_EDIT_TOUR_NAME) with an .alf keyboard; OK returns the text."""
+    keys = _keyboard(app, keyboard) or _keyboard(app, "Upper")
+    tree = _speller_tree(app.hmi_fw, screen, keys)
+    text = [value or ""]
+
+    def press(i):
+        k = keys[i]
+        if k["template"] == "ButtonDel":
+            text[0] = text[0][:-1]
+        elif k["template"] == "ButtonOK":
+            if text[0].strip():
+                p.destroy()
+                on_ok(text[0].strip())
+            return
+        elif k["value"]:
+            text[0] += k["value"]
+        p.set_content({"EntryText": text[0]})
+    handlers = {"Close_Button_1": lambda: p.destroy()}
+    for i in range(len(keys)):
+        handlers["Key_%d" % i] = (lambda i=i: press(i))
+    p = FwPanel(app, tree, handlers=handlers, texts={"EntryText": text[0]})
+    p.typed = text
+    return p
+
+
+def save_tour(app):
+    """Save tour: Menu_NAV_EDIT_TOUR_NAME for the name (the current one
+    proposed), then "Tour saved." (Overlay_PO_NAV_TOUR_SAVED_SUCCESS)."""
+    if not app.hmi.destination:
+        return None
+
+    def ok(name):
+        app.hmi.save_tour(name)
+        popup(app, "Overlay_PO_NAV_TOUR_SAVED_SUCCESS")
+        refresh_all(app)
+    return text_speller(app, "Menu_NAV_EDIT_TOUR_NAME", app.hmi.tour_name or "", ok)
+
+
+def load_tour_list(app):
+    """Menu_NAV_LOAD_TOUR_LIST: the saved tours; a row opens its details."""
+    tours = app.hmi.tours
+    return single_list(app, "Menu_NAV_LOAD_TOUR_LIST", None, [t["name"] for t in tours],
+                       lambda r: load_tour_detail(app, r))
+
+
+def load_tour_detail(app, k):
+    """Menu_NAV_LOAD_TOUR_DETAIL: a saved tour's stops with Next / Prev and
+    Select, which makes it the current tour and starts guidance."""
+    tours = app.hmi.tours
+    cur = [k]
+    screen = "Menu_NAV_LOAD_TOUR_DETAIL"
+
+    def texts():
+        t = tours[cur[0]]
+        return {"Text_2": tour_lines(app, screen, t["name"], t["entries"])}
+
+    def states():
+        return {"Button_Prev_1": "normal" if cur[0] > 0 else "disabled",
+                "Button_Next_1": "normal" if cur[0] < len(tours) - 1 else "disabled"}
+
+    def step(d):
+        cur[0] = max(0, min(len(tours) - 1, cur[0] + d))
+        p.set_content(texts(), states())
+
+    def select():
+        app.hmi.load_tour(tours[cur[0]])
+        app.hmi_close_all()
+        app.hmi_car_centre()
+        app._redraw()
+        app.hmi_route_changed()
+        app._set_status("NAV: tour %s loaded." % tours[cur[0]]["name"])
+    p = FwPanel(app, screen, handlers={"Button_Prev_1": lambda: step(-1), "Button_Next_1": lambda: step(1),
+                                       "Button_Select_1": select}, texts=texts(), states=states())
+    return p
+
+
+def tour_memory(app):
+    """Menu_NAV_TOUR_MEM_MANAGE_MAIN: "%1 tour(s) in memory", Delete all
+    tours (confirmed) and Delete/rename tours."""
+    screen = "Menu_NAV_TOUR_MEM_MANAGE_MAIN"
+    idx = app.hmi_fw.rule_text(screen, 1)
+
+    def texts():
+        n = len(app.hmi.tours)
+        return {"Text_1": app.hmi_fw.text(idx, n) if idx is not None else str(n)}
+
+    def states():
+        st = "normal" if app.hmi.tours else "disabled"
+        return {"Button_1_1": st, "Button_2_1": st}
+
+    def refresh():
+        p.set_content(texts(), states())
+
+    def delete_all():
+        def ok():
+            app.hmi.tours = []
+            app.hmi.save()
+            refresh()
+        popup(app, "Overlay_PO_NAV_DEL_TOUR_MEM_CONFIRM", {"Button1_1": ok})
+
+    def modify():
+        tours = app.hmi.tours
+
+        def pick(r):
+            t = tours[r]
+
+            def rename():
+                def ok(name):
+                    t["name"] = name
+                    app.hmi.tours.sort(key=lambda x: x["name"].upper())
+                    app.hmi.save()
+                    lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=[x["name"] for x in tours])})
+                text_speller(app, "Menu_NAV_EDIT_TOUR_NAME_MODIFY", t["name"], ok)
+
+            def delete():
+                def ok():
+                    tours.remove(t)
+                    app.hmi.save()
+                    lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=[x["name"] for x in tours])})
+                pop = popup(app, "Overlay_PO_NAV_DEL_TOUR_CONFIRM", {"Button1_1": ok})
+                pop.set_content({"Text_1": t["name"]})
+            pushup(app, [(T(1079), rename, True), (T(1078), delete, True)])
+        lst = single_list(app, "Menu_NAV_MODIFY_TOUR_LIST", None, [t["name"] for t in tours], pick)
+        return lst
+    p = FwPanel(app, screen, handlers={"Button_2_1": delete_all, "Button_1_1": modify},
+                texts=texts(), states=states())
+    p.refresh_state = refresh
     return p

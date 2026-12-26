@@ -521,6 +521,37 @@ class HmiFirmware:
             walk(root, [])
         return out
 
+    def guidance_pictograms(self, variant="VWHU_2D"):
+        """Guidance pictograms (resources/VWModelTarget/Guidance): {"names":
+        {name: pictogram id} from PictogramDescriptions_<variant>.idx,
+        "layers": {id: [(group, image id, x, y, w, h), ...]} from
+        <variant>/guidanceInfoFile.bin}. Group 0 layers are always drawn,
+        groups 1.. are the optional side roads of a junction. Image ids are
+        in the Guidance image set (2xxxx)."""
+        base = "resources/VWModelTarget/Guidance/"
+        names, layers = {}, {}
+        idx = base + "PictogramDescriptions_%s.idx" % variant
+        if idx in self.files():
+            d = self.file(idx)
+            for m in re.finditer(rb"[A-Za-z][A-Za-z0-9_\-]{3,}", d):
+                p = m.start()
+                if p < 8 or struct.unpack_from(">i", d, p - 4)[0] != len(m.group()):
+                    continue
+                pid = struct.unpack_from(">i", d, p + len(m.group()))[0]
+                names.setdefault(m.group().decode(), pid)
+        info = base + "%s/guidanceInfoFile.bin" % variant
+        if info in self.files():
+            g = self.file(info)
+            n = struct.unpack_from(">i", g, 0)[0]
+            p = 4
+            for _ in range(n):
+                rid, cnt = struct.unpack_from(">ii", g, p)
+                p += 8
+                ints = struct.unpack_from(">%di" % cnt, g, p)
+                p += 4 * cnt
+                layers[rid] = [tuple(ints[j:j + 6]) for j in range(0, cnt - 6, 7)]
+        return {"names": names, "layers": layers}
+
     def rule_text_ids(self, screen):
         """Text indexes a screen's Rules class formats into its widgets (the
         numeric strings of its constant pool, in order)."""
@@ -736,6 +767,22 @@ class HmiSkin:
         self._img[img_id] = im
         return im
 
+    def pictogram(self, layers, size=(400, 250), groups=(0,)):
+        """A guidance pictogram (HmiFirmware.guidance_pictograms() layers)
+        drawn into a transparent image of `size`."""
+        from PIL import Image
+        out = Image.new("RGBA", size, (0, 0, 0, 0))
+        for grp, img_id, x, y, w, h in layers:
+            if grp not in groups:
+                continue
+            im = self.image(img_id)
+            if im is None or w <= 0 or h <= 0:
+                continue
+            if im.size != (w, h):
+                im = im.resize((w, h))
+            out.alpha_composite(im, (x, y)) if 0 <= x < size[0] and 0 <= y < size[1] else None
+        return out
+
     def scaled(self, img_id, w, h):
         """An image or image definition (id with bit 31 set) drawn into w x h."""
         from PIL import Image
@@ -945,14 +992,13 @@ class HmiSkin:
             if isinstance(img_id, int) and img_id != -1:
                 im = self.scaled(img_id, w, h)
                 if im is not None:
-                    if im.size != (w, h) and img_id >= 0 and (im.width > w or im.height > h):
-                        # larger than its box: drawn from the box's top-left at
-                        # its own size and clipped to the box (NewImagePainter.
-                        # drawNoTexture, AWT component clip)
+                    if im.size != (w, h) and img_id >= 0:
+                        # A plain image keeps its size, drawn from the box's
+                        # top-left and clipped to the box (NewImagePainter.
+                        # drawNoTexture at the image's real offset, which is 0
+                        # for every image: ImageInfoTable builds them with the
+                        # 6-argument ImageInfo constructor).
                         img.alpha_composite(im.crop((0, 0, min(w, im.width), min(h, im.height))), (X, Y))
-                    elif im.size != (w, h) and img_id >= 0:
-                        # plain images keep their size, centred in the box
-                        img.alpha_composite(im, (X + (w - im.width) // 2, Y + (h - im.height) // 2))
                     else:
                         img.alpha_composite(im if im.size == (w, h) else im.resize((w, h)), (X, Y))
             if cls in ("WLabel",) or cls.startswith("VWGUITextfield") or "LabelIdx" in node:

@@ -86,6 +86,7 @@ HMI_SMALL_FONT = ("Segoe UI", 9)
 
 LAST_DEST_LIMIT = 50
 STOPOVER_LIMIT = 10
+TOUR_LIMIT = 50            # saved tours kept (the viewer's limit)
 POI_RESULT_LIMIT = 200
 POI_RADII_KM = (5, 20, 60, 200)
 
@@ -130,6 +131,8 @@ class HmiState:
         self.favourites = []
         self.stopovers = []
         self.guidance = False      # route guidance running (NAV "Start" / "Stop")
+        self.tours = []            # saved tours: {"name", "entries": [stopovers..., destination]}
+        self.tour_name = None      # name of the loaded / saved tour, if any
         self.settings = dict(self.DEFAULT_SETTINGS)
         self._load()
 
@@ -150,13 +153,16 @@ class HmiState:
         self.favourites = list(h.get("favourites") or [])
         self.stopovers = list(h.get("stopovers") or [])
         self.guidance = bool(h.get("guidance", self.destination is not None))
+        self.tours = list(h.get("tours") or [])
+        self.tour_name = h.get("tour_name")
         self.settings.update(h.get("settings") or {})
 
     def save(self):
         data = self._read_config()
         data["hmi"] = {"home": self.home, "destination": self.destination, "memory": self.memory,
                        "last": self.last, "favourites": self.favourites, "stopovers": self.stopovers,
-                       "guidance": self.guidance, "settings": self.settings}
+                       "guidance": self.guidance, "tours": self.tours, "tour_name": self.tour_name,
+                       "settings": self.settings}
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=1)
@@ -170,6 +176,7 @@ class HmiState:
     def set_destination(self, entry):
         self.destination = entry
         self.guidance = True
+        self.tour_name = None
         self.last = [e for e in self.last if (e["lon"], e["lat"]) != (entry["lon"], entry["lat"])]
         self.last.insert(0, entry)
         del self.last[LAST_DEST_LIMIT:]
@@ -197,6 +204,22 @@ class HmiState:
         self.destination = entries[-1] if entries else None
         if not entries:
             self.guidance = False
+        self.save()
+
+    def save_tour(self, name):
+        """Store the current tour under `name` (replacing one of that name)."""
+        entries = self.tour()
+        self.tours = [t for t in self.tours if t["name"] != name]
+        self.tours.append({"name": name, "entries": entries})
+        self.tours.sort(key=lambda t: t["name"].upper())
+        del self.tours[TOUR_LIMIT:]
+        self.tour_name = name
+        self.save()
+
+    def load_tour(self, tour):
+        self.set_tour([dict(e) for e in tour["entries"]])
+        self.guidance = True
+        self.tour_name = tour["name"]
         self.save()
 
     def list_named(self, which):

@@ -54,6 +54,7 @@ import poi_db_reader as poidb
 import swl_5238_reader as swlfw
 from rns510_gui import BackgroundTask
 import rns510_hmi as hmi
+import rns510_route as rroute
 import rns510_fwmenus as fwm
 
 # Draw the menus from the head unit's own firmware screens when firmware
@@ -189,6 +190,14 @@ SIM_TURN_DEG_S = 60.0
 SIM_TICK_MS = 40
 SIM_REDRAW_MS = 400
 SIM_ARRIVE_M = 40.0
+# Route guidance: the route line's colour (the viewer's choice; the map
+# configuration has none), how far the car may be from the route before it
+# counts as off the route, how long before a new route is calculated, and
+# from how far ahead the next manoeuvre's pictogram replaces "Follow".
+ROUTE_COLOR = "#3a5fd8"
+ROUTE_OFF_M = 45.0
+ROUTE_REROUTE_S = 3.0
+GUIDANCE_FOLLOW_M = 1500.0
 DEST_FLAG_POLE_COLOR = "#202020"
 TMC_MIN_JUMP_SPAN_DEG = 0.003     # TMC-code search loads at least this much around the stretch
 TMC_MIN_ZOOM_SPAN_M = 600         # ... and zooms to fit it, no closer than this
@@ -4913,6 +4922,18 @@ class App:
         self._sim_last = None
         self._sim_pos = None       # the car's live [lon, lat] while driving
         self._follow_car = True    # the map keeps the car on its centre point
+        # Route guidance (rns510_route): the calculated route, how far along
+        # it the car is, the split screen and the instrument cluster window.
+        self.route = None
+        self._router = None
+        self._route_busy = False
+        self._route_again = False
+        self._route_along = 0.0
+        self._route_off_since = None
+        self._split_screen = None
+        self._cluster_win = None
+        self._cluster_key = None
+        self.cluster_var = tk.BooleanVar(value=True)
 
         # Last-opened-ISO path (this session), read once at startup from
         # VIEWER_CONFIG_PATH -- see that constant's own comment. None if
@@ -4947,6 +4968,7 @@ class App:
         self.hmi_apply_day_night()
         if FW_HMI_ENABLED:
             self.root.after(700, self._map_bar_watch)
+            self.root.after(500, self._guidance_tick)
         self._set_status("No ISO loaded. Use File > Open Map ISO...")
         self._set_controls_enabled(False)
         # Real bug found and fixed (later session): MapData.__init__()
@@ -5283,6 +5305,16 @@ class App:
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
             font=("Segoe UI", 9), highlightthickness=0)
         self.joystick_cb.pack(side="left", padx=(10, 0))
+
+        # ---- "Instrument cluster" checkbox: the cluster window with the
+        # guidance display (see _cluster_update()).
+        self.cluster_cb = tk.Checkbutton(
+            data_row, text="Instrument cluster", variable=self.cluster_var,
+            onvalue=True, offvalue=False, command=lambda: self._cluster_update(force=True),
+            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
+            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
+            font=("Segoe UI", 9), highlightthickness=0)
+        self.cluster_cb.pack(side="left", padx=(10, 0))
 
         # ---- "Palette" dropdown ---- see palette_var.
         self._status_divider(data_row)
@@ -6105,7 +6137,8 @@ class App:
         self.hmi.set_destination(hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"]))
         self.hmi_close_all()
         self.hmi_show_on_map(entry["lon"], entry["lat"])
-        self._set_status("NAV: destination %s (route guidance is not available in this viewer)." % entry["name"])
+        self._set_status("NAV: destination %s." % entry["name"])
+        self.hmi_route_changed()
 
     def hmi_open_address_entry(self, on_done=None):
         if not self.data.address_data_ready:
@@ -6170,8 +6203,14 @@ class App:
     def hmi_toggle_orientation(self):
         """MapOrientation button: north up <-> heading up. The map turns
         around the current position, which stays where it is on screen."""
+        moved = self.map_is_moved()
         self.hmi.settings["north_up"] = not self.hmi.settings.get("north_up", True)
         self.hmi.save()
+        if not moved and self.center_lon is not None:
+            # The centre point moves with the orientation (y 240 / 330).
+            self._follow_car = True
+            self.pan_x, self.pan_y = self.home_pan()
+            self._last_home_pan = (self.pan_x, self.pan_y)
         if self._sim_pos is not None:
             self._sim_rebuild()
         else:
@@ -6191,12 +6230,14 @@ class App:
         self.hmi_close_all()
         self.hmi_car_centre()
         self._set_status("NAV: guidance to %s." % self.hmi.destination["name"])
+        self.hmi_route_changed()
 
     def hmi_stop_guidance(self):
         """NAV "Stop": guidance ends; the destination stays for a restart."""
         self.hmi.guidance = False
         self.hmi.save()
         self._set_status("NAV: guidance stopped.")
+        self.hmi_route_changed()
 
     def hmi_add_stopover(self, entry):
         """A stopover before the destination (the tour); without a
@@ -6209,6 +6250,7 @@ class App:
         self.hmi_close_all()
         self.hmi_show_on_map(entry["lon"], entry["lat"])
         self._set_status("NAV: stopover %s added." % entry["name"])
+        self.hmi_route_changed()
 
     def _car_marker(self, x, y, angle=None):
         """MapGLFrame car marker at no-pan (x, y): arrow along the heading."""
@@ -6338,6 +6380,200 @@ class App:
             self._set_status("NAV: destination %s reached." % target["name"])
         self.hmi.save()
         self._sim_rebuild()
+        self.hmi_route_changed()
+
+    # ------------------------------------------------------------ guidance
+
+    def car_position(self):
+        """(lon, lat) of the car: its live position while driving."""
+        if self._sim_pos is not None:
+            return tuple(self._sim_pos)
+        return self.center_lon, self.center_lat
+
+    def route_along(self):
+        return self._route_along
+
+    def _get_router(self):
+        if self.data is None or self.data.si_records is None:
+            return None
+        if self._router is None or self._router.data is not self.data:
+            try:
+                self._router = rroute.Router(self.data)
+            except Exception:
+                self._router = None
+        return self._router
+
+    def route_options(self):
+        s = self.hmi.settings
+        mode = {"Shortest": "shortest", "Most economic": "economic"}.get(s.get("route"), "fastest")
+        return {"mode": mode, "avoid_motorways": bool(s.get("avoid_motorways")),
+                "avoid_ferries": bool(s.get("avoid_ferries")), "avoid_tolls": bool(s.get("avoid_tolls"))}
+
+    def hmi_route_changed(self, reroute=False):
+        """Calculate the route again (on a worker thread) from the car via
+        the stopovers to the destination; no route without guidance."""
+        if not (self.hmi.guidance and self.hmi.destination) or self.data is None or self.center_lon is None:
+            if self.route is not None:
+                self.route = None
+                if self.center_lon is not None:
+                    self._redraw()
+            return
+        router = self._get_router()
+        if router is None:
+            self._set_status("NAV: route calculation needs the map data loaded.")
+            return
+        if self._route_busy:
+            self._route_again = True
+            return
+        pts = ([self.car_position()] + [(e["lon"], e["lat"]) for e in self.hmi.stopovers]
+               + [(self.hmi.destination["lon"], self.hmi.destination["lat"])])
+        opts = self.route_options()
+        self._route_busy = True
+        t0 = time.time()
+
+        def work(progress):
+            return router.route(pts, opts)
+
+        def done(result, error):
+            self._route_busy = False
+            if error is not None or result is None:
+                if not reroute:
+                    self.route = None
+                self._set_status("NAV: no route found%s." % (" (%s)" % error if error else ""))
+            else:
+                self.route = result
+                lon, lat = self.car_position()
+                self._route_along = result.locate(lon, lat, 0.0, window_m=1e9)[0]
+                self._route_off_since = None
+                self._set_status("NAV: route %s, %s (%.1f s)." % (
+                    rroute.format_distance(result.length), rroute.format_duration(result.time),
+                    time.time() - t0))
+            if self.center_lon is not None:
+                self._redraw()
+            fwm.refresh_all(self) if fwm.available(self) else None
+            if self._route_again:
+                self._route_again = False
+                self.hmi_route_changed()
+        BackgroundTask(self.root, work, lambda msg: None, done).start()
+
+    def wait_route(self, timeout=60.0):
+        """Block (pumping Tk) until no route calculation runs (tests)."""
+        end = time.time() + timeout
+        while (self._route_busy or self._route_again) and time.time() < end:
+            self.root.update()
+            time.sleep(0.02)
+
+    def guidance_info(self):
+        """What the guidance display shows: {"pictogram", "distance",
+        "street", "dest"}. Without guidance the compass (Compass-NNN for the
+        heading); off the route the arrow towards the next stop
+        (Destination-NNN); else the next manoeuvre within
+        GUIDANCE_FOLLOW_M, otherwise "Follow"."""
+        def dir_name(prefix, deg):
+            steps = ("000", "022", "045", "067", "090", "112", "135", "157",
+                     "180", "202", "225", "247", "270", "292", "315", "337")
+            return "%s-%s" % (prefix, steps[int(round((deg % 360) / 22.5)) % 16])
+        if not (self.hmi.guidance and self.hmi.destination) or self.center_lon is None:
+            return {"pictogram": dir_name("Compass", self.car_heading), "distance": None,
+                    "street": "", "dest": ""}
+        lon, lat = self.car_position()
+        dest = self.hmi.destination
+        target = (self.hmi.stopovers or [dest])[0]
+        r = self.route
+        off = r is None or self._route_off_since is not None
+        if off:
+            b = rroute.bearing(lon, lat, target["lon"], target["lat"])
+            return {"pictogram": dir_name("Destination", b - self.car_heading),
+                    "distance": rroute.dist_m(lon, lat, target["lon"], target["lat"]),
+                    "street": target["name"], "dest": dest["name"]}
+        along = self._route_along
+        m = r.next_maneuver(along)
+        if m is None:
+            return {"pictogram": "Arrived", "distance": 0.0, "street": "", "dest": dest["name"]}
+        d = m["at"] - along
+        if d > GUIDANCE_FOLLOW_M:
+            return {"pictogram": "Follow", "distance": d, "street": r.street_at(along), "dest": dest["name"]}
+        return {"pictogram": m["pictogram"], "distance": d,
+                "street": m["name"] or r.street_at(along), "dest": dest["name"]}
+
+    def _guidance_tick(self):
+        try:
+            self._guidance_step()
+        except tk.TclError:
+            return
+        except Exception:
+            pass
+        self.root.after(250, self._guidance_tick)
+
+    def _guidance_step(self):
+        """Follow the car along the route: progress, leaving the route (a new
+        route after ROUTE_REROUTE_S), and the guidance displays."""
+        r = self.route
+        if r is not None and self.hmi.guidance and self.center_lon is not None:
+            lon, lat = self.car_position()
+            along, off = r.locate(lon, lat, self._route_along)
+            if off <= ROUTE_OFF_M:
+                self._route_along = along
+                self._route_off_since = None
+            elif self._route_off_since is None:
+                self._route_off_since = time.time()
+            elif time.time() - self._route_off_since > ROUTE_REROUTE_S and not self._route_busy:
+                self._route_off_since = time.time()
+                self.hmi_route_changed(reroute=True)
+        if self._split_screen is not None:
+            self._split_screen.update()
+        self._cluster_update()
+
+    def _cluster_update(self, force=False):
+        """The instrument cluster window (fwm.cluster_image()): the cluster
+        photo with the guidance display in its middle screen."""
+        if not fwm.available(self) or not self.cluster_var.get():
+            if self._cluster_win is not None:
+                try:
+                    self._cluster_win.destroy()
+                except tk.TclError:
+                    pass
+                self._cluster_win = None
+            return
+        info = self.guidance_info()
+        key = (tuple(sorted((k, str(v if not isinstance(v, float) else round(v / 10))) for k, v in info.items())),
+               self.hmi_fw.skin_name)
+        if self._cluster_win is None:
+            win = tk.Toplevel(self.root)
+            win.title("Instrument cluster")
+            try:
+                win.attributes("-alpha", self.root.attributes("-alpha"))
+            except tk.TclError:
+                pass
+            win.configure(bg="#ffffff")
+            lab = tk.Label(win, bd=0, bg="#ffffff")
+            lab.pack()
+            win.protocol("WM_DELETE_WINDOW", lambda: (self.cluster_var.set(False), self._cluster_update()))
+            win._label = lab
+            self._cluster_win = win
+            force = True
+        if not force and key == self._cluster_key:
+            return
+        self._cluster_key = key
+        img = fwm.cluster_image(self, info)
+        self._cluster_img = img
+        photo = ImageTk.PhotoImage(img)
+        self._cluster_win._label.configure(image=photo)
+        self._cluster_win._label.image = photo
+
+    def _split_screen_watch(self):
+        """Show the split screen (Setup Map "Split-screen") with the map."""
+        want = (fwm.available(self) and self.center_lon is not None and self.hmi.settings.get("split_screen")
+                and fwm.map_bar_open(self) and not any(not getattr(w, "is_map_bar", False)
+                                                       for w in self.hmi_widgets))
+        if want and self._split_screen is None:
+            self._split_screen = fwm.SplitScreen(self)
+        elif not want and self._split_screen is not None and not self.hmi.settings.get("split_screen"):
+            self._split_screen.destroy()
+            self._split_screen = None
+
+    def hmi_split_screen_changed(self):
+        self._split_screen_watch()
 
     # ------------------------------------------------------- Map/GPS joystick
 
@@ -6443,6 +6679,7 @@ class App:
             if (fwm.available(self) and self.center_lon is not None and not self._map_bar_hidden
                     and not self.hmi_widgets and not self.busy):
                 fwm.MapBar(self)
+            self._split_screen_watch()
         except tk.TclError:
             return
         self.root.after(700, self._map_bar_watch)
@@ -8706,6 +8943,15 @@ class App:
             oneway_symbols = self._oneway_symbols(w, h)
         except Exception:
             oneway_symbols = []
+
+        # The calculated route (rns510_route) over the roads.
+        route = self.route
+        if route is not None and self.hmi.guidance and len(route.np_pts) >= 2:
+            rk = min(w / 800.0, h / 480.0) if w > 1 and h > 1 else 1.0
+            rxs, rys = self._to_canvas_nopan_vec(route.np_pts[:, 0], route.np_pts[:, 1])
+            verts = np.empty(4 * (len(rxs) - 1))
+            verts[0::4], verts[1::4], verts[2::4], verts[3::4] = rxs[:-1], rys[:-1], rxs[1:], rys[1:]
+            lines.setdefault(_hex_to_rgb01(ROUTE_COLOR) + (max(3, int(round(8 * rk))),), []).extend(verts.tolist())
 
         # Highlighted TMC location (tmc_highlight): a wide bright line over
         # the roads, added last so it draws on top of them.

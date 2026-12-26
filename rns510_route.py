@@ -1,0 +1,563 @@
+"""Route calculation and guidance for the map viewer: an A* search over the
+road segments of the map tiles (MapData.decode_tile()), turn-by-turn
+manoeuvres along the result, and the car's progress along it.
+
+The search is layered. Segment ends are junction coordinates in 1/100000
+degree, and a junction of a generalized layer (mg1-mg4) lies exactly on the
+mp0 junction at the same coordinate, so one graph keyed by coordinate spans
+all five layers. Near the start and the destination the detailed layers are
+searched, further away only the coarser ones (LAYER_RADIUS_KM).
+
+Details: wiki Map Viewer Tool."""
+
+import collections
+import heapq
+import math
+import threading
+
+import numpy as np
+
+LAYERS = ("mp0", "mg1", "mg2", "mg3", "mg4")
+# How far (km) from the start or the destination each layer's roads are
+# searched.
+LAYER_RADIUS_KM = {"mp0": 2.5, "mg1": 10.0, "mg2": 30.0, "mg3": 90.0, "mg4": float("inf")}
+# Travel speed by eeu.si road class (km/h) where a segment has no stored
+# speed limit. The viewer's own figures: the disc stores no speed table.
+CLASS_SPEED_KMH = {0: 120, 1: 100, 2: 70, 3: 40, 4: 40, 5: 60, 6: 50, 7: 30, 8: 20, 9: 15, 10: 0, 11: 30}
+MAX_SPEED_KMH = 130.0
+MOTORWAY_CLASSES = (0, 1)
+FERRY_CLASSES = (9, 11)
+WALKWAY_CLASS = 10
+RAMP_CLASS = 5
+SNAP_MAX_M = 400.0
+MERGE_M = 40.0              # turns closer than this are merged into one manoeuvre          # farthest a start / destination may be from a road
+CELL = 1000                 # tile lookup cache cell, 1/100000 degree (0.01 deg)
+
+
+def key_of(lon, lat):
+    """Junction key: the coordinate in map units (1/100000 degree)."""
+    return int(round(lon * 1e5)), int(round(lat * 1e5))
+
+
+def dist_m(lon1, lat1, lon2, lat2):
+    k = math.cos(math.radians((lat1 + lat2) / 2.0))
+    return math.hypot((lon2 - lon1) * k, lat2 - lat1) * 111320.0
+
+
+def key_dist_m(a, b):
+    return dist_m(a[0] * 1e-5, a[1] * 1e-5, b[0] * 1e-5, b[1] * 1e-5)
+
+
+def bearing(lon1, lat1, lon2, lat2):
+    """Degrees clockwise from north."""
+    k = math.cos(math.radians((lat1 + lat2) / 2.0))
+    return math.degrees(math.atan2((lon2 - lon1) * k, lat2 - lat1)) % 360.0
+
+
+def polyline_length_m(pts):
+    return sum(dist_m(a[0], a[1], b[0], b[1]) for a, b in zip(pts, pts[1:]))
+
+
+def cut_polyline(pts, d0, d1):
+    """The part of polyline `pts` between d0 and d1 metres from its start."""
+    out, acc = [], 0.0
+    for a, b in zip(pts, pts[1:]):
+        L = dist_m(a[0], a[1], b[0], b[1])
+        lo, hi = acc, acc + L
+        if hi >= d0 and lo <= d1 and L > 0:
+            f0 = max(0.0, (d0 - lo) / L)
+            f1 = min(1.0, (d1 - lo) / L)
+            p0 = (a[0] + (b[0] - a[0]) * f0, a[1] + (b[1] - a[1]) * f0)
+            p1 = (a[0] + (b[0] - a[0]) * f1, a[1] + (b[1] - a[1]) * f1)
+            if not out:
+                out.append(p0)
+            out.append(p1)
+        acc = hi
+    if not out and pts:
+        out = [pts[0], pts[0]]
+    return out
+
+
+class TileGraph:
+    """The segments of one tile as graph edges: end keys, length, allowed
+    directions, speed, class, toll and the tile's simple turn bans."""
+
+    def __init__(self, ts, si):
+        self.layer, self.tile_id, self.ts = ts.layer, ts.tile_id, ts
+        st, xy = ts.starts, ts.xy
+        m = len(st) - 1
+        self.m = m
+        a_lon, a_lat = xy[st[:-1], 0], xy[st[:-1], 1]
+        b_lon, b_lat = xy[st[1:] - 1, 0], xy[st[1:] - 1, 1]
+        self.a = list(zip(np.rint(a_lon * 1e5).astype(np.int64).tolist(),
+                          np.rint(a_lat * 1e5).astype(np.int64).tolist()))
+        self.b = list(zip(np.rint(b_lon * 1e5).astype(np.int64).tolist(),
+                          np.rint(b_lat * 1e5).astype(np.int64).tolist()))
+        # segment lengths (equirectangular, per point pair)
+        k = np.cos(np.radians(xy[:, 1]))
+        d = np.hypot(np.diff(xy[:, 0]) * k[:-1], np.diff(xy[:, 1])) * 111320.0
+        cum = np.concatenate(([0.0], np.cumsum(d)))
+        self.length = (cum[st[1:] - 1] - cum[st[:-1]]).tolist()
+        sic = ts.seginfo
+        n_si = len(si["l2r"])
+        ok = (sic >= 0) & (sic < n_si)
+        idx = np.where(ok, sic, 0)
+        self.l2r = (si["l2r"][idx] & ok).tolist()
+        self.r2l = (si["r2l"][idx] & ok).tolist()
+        self.klass = np.where(ok, si["klass"][idx], 7).tolist()
+        self.toll = (si["toll"][idx] & ok).tolist()
+        lim = np.asarray(ts.speed, dtype=np.int64)
+        lr = np.where(np.asarray(ts.speed_lr) > 0, ts.speed_lr, lim)
+        rl = np.where(np.asarray(ts.speed_rl) > 0, ts.speed_rl, lim)
+        self.speed_lr = lr.tolist() if len(lr) == m else [0] * m
+        self.speed_rl = rl.tolist() if len(rl) == m else [0] * m
+        adj = collections.defaultdict(list)
+        for i in range(m):
+            adj[self.a[i]].append(i)
+            adj[self.b[i]].append(i)
+        self.adj = adj
+        bans = set()
+        multi = getattr(ts, "ban_multi", ())
+        for j, (f, t) in enumerate(zip(np.asarray(ts.ban_from).tolist(), np.asarray(ts.ban_to).tolist())):
+            if len(multi) > j and multi[j]:
+                continue
+            bans.add((f, t))
+        self.bans = bans
+
+    def points(self, i, forward=True):
+        st = self.ts.starts
+        p = self.ts.xy[st[i]:st[i + 1]]
+        pts = [(float(x), float(y)) for x, y in p]
+        return pts if forward else pts[::-1]
+
+    def name(self, i):
+        try:
+            n = self.ts.names[i]
+        except (IndexError, TypeError):
+            n = None
+        if not n or n.startswith("["):      # "[road id]": no name resolved
+            return ""
+        return n
+
+
+class Router:
+    """Routes over a MapData's road tiles. Thread-safe for one search at a
+    time (the viewer runs searches on a worker thread)."""
+
+    def __init__(self, data, max_tiles=1500):
+        self.data = data
+        self._tiles = collections.OrderedDict()
+        self._max = max_tiles
+        self._cells = {}
+        self.lock = threading.Lock()
+        recs = data.si_records
+        l2r, r2l = data.si_drivable_arrays()
+        toll = np.fromiter((bool(r.toll_road or r.toll_vignette) for r in recs), dtype=bool, count=len(recs))
+        self.si = {"l2r": l2r, "r2l": r2l, "klass": data.si_class_array(), "toll": toll}
+
+    # tiles -------------------------------------------------------------------
+    def tile(self, layer, tid):
+        k = (layer, tid)
+        tg = self._tiles.get(k)
+        if tg is not None:
+            self._tiles.move_to_end(k)
+            return tg
+        tg = TileGraph(self.data.decode_tile(layer, tid), self.si)
+        self._tiles[k] = tg
+        if len(self._tiles) > self._max:
+            self._tiles.popitem(last=False)
+        return tg
+
+    def tiles_at(self, layer, key):
+        cell = (layer, key[0] // CELL, key[1] // CELL)
+        ids = self._cells.get(cell)
+        if ids is None:
+            x0, y0 = cell[1] * CELL * 1e-5, cell[2] * CELL * 1e-5
+            pad = 0.0005
+            ids = sorted(self.data.tile_ids_in_bbox(layer, x0 - pad, x0 + CELL * 1e-5 + pad,
+                                                    y0 - pad, y0 + CELL * 1e-5 + pad))
+            self._cells[cell] = ids
+        return ids
+
+    def edges_at(self, layer, key):
+        for tid in self.tiles_at(layer, key):
+            tg = self.tile(layer, tid)
+            for i in tg.adj.get(key, ()):
+                yield tg, i
+
+    def degree(self, key, layer="mp0"):
+        """Distinct roads meeting at junction `key` (other ends)."""
+        others = set()
+        for tg, i in self.edges_at(layer, key):
+            others.add(tg.b[i] if tg.a[i] == key else tg.a[i])
+        return len(others)
+
+    # snapping ----------------------------------------------------------------
+    def nearest(self, lon, lat, opts=None, layer="mp0", max_m=SNAP_MAX_M):
+        """The road nearest (lon, lat): (tile graph, segment, metres along it
+        to the closest point, that point, distance), or None."""
+        best = None
+        pad = max_m / 111320.0 * 1.5
+        k = math.cos(math.radians(lat))
+        for tid in self.data.tile_ids_in_bbox(layer, lon - pad / k, lon + pad / k, lat - pad, lat + pad):
+            tg = self.tile(layer, tid)
+            xy = tg.ts.xy
+            if not len(xy):
+                continue
+            dx = (xy[:, 0] - lon) * k
+            dy = xy[:, 1] - lat
+            near = np.flatnonzero(np.hypot(dx, dy) * 111320.0 <= max_m + 200)
+            if not len(near):
+                continue
+            segs = np.unique(np.searchsorted(tg.ts.starts, near, side="right") - 1)
+            for i in segs.tolist():
+                if i < 0 or i >= tg.m or not self._usable(tg, i, opts):
+                    continue
+                pts = tg.points(i)
+                acc = 0.0
+                for a, b in zip(pts, pts[1:]):
+                    ax, ay = (a[0] - lon) * k, a[1] - lat
+                    bx, by = (b[0] - lon) * k, b[1] - lat
+                    vx, vy = bx - ax, by - ay
+                    L2 = vx * vx + vy * vy
+                    t = 0.0 if L2 == 0 else max(0.0, min(1.0, -(ax * vx + ay * vy) / L2))
+                    px, py = ax + vx * t, ay + vy * t
+                    d = math.hypot(px, py) * 111320.0
+                    seg_len = dist_m(a[0], a[1], b[0], b[1])
+                    if best is None or d < best[4]:
+                        best = (tg, i, acc + seg_len * t,
+                                (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t), d)
+                    acc += seg_len
+        if best is None or best[4] > max_m:
+            return None
+        return best
+
+    # costs -------------------------------------------------------------------
+    @staticmethod
+    def _usable(tg, i, opts):
+        c = tg.klass[i]
+        if c == WALKWAY_CLASS or not (tg.l2r[i] or tg.r2l[i]):
+            return False
+        if opts:
+            if opts.get("avoid_motorways") and c in MOTORWAY_CLASSES:
+                return False
+            if opts.get("avoid_ferries") and c in FERRY_CLASSES:
+                return False
+            if opts.get("avoid_tolls") and tg.toll[i]:
+                return False
+        return True
+
+    @staticmethod
+    def speed_kmh(tg, i, forward):
+        s = tg.speed_lr[i] if forward else tg.speed_rl[i]
+        if not s or s >= 250:
+            s = CLASS_SPEED_KMH.get(tg.klass[i], 30)
+        return max(5.0, float(s))
+
+    @staticmethod
+    def _cost(length, speed, mode):
+        if mode == "shortest":
+            return length
+        t = length / (speed / 3.6)
+        if mode == "economic":          # between fastest and shortest
+            return 0.5 * t + 0.5 * length / (60 / 3.6)
+        return t
+
+    def _h(self, key, goal_key, mode):
+        d = key_dist_m(key, goal_key)
+        return d if mode == "shortest" else d / (MAX_SPEED_KMH / 3.6)
+
+    # search ------------------------------------------------------------------
+    def route(self, points, opts=None, radius_scale=1.0):
+        """A route through `points` [(lon, lat), ...] (start, stopovers,
+        destination): a Route, or None if some leg finds no road."""
+        with self.lock:
+            legs = []
+            for p, q in zip(points, points[1:]):
+                leg = self._leg(p, q, opts or {}, radius_scale)
+                if leg is None and radius_scale == 1.0:
+                    leg = self._leg(p, q, opts or {}, 4.0)
+                if leg is None:
+                    return None
+                legs.append(leg)
+            return Route(legs, self)
+
+    def _leg(self, src, dst, opts, radius_scale):
+        mode = opts.get("mode", "fastest")
+        s = self.nearest(src[0], src[1], opts)
+        g = self.nearest(dst[0], dst[1], opts)
+        if s is None or g is None:
+            return None
+        stg, si, salong = s[0], s[1], s[2]
+        gtg, gi, galong = g[0], g[1], g[2]
+        src_key, dst_key = key_of(*s[3]), key_of(*g[3])
+        L = stg.length[si]
+        # Same segment, the right way along it: no search.
+        if stg is gtg and si == gi:
+            fwd = galong >= salong
+            if (fwd and stg.l2r[si]) or (not fwd and stg.r2l[si]):
+                pts = stg.points(si)
+                part = cut_polyline(pts, min(salong, galong), max(salong, galong))
+                if not fwd:
+                    part = part[::-1]
+                step = Step(stg, si, fwd, part, abs(galong - salong))
+                return Leg([step], s[3], g[3])
+        heap, best, prev = [], {}, {}
+        counter = 0
+        # start: to each end of the start segment it may be driven to
+        for fwd, end_key, part_len in ((True, stg.b[si], L - salong), (False, stg.a[si], salong)):
+            if (stg.l2r[si] if fwd else stg.r2l[si]):
+                c = self._cost(part_len, self.speed_kmh(stg, si, fwd), mode)
+                if c < best.get(end_key, float("inf")):
+                    best[end_key] = c
+                    prev[end_key] = ("start", stg, si, fwd)
+                    counter += 1
+                    heapq.heappush(heap, (c + self._h(end_key, dst_key, mode), counter, c, end_key))
+        # goal: reached from either end of the destination segment
+        GL = gtg.length[gi]
+        goal_extra = {}
+        if gtg.l2r[gi]:
+            goal_extra[gtg.a[gi]] = (self._cost(galong, self.speed_kmh(gtg, gi, True), mode), True)
+        if gtg.r2l[gi]:
+            c = self._cost(GL - galong, self.speed_kmh(gtg, gi, False), mode)
+            if gtg.b[gi] not in goal_extra or c < goal_extra[gtg.b[gi]][0]:
+                goal_extra[gtg.b[gi]] = (c, False)
+        best_total, best_end = float("inf"), None
+        radii = {lay: r * 1000.0 * radius_scale for lay, r in LAYER_RADIUS_KM.items()}
+        settled = set()
+        expanded = 0
+        while heap:
+            f, _, gcost, u = heapq.heappop(heap)
+            if f >= best_total:
+                break
+            if u in settled or gcost > best.get(u, float("inf")):
+                continue
+            settled.add(u)
+            expanded += 1
+            if expanded > 400000:
+                break
+            if u in goal_extra:
+                tot = gcost + goal_extra[u][0]
+                if tot < best_total:
+                    best_total, best_end = tot, u
+            dmin = min(key_dist_m(u, src_key), key_dist_m(u, dst_key))
+            pin = prev.get(u)
+            seen = set()
+            for layer in LAYERS:
+                if dmin > radii[layer]:
+                    continue
+                for tg, i in self.edges_at(layer, u):
+                    if not self._usable(tg, i, opts):
+                        continue
+                    fwd = tg.a[i] == u
+                    if not (tg.l2r[i] if fwd else tg.r2l[i]):
+                        continue
+                    v = tg.b[i] if fwd else tg.a[i]
+                    if v == u:
+                        continue
+                    sig = (v, round(tg.length[i]))
+                    if sig in seen:
+                        continue          # the same segment stored in two tiles
+                    seen.add(sig)
+                    if pin is not None and pin[1] is tg and (pin[2], i) in tg.bans:
+                        continue          # banned turn
+                    c = gcost + self._cost(tg.length[i], self.speed_kmh(tg, i, fwd), mode)
+                    if c < best.get(v, float("inf")):
+                        best[v] = c
+                        prev[v] = (u, tg, i, fwd)
+                        counter += 1
+                        heapq.heappush(heap, (c + self._h(v, dst_key, mode), counter, c, v))
+        if best_end is None:
+            return None
+        # rebuild
+        steps = []
+        k = best_end
+        while True:
+            p = prev[k]
+            if p[0] == "start":
+                _, tg, i, fwd = p
+                pts = tg.points(i)
+                part = cut_polyline(pts, salong, L) if fwd else cut_polyline(pts, 0.0, salong)[::-1]
+                steps.append(Step(tg, i, fwd, part, polyline_length_m(part)))
+                break
+            u, tg, i, fwd = p
+            steps.append(Step(tg, i, fwd, tg.points(i, fwd), tg.length[i]))
+            k = u
+        steps.reverse()
+        gfwd = goal_extra[best_end][1]
+        gpts = gtg.points(gi)
+        gpart = cut_polyline(gpts, 0.0, galong) if gfwd else cut_polyline(gpts, galong, GL)[::-1]
+        steps.append(Step(gtg, gi, gfwd, gpart, polyline_length_m(gpart)))
+        return Leg(steps, s[3], g[3])
+
+
+class Step:
+    """One driven segment (or part of one)."""
+    __slots__ = ("tg", "i", "forward", "points", "length", "time", "name", "klass")
+
+    def __init__(self, tg, i, forward, points, length):
+        self.tg, self.i, self.forward = tg, i, forward
+        self.points = points
+        self.length = float(length)
+        self.time = self.length / (Router.speed_kmh(tg, i, forward) / 3.6)
+        self.name = tg.name(i)
+        self.klass = tg.klass[i]
+
+
+class Leg:
+    def __init__(self, steps, src, dst):
+        self.steps, self.src, self.dst = steps, src, dst
+        self.length = sum(s.length for s in steps)
+        self.time = sum(s.time for s in steps)
+
+
+# --------------------------------------------------------------- manoeuvres
+
+def turn_pictogram(angle, deg_out, klass_in, klass_out, left_hand=False):
+    """Firmware pictogram name (PictogramDescriptions_*: Turn-045_r, Exit_R,
+    U-Turn-Left ...) for a turn of `angle` degrees (positive = right) at a
+    junction with `deg_out` roads, or None for no instruction."""
+    a = abs(angle)
+    side = "r" if angle > 0 else "l"
+    if klass_out == RAMP_CLASS and klass_in in MOTORWAY_CLASSES:
+        return "Exit_R" if angle >= 0 else "Exit_L"
+    if a < 25:
+        return None
+    if deg_out <= 2 and a < 70:
+        return None                      # the road just bends
+    if a < 65:
+        return "Turn-045_" + side
+    if a < 120:
+        return "Turn-090_" + side
+    if a < 165:
+        return "Turn-135_" + side
+    return "U-Turn-Right" if angle > 0 else "U-Turn-Left"
+
+
+class Route:
+    """A calculated route: the polyline, cumulative distance and time per
+    point, the manoeuvres and the leg ends (stopovers, destination)."""
+
+    def __init__(self, legs, router):
+        self.legs = legs
+        pts, cum, tim, leg_end = [], [0.0], [0.0], []
+        steps = []
+        for leg in legs:
+            for st in leg.steps:
+                steps.append(st)
+                v = st.length / st.time if st.time else 1.0
+                for p in st.points:
+                    if pts:
+                        d = dist_m(pts[-1][0], pts[-1][1], p[0], p[1])
+                        if d == 0:
+                            continue
+                        cum.append(cum[-1] + d)
+                        tim.append(tim[-1] + d / v)
+                    pts.append(p)
+            leg_end.append(cum[-1] if pts else 0.0)
+        if len(cum) > len(pts):
+            cum, tim = cum[:len(pts)] or [0.0], tim[:len(pts)] or [0.0]
+        self.points, self.cum, self.tim, self.leg_end = pts, cum, tim, leg_end
+        self.length = cum[-1] if cum else 0.0
+        self.time = tim[-1] if tim else 0.0
+        self.np_pts = np.array(pts, dtype=float) if pts else np.zeros((0, 2))
+        self.maneuvers = self._maneuvers(steps, router)
+
+    def _maneuvers(self, steps, router):
+        """[{"pictogram", "at" (metres along), "name" (road after), "angle"}],
+        ending with an "Arrived" at each leg end."""
+        out = []
+        at = 0.0
+        leg_ends = iter(self.leg_end)
+        next_leg_end = next(leg_ends, None)
+        for a, b in zip(steps, steps[1:]):
+            at += a.length
+            while next_leg_end is not None and at >= next_leg_end - 1e-6:
+                out.append({"pictogram": "Arrived", "at": next_leg_end, "name": "", "angle": 0.0, "stop": True})
+                next_leg_end = next(leg_ends, None)
+            if len(a.points) < 2 or len(b.points) < 2:
+                continue
+            p0, p1 = a.points[-2], a.points[-1]
+            q0, q1 = b.points[0], b.points[1]
+            bi = bearing(p0[0], p0[1], p1[0], p1[1])
+            bo = bearing(q0[0], q0[1], q1[0], q1[1])
+            ang = (bo - bi + 180.0) % 360.0 - 180.0
+            key = key_of(*p1)
+            try:
+                deg = router.degree(key, a.tg.layer)
+            except Exception:
+                deg = 3
+            if (out and not out[-1]["stop"] and at - out[-1]["at"] < MERGE_M
+                    and out[-1].get("raw") is not None):
+                # Turns a few metres apart (divided roads, slip lanes) are
+                # one manoeuvre: add the angles up.
+                prevm = out.pop()
+                ang = (prevm["raw"] + ang + 180.0) % 360.0 - 180.0
+                deg = max(deg, prevm["deg"])
+            pic = turn_pictogram(ang, deg, a.klass, b.klass)
+            if pic is None:
+                if abs(ang) >= 25:
+                    out.append({"pictogram": None, "at": at, "name": b.name or "", "angle": ang,
+                                "stop": False, "raw": ang, "deg": deg})
+                continue
+            out.append({"pictogram": pic, "at": at, "name": b.name or "", "angle": ang, "stop": False,
+                        "raw": ang, "deg": deg})
+        while next_leg_end is not None:
+            out.append({"pictogram": "Arrived", "at": next_leg_end, "name": "", "angle": 0.0, "stop": True})
+            next_leg_end = next(leg_ends, None)
+        return [m for m in out if m["pictogram"]]
+
+    def locate(self, lon, lat, hint=0.0, window_m=600.0):
+        """(metres along the route, distance from it) of the point of the
+        route nearest (lon, lat), searched around `hint` metres along."""
+        if len(self.np_pts) < 2:
+            return 0.0, float("inf")
+        cum = np.asarray(self.cum)
+        lo = max(0, int(np.searchsorted(cum, hint - window_m)) - 1)
+        hi = min(len(cum) - 1, int(np.searchsorted(cum, hint + window_m * 3)) + 1)
+        if hi - lo < 1:
+            lo, hi = 0, len(cum) - 1
+        k = math.cos(math.radians(lat))
+        a = self.np_pts[lo:hi]
+        b = self.np_pts[lo + 1:hi + 1]
+        ax, ay = (a[:, 0] - lon) * k, a[:, 1] - lat
+        vx, vy = (b[:, 0] - a[:, 0]) * k, b[:, 1] - a[:, 1]
+        L2 = vx * vx + vy * vy
+        t = np.where(L2 > 0, np.clip(-(ax * vx + ay * vy) / np.where(L2 > 0, L2, 1), 0, 1), 0)
+        d = np.hypot(ax + vx * t, ay + vy * t) * 111320.0
+        j = int(np.argmin(d))
+        seg = cum[lo + j + 1] - cum[lo + j]
+        return float(cum[lo + j] + seg * t[j]), float(d[j])
+
+    def time_at(self, along):
+        return float(np.interp(along, self.cum, self.tim)) if self.cum else 0.0
+
+    def next_maneuver(self, along):
+        for m in self.maneuvers:
+            if m["at"] > along + 1.0:
+                return m
+        return None
+
+    def street_at(self, along):
+        """Name of the road at `along` metres (the step it lies on)."""
+        acc = 0.0
+        for leg in self.legs:
+            for st in leg.steps:
+                acc += st.length
+                if acc >= along:
+                    return st.name
+        return ""
+
+
+def format_distance(m):
+    """The unit's distance style: metres in steps below 1 km, then km."""
+    if m < 1000:
+        step = 10 if m < 300 else 50
+        return "%d m" % (int(round(m / step)) * step)
+    km = m / 1000.0
+    return ("%.1f km" % km) if km < 10 else ("%d km" % round(km))
+
+
+def format_duration(s):
+    s = int(round(s / 60.0))
+    return "%d:%02d h" % (s // 60, s % 60)

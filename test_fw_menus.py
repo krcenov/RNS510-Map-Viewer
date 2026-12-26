@@ -138,20 +138,21 @@ def check_layout(t):
 
 def check_centre_point(t):
     app = t.app
-    assert fwm.centre_point(app, fwm.MAP_SCREEN) == (400, 330)
+    # Menu_MAP_MAINRules: y 240 north up, 330 heading up
+    assert fwm.centre_point(app, fwm.MAP_SCREEN) == (400, 240)
     assert fwm.centre_point(app, fwm.MAP_GPS_SCREEN) == (400, 265)
     app.hmi_car_centre()
     t.settle()
     pos = t.unit_xy(app.center_lon, app.center_lat)
-    assert near(pos, (400, 330)), "current position at %r, expected the CenterPoint (400, 330)" % (pos,)
+    assert near(pos, (400, 240)), "current position at %r, expected the CenterPoint (400, 240)" % (pos,)
     app.on_knob_zoom(1)
     t.settle()
-    assert near(t.unit_xy(app.center_lon, app.center_lat), (400, 330)), "knob zoom must keep the position"
+    assert near(t.unit_xy(app.center_lon, app.center_lat), (400, 240)), "knob zoom must keep the position"
     app.on_knob_zoom(-1)
     t.settle()
     vc = app.hmi_view_center()
     assert abs(vc[0] - app.center_lon) < 1e-9 and abs(vc[1] - app.center_lat) < 1e-9
-    log("centre point: position at (400, 330) after car centre and zoom; view centre = position -- OK")
+    log("centre point: position at (400, 240) after car centre and zoom; view centre = position -- OK")
 
 
 def check_map_bar(t):
@@ -169,7 +170,7 @@ def check_map_bar(t):
     assert car_centre_shown(), "car-centre button shows once the map is moved"
     app.hmi_car_centre()
     assert not car_centre_shown(), "car-centre button hides on the centre point"
-    assert near(t.unit_xy(app.center_lon, app.center_lat), (400, 330))
+    assert near(t.unit_xy(app.center_lon, app.center_lat), (400, 240))
     log("map bar: open with the map; car-centre button only while moved -- OK")
 
 
@@ -604,7 +605,7 @@ def check_driving(t):
     assert app.car_speed > 15, app.car_speed
     stop()
     assert app.center_lat > lat0 + 1e-5 and abs(app.center_lon - lon0) < 1e-6, (app.center_lat, lat0)
-    assert near(t.unit_xy(app.center_lon, app.center_lat), (400, 330)), "the map follows the car"
+    assert near(t.unit_xy(app.center_lon, app.center_lat), (400, 240)), "the map follows the car"
     car = app.canvas._car
     assert car is not None and abs(car[2]) < 1e-6, car
     # steer right: heading changes, the arrow turns with it (north up)
@@ -645,6 +646,130 @@ def check_driving(t):
         "compass; arrival ends guidance -- OK")
 
 
+def check_route(t):
+    """Route calculation, guidance displays, route lists, split screen."""
+    import rns510_route as rr
+    app = t.app
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+    dest = hmi.HmiState.entry("NDK", 23.3190, 42.6855)
+    app.hmi_go_to_destination(dest, ask=False)
+    app.wait_route()
+    t.settle()
+    r = app.route
+    assert r is not None and 1000 < r.length < 6000, r and r.length
+    assert r.maneuvers and r.maneuvers[-1]["pictogram"] == "Arrived", r.maneuvers[-3:]
+    names = fwm._guidance(app)["names"]
+    for m in r.maneuvers:
+        assert m["pictogram"] in names, m
+    info = app.guidance_info()
+    assert info["pictogram"] in names and info["dest"] == "NDK", info
+    # the route line is drawn
+    key = viewer._hex_to_rgb01(viewer.ROUTE_COLOR)
+    assert any(k[:3] == key for k in app.canvas._render_data["lines"]), "route line drawn"
+    # guidance canvas and the cluster with its screen mask
+    img = fwm.guidance_canvas(app, info)
+    assert img.size == (400, 309) and img.getbbox()
+    app._cluster_update(force=True)
+    assert app._cluster_win is not None and app._cluster_img.size[0] == 900
+    # Route push-up lists
+    lst = fwm.maneuver_list(app)
+    t.settle()
+    assert lst.screen == "Menu_NAV_ROUTE_MANEUVERLIST_LIST" and len(lst.lists["List_1"]["rows"]) == len(
+        [m for m in r.maneuvers if m["at"] >= app.route_along()])
+    lst.handlers["List_1"](0)
+    t.settle(5)
+    assert t.top().screen == "Menu_NAV_ROUTE_MANEUVERLIST_DETAIL", t.top().screen
+    app.hmi_close_all()
+    rl = fwm.route_list(app)
+    t.settle()
+    assert rl.lists["List_1"]["rows"][-1].endswith("NDK"), rl.lists["List_1"]["rows"][-3:]
+    app.hmi_close_all()
+    # a stopover: two legs; the tour plan shows time and distance
+    app.hmi_add_stopover(hmi.HmiState.entry("STOP", 23.3300, 42.6900))
+    app.wait_route()
+    assert len(app.route.legs) == 2 and len(app.route.leg_end) == 2
+    det = fwm.tour_detail(app, 1)
+    t.settle()
+    assert "STOP" in det.texts["Text_2"] and "Distance" in det.texts["Text_2"], det.texts["Text_2"]
+    app.hmi_close_all()
+    # off the route: the arrow towards the next stop, then a new route
+    app._route_off_since = time.time() - 10
+    assert app.guidance_info()["pictogram"].startswith("Destination-")
+    # split screen: the panel on the left, the car at x 600
+    app.hmi.settings["split_screen"] = True
+    app._map_bar_hidden = False
+    end = time.time() + 5
+    while app._split_screen is None and time.time() < end:
+        t.settle(10)
+    assert app._split_screen is not None and fwm.centre_point(app, fwm.MAP_SCREEN) == (600, 240)
+    t.press(app._split_screen.ov, "Close_Button_1")
+    assert not app.hmi.settings["split_screen"] and app._split_screen is None
+    assert fwm.centre_point(app, fwm.MAP_SCREEN) == (400, 240)
+    app.hmi_stop_guidance()
+    assert app.route is None
+    app.hmi.destination, app.hmi.stopovers = None, []
+    app.hmi_car_centre()
+    t.settle()
+    log("route: %s / %d manoeuvres, firmware pictograms, route line, cluster, manoeuvre and route lists, "
+        "tour times, off-route arrow, split screen at x 600 -- OK" % (rr.format_distance(r.length), len(r.maneuvers)))
+
+
+def check_tours(t):
+    """Save tour (speller), Load tour list / details / Select, tour memory."""
+    app = t.app
+    app.hmi_close_all()
+    lon, lat = SOFIA
+    app.hmi.tours = []
+    app.hmi_go_to_destination(hmi.HmiState.entry("T DEST", lon + 0.01, lat), ask=False)
+    app.hmi_add_stopover(hmi.HmiState.entry("T STOP", lon + 0.005, lat))
+    app.wait_route()
+    sp = fwm.save_tour(app)
+    t.settle()
+    assert sp.screen if isinstance(sp.screen, str) else True
+    sp.typed[0] = "MY TOUR"
+    ok = next(n for n in sp.handlers if n.startswith("Key_") and
+              fwm._keyboard(app, "Free_Upper_Latin")[int(n[4:])]["template"] == "ButtonOK")
+    sp.handlers[ok]()
+    t.settle(5)
+    assert t.screens()[-1] == "Overlay_PO_NAV_TOUR_SAVED_SUCCESS", t.screens()
+    assert [x["name"] for x in app.hmi.tours] == ["MY TOUR"] and app.hmi.tour_name == "MY TOUR"
+    assert [e["name"] for e in app.hmi.tours[0]["entries"]] == ["T STOP", "T DEST"]
+    app.hmi_close_all()
+    p = fwm.nav_main(app)
+    t.settle()
+    assert "MY TOUR" in p.texts["Text_2"], p.texts["Text_2"]
+    # a new destination ends the tour; loading it brings it back
+    app.hmi_go_to_destination(hmi.HmiState.entry("OTHER", lon - 0.01, lat), ask=False)
+    app.wait_route()
+    assert app.hmi.stopovers == [] and app.hmi.tour_name is None
+    lst = fwm.load_tour_list(app)
+    t.settle()
+    assert lst.lists["List_1"]["rows"] == ["MY TOUR"]
+    lst.handlers["List_1"](0)
+    t.settle(5)
+    det = t.top()
+    assert det.screen == "Menu_NAV_LOAD_TOUR_DETAIL" and "T STOP" in det.texts["Text_2"], det.texts
+    t.press(det, "Button_Select_1")
+    app.wait_route()
+    assert [e["name"] for e in app.hmi.tour()] == ["T STOP", "T DEST"] and app.hmi.guidance
+    assert app.route is not None and len(app.route.legs) == 2
+    # tour memory: count, delete all (confirmed)
+    mem = fwm.tour_memory(app)
+    t.settle()
+    assert "1" in mem.texts["Text_1"], mem.texts
+    t.press(mem, "Button_2_1")
+    assert t.screens()[-1] == "Overlay_PO_NAV_DEL_TOUR_MEM_CONFIRM"
+    t.press(t.top(), "Button1_1")
+    assert app.hmi.tours == []
+    app.hmi_stop_guidance()
+    app.hmi.destination, app.hmi.stopovers = None, []
+    app.hmi_close_all()
+    log("tours: Save tour (name speller, 'Tour saved.'), tour name in NAV, Load tour list / details / Select, "
+        "tour memory delete all -- OK")
+
+
 def main():
     if not os.path.exists(fwm.DEFAULT_FIRMWARE) or not os.path.exists(ISO_PATH):
         print("SKIPPED: needs %s and %s" % (fwm.DEFAULT_FIRMWARE, ISO_PATH))
@@ -665,6 +790,8 @@ def main():
     check_nav_screens(t)
     check_joystick(t)
     check_driving(t)
+    check_route(t)
+    check_tours(t)
     t.root.destroy()
     log("ALL FIRMWARE MENU TESTS PASSED")
 
