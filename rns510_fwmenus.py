@@ -721,7 +721,7 @@ def hmi_results(app, idx, dist, pids):
         i = int(idx[k])
         cat = c["partitions"].get(int(c["partition_id"][i]), {}).get("category_name") or ""
         out.append({"name": c["name"][i] or cat or "POI", "lon": float(c["lon"][i]), "lat": float(c["lat"][i]),
-                    "dist_km": float(dist[k]), "category": cat})
+                    "dist_km": float(dist[k]), "category": cat, "partition_id": int(c["partition_id"][i])})
     return out
 
 
@@ -755,8 +755,8 @@ def poi_detail(app, results, k):
     def show():
         r = results[cur[0]]
         app.hmi_poi_selected = r
-        app.hmi_close_all()
-        app.hmi_show_on_map(r["lon"], r["lat"])
+        ov = preview_map(app, "Menu_NAV_SELECT_POIDEST_MAP", r, r["name"], r.get("partition_id"))
+        ov._on_destroy.append(lambda: setattr(app, "hmi_poi_selected", None))
 
     def save():
         app.hmi.add_to_memory(entry())
@@ -766,6 +766,42 @@ def poi_detail(app, results, k):
         "OKBtn_1": lambda: app.hmi_go_to_destination(entry())},
         texts=texts(), states={"CallBtn_1": "disabled"})
     return p
+
+
+def preview_map(app, screen, entry, title, poi_partition=None):
+    """Menu_NAV_SELECT_<POIDEST|DESTMEM|LASTDEST>_MAP: `entry` on the live
+    map at the screen's own centre point (387, 225), with overview, centre
+    on the object, zoom +/- and Details (back). The screens underneath are
+    hidden meanwhile and come back when it closes."""
+    tree = app.hmi_fw.screens[screen]
+    app.hmi_hide_screens_temporarily()
+    prev_focus = getattr(app, "map_focus_screen", MAP_SCREEN)
+    app.set_map_focus(screen)
+    app.hmi_show_on_map(entry["lon"], entry["lat"])
+
+    def title_icon(cw, ch):
+        # The POI screen's Icon_1 (34x39 in the title): the category icon.
+        node = hfw.find_node(tree, "Icon_1")
+        img = app._get_poi_icon(poi_partition) if (node and poi_partition is not None) else None
+        if img is None:
+            return []
+        sx, sy = cw / 800.0, ch / 480.0
+        x, y, w, h = node["Bounds"]
+        sw, sh = max(1, int(round(w * sx))), max(1, int(round(h * sy)))
+        return [(img.convert("RGBA").resize((sw, sh), Image.LANCZOS), int(round(x * sx)), int(round(y * sy)), sw, sh)]
+    texts = {}
+    lab = _label_of(tree, "Title_2")
+    if lab:
+        texts[lab] = title
+    ov = FwOverlay(app, screen, [(0, 0, 800, 75), (10, 75, 100, 160), (10, 315, 100, 160), (690, 395, 100, 80)],
+                   handlers={"ZoomPlus_Button_1": lambda: app.on_knob_zoom(1),
+                             "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
+                             "RocketZoom_Button_1": app.hmi_overview,
+                             "BT_Auto_Zoom_1": lambda: app.hmi_show_on_map(entry["lon"], entry["lat"]),
+                             "BT_Show_Details_1": lambda: ov.destroy()},
+                   texts=texts, extra=title_icon)
+    ov._on_destroy = [lambda: (app.set_map_focus(prev_focus), app.hmi_restore_screens())]
+    return ov
 
 
 def cross_list(app, street, crossings, on_pick):
