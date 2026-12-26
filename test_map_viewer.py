@@ -1669,10 +1669,11 @@ def main():
     captured_labels = {"entries": [], "shields": []}
     _orig_build_label_texture = viewer.App._build_label_texture
 
-    def _patched_build_label_texture(self, w, h, entries, shields=()):
+    def _patched_build_label_texture(self, w, h, entries, shields=(), oneway=()):
         captured_labels["entries"] = list(entries)
         captured_labels["shields"] = list(shields)
-        return _orig_build_label_texture(self, w, h, entries, shields)
+        captured_labels["oneway"] = list(oneway)
+        return _orig_build_label_texture(self, w, h, entries, shields, oneway)
 
     viewer.App._build_label_texture = _patched_build_label_texture
     try:
@@ -1703,7 +1704,10 @@ def main():
         app._on_palette_changed()
         assert viewer.BG_COLOR == "#f1e9d2" and viewer.ARTERIAL_OUTLINE_COLOR is None
         app.real_zoom_var.set(False)
-        log("Defaults: Day palette + real zoom layers; switched to Custom + all layers for the checks below -- PASSED")
+        assert app.show_oneway_var.get() is True, "one-way arrows are on by default"
+        app.show_oneway_var.set(False)
+        log("Defaults: Day palette + real zoom layers + one-way arrows; switched to Custom + all layers, "
+            "no arrows, for the checks below -- PASSED")
 
         # "Hide decode garbage" checkbox REMOVAL check (later session, user
         # request: "remove the hide decode garbage mechanism, i keep it

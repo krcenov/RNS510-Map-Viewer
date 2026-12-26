@@ -388,6 +388,20 @@ def check_il_entries():
     print('il entries: OK (vnodeID -> mp0 junction)')
 
 
+def check_maplabel_styles():
+    """Road-number badge styles from the head unit's maplabel.cfg
+    (research/maplabel_styles.py): German Autobahn = number only in a blue
+    hexagon, unlisted countries fall back to "???", local roads (type 5)
+    get no badge there."""
+    import maplabel_styles as m
+    assert m.label_style('DEU', 2, 'A6') == ('rect_hexagon_ext', '6', '#f8f8f8', '#000000', '#2848b0')
+    assert m.label_style('DEU', 3, 'B96')[1:] == ('96', '#000000', '#000000', '#e0d810')
+    assert m.label_style('ITA', 2, 'A14')[0] == 'rect_hexagon_circ' and m.label_style('ITA', 2, 'A14')[4] == '#207020'
+    assert m.label_style('BGR', 1, 'E-80') == ('rect_frame', 'E-80', '#f8f8f8', '#f8f8ff', '#207020')
+    assert m.label_style('BGR', 5, '1') is None
+    print(f'maplabel styles: OK ({len(m.STYLES)} country/type entries)')
+
+
 def check_map(path, catalog_offset=None, samples=10):
     cat = pr.read_catalog(path, catalog_offset)
     print(f'{path}: {cat["num_tiles"]} tiles, catalog @ {cat["table_offset"]:#x}')
@@ -428,6 +442,7 @@ def main(argv=None):
     check_iof_records()
     check_il_entries()
     check_node_rank()
+    check_maplabel_styles()
     if args.map:
         check_map(args.map, args.catalog_offset, args.samples)
     return 0

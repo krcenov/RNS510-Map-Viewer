@@ -365,6 +365,7 @@ import si_reader as sir
 import feature_reader as fear
 import tmc_reader as tmcr
 import il_reader as ilr
+import maplabel_styles as mls
 import flat_compressed_reader as fcr
 import iof_reader as iofr
 import poi_db_reader as poidb
@@ -970,14 +971,8 @@ ROAD_LABEL_COLOR = "#3a2f18"
 SHIELD_BG_COLOR = (248, 247, 243, 235)
 SHIELD_BORDER_COLOR = (40, 50, 65, 255)
 SHIELD_TEXT_COLOR = (20, 24, 32, 255)
-# eeuz.fea road-number labels DO carry a confirmed route class
-# (feature_reader.ROUTE_CLASSES): E-roads get the green European badge,
-# motorways a blue one; other classes keep the plain badge above.
-# {route class: (background, border, text)}.
-ROUTE_SHIELD_STYLES = {
-    1: ((22, 128, 61, 240), (255, 255, 255, 255), (255, 255, 255, 255)),
-    2: ((38, 86, 170, 240), (255, 255, 255, 255), (255, 255, 255, 255)),
-}
+# Road-number badges otherwise use the head unit's own per-country styles
+# (research/maplabel_styles.py, from maplabel.cfg) -- see App._draw_badge().
 # Road-number labels from eeuz.fea, best first: by route class (E-road,
 # motorway, ...), then importance group. Shown on top of eeu.rd's shields.
 MAX_FEA_SHIELDS = 30
@@ -1042,6 +1037,16 @@ PALETTES = {
         "#303030", "#181800", "#282828", "#303050", "#282848", "#283010", "#586464",
         ("#f0f0f0", "#f0f0f0", "#a59cff"), "#908080"),
 }
+# One-way arrows (firmware OneWaySymbols/Outlinecolor, Innercolor).
+ONEWAY_OUTLINE_COLOR = "#2048a8"
+ONEWAY_INNER_COLOR = "#ffffff"
+PALETTES["Day"].update(ONEWAY_OUTLINE_COLOR="#2048a8", ONEWAY_INNER_COLOR="#ffffff")
+PALETTES["Night"].update(ONEWAY_OUTLINE_COLOR="#1840a0", ONEWAY_INNER_COLOR="#ffffff")
+# One-way arrows are drawn at map scales up to this (the mp0 steps; the
+# firmware's own OneWaySymbols/MaxScale value is not on disc).
+ONEWAY_MAX_SCALE = 20_000
+ONEWAY_SPACING_PX = 70.0
+ONEWAY_SIZE_PX = 6.0   # half the symbol's side
 PALETTES["Custom"] = {k: (dict(v) if isinstance(v, dict) else v)
                       for k, v in ((k, globals()[k]) for k in PALETTES["Day"])}
 PALETTE_NAMES = ("Day", "Night", "Custom")
@@ -3512,6 +3517,24 @@ class MapData:
                             lines.append(pts)
             return lines
 
+    def country_iso3(self, index):
+        """ISO alpha-3 code of eeu.ctr country `index` (road-number label
+        styles are per country); eeu.ctr is read on first use. "???" if
+        unknown."""
+        if not self.countries and self.iso_path:
+            try:
+                iso = riso.open_tolerant(self.iso_path)
+                try:
+                    ctr_path = riso.open_file_ref(iso, CTR_ISO_PATH, self.iso_path)
+                finally:
+                    iso.close()
+                self.countries = ctrr.load_countries(ctr_path)
+            except Exception:
+                return "???"
+        if 0 <= index < len(self.countries):
+            return self.countries[index].iso3 or "???"
+        return "???"
+
     def _mp0_graph(self):
         """Shared tmc_reader.RoadGraph over eeuz.mp0 (node tables of decoded
         tiles, cached), or None until mp0's directory and tile boxes are
@@ -5501,6 +5524,10 @@ class App:
         # every checked layer at every zoom (the earlier checkbox-only mode).
         self.real_zoom_var = tk.BooleanVar(value=True)
 
+        # "One-way arrows" checkbox: chevrons along roads that eeu.si lets
+        # be driven in one direction only, at the detailed zoom steps.
+        self.show_oneway_var = tk.BooleanVar(value=True)
+
         # Last-opened-ISO path (this session), read once at startup from
         # VIEWER_CONFIG_PATH -- see that constant's own comment. None if
         # nothing's been opened yet (or the config file is missing/corrupt).
@@ -5852,6 +5879,16 @@ class App:
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
             font=("Segoe UI", 9), highlightthickness=0)
         self.real_zoom_cb.pack(side="left", padx=(10, 0))
+
+        # ---- "One-way arrows" checkbox ---- see show_oneway_var.
+        self._status_divider(data_row)
+        self.show_oneway_cb = tk.Checkbutton(
+            data_row, text="One-way arrows", variable=self.show_oneway_var,
+            onvalue=True, offvalue=False, command=self._on_show_turn_bans_changed,
+            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
+            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
+            font=("Segoe UI", 9), highlightthickness=0)
+        self.show_oneway_cb.pack(side="left", padx=(10, 0))
 
         # ---- "Palette" dropdown ---- see palette_var.
         self._status_divider(data_row)
@@ -7158,6 +7195,72 @@ class App:
             self._gl_font_cache[key] = font
         return font
 
+    def _oneway_symbols(self, w, h):
+        """One-way symbol positions [(x, y, ux, uy)] in no-pan canvas space:
+        every ONEWAY_SPACING_PX along roads that eeu.si lets be driven in
+        exactly one direction (points run left node -> right node, so
+        left->right means point order); (ux, uy) is the unit vector of the
+        legal direction. Drawn by _draw_oneway_symbol()."""
+        out = []
+        if not self.show_oneway_var.get() or self.data is None:
+            return out
+        if self._scale_denominator(w, h) > ONEWAY_MAX_SCALE * 1.2:
+            return out
+        drv = self.data.si_drivable_arrays()
+        if drv is None:
+            return out
+        l2r, r2l = drv
+        nsi = len(l2r)
+        step = ONEWAY_SPACING_PX
+        for tile in _tiles_of(self.features) or ():
+            si = tile.seginfo
+            ok = (si >= 0) & (si < nsi)
+            if not ok.any():
+                continue
+            sic = np.where(ok, si, 0)
+            fwd, bwd = l2r[sic] & ok, r2l[sic] & ok
+            oneway = np.flatnonzero(fwd != bwd)
+            if not len(oneway):
+                continue
+            xs, ys = self._to_canvas_nopan_vec(tile.xy[:, 0], tile.xy[:, 1])
+            for i in oneway.tolist():
+                a, b = int(tile.starts[i]), int(tile.starts[i + 1])
+                px, py = xs[a:b], ys[a:b]
+                if len(px) < 2 or px.max() < 0 or py.max() < 0 or px.min() > w or py.min() > h:
+                    continue
+                if not fwd[i]:
+                    px, py = px[::-1], py[::-1]
+                dx, dy = np.diff(px), np.diff(py)
+                seglen = np.hypot(dx, dy)
+                total = float(seglen.sum())
+                if total < step * 0.5:
+                    continue
+                cum = np.concatenate(([0.0], np.cumsum(seglen)))
+                for t in np.arange(step / 2, total, step):
+                    k = min(int(np.searchsorted(cum, t, side="right")) - 1, len(seglen) - 1)
+                    if seglen[k] == 0:
+                        continue
+                    f = (t - cum[k]) / seglen[k]
+                    x, y = px[k] + dx[k] * f, py[k] + dy[k] * f
+                    if 0 <= x <= w and 0 <= y <= h:
+                        out.append((x, y, dx[k] / seglen[k], dy[k] / seglen[k]))
+        return out
+
+    @staticmethod
+    def _draw_oneway_symbol(draw, x, y, ux, uy):
+        """The head unit's one-way symbol: a square in ONEWAY_OUTLINE_COLOR,
+        turned along the road, with a white arrow pointing the legal way."""
+        s = ONEWAY_SIZE_PX
+        nx, ny = -uy, ux
+
+        def pt(a, b):   # a along the road, b across it, in units of s
+            return (x + (ux * a + nx * b) * s, y + (uy * a + ny * b) * s)
+
+        draw.polygon([pt(-1, -1), pt(1, -1), pt(1, 1), pt(-1, 1)],
+                     fill=ONEWAY_OUTLINE_COLOR, outline=ONEWAY_INNER_COLOR)
+        draw.polygon([pt(-0.75, -0.22), pt(0.1, -0.22), pt(0.1, -0.6), pt(0.8, 0),
+                      pt(0.1, 0.6), pt(0.1, 0.22), pt(-0.75, 0.22)], fill=ONEWAY_INNER_COLOR)
+
     def _scale_denominator(self, w, h):
         """The current view as a map scale 1:n (n = metres the smaller canvas
         dimension spans / the real screen's height)."""
@@ -7236,16 +7339,52 @@ class App:
             info = fear.route_label_info(f)
             if info is None or not f.names:
                 continue
-            cls, group, _ = info
+            cls, group, country = info
             code = f.names[0][1]
+            # The head unit's own badge for this country and road-number
+            # class (maplabel.cfg); None = it shows no badge for it.
+            style = mls.label_style(self.data.country_iso3(country), cls, code)
+            if style is None:
+                continue
             xs, ys = self._to_canvas_nopan_vec(f.lon, f.lat)
             for x, y in zip(xs.tolist(), ys.tolist()):
                 if 10 <= x <= w - 10 and 10 <= y <= h - 10:
-                    out.append(((cls, -group, len(out)), code, x, y, cls))
+                    out.append(((cls, -group, len(out)), code, x, y, style))
         out.sort(key=lambda c: c[0])
         return out
 
-    def _build_label_texture(self, w, h, entries, shields=()):
+    @staticmethod
+    def _draw_badge(draw, shape, x, y, text, fg, border, bg, font):
+        """One road-number badge centred on (x, y), in a maplabel.cfg shape:
+        rect, rect_frame, rect_roundframe, rect_hexagon* (elongated
+        hexagon), style_round_half (pill), shield, pentagon, rhombus;
+        anything else (US bitmap shields) as rect_frame."""
+        tw = draw.textlength(text, font=font)
+        pad_x, half_h = 4, 8
+        x0, x1 = x - tw / 2 - pad_x, x + tw / 2 + pad_x
+        y0, y1 = y - half_h, y + half_h
+        if shape.startswith("rect_hexagon"):
+            cut = half_h * 0.8
+            pts = [(x0, y), (x0 + cut, y0), (x1 - cut, y0), (x1, y), (x1 - cut, y1), (x0 + cut, y1)]
+            pts = [(px - cut / 2, py) if px < x else (px + cut / 2, py) for px, py in pts]
+            draw.polygon(pts, fill=bg, outline=border)
+        elif shape == "rect_roundframe":
+            draw.rounded_rectangle((x0, y0, x1, y1), radius=4, fill=bg, outline=border, width=1)
+        elif shape == "style_round_half":
+            draw.rounded_rectangle((x0 - 2, y0, x1 + 2, y1), radius=half_h, fill=bg, outline=border, width=1)
+        elif shape == "rect":
+            draw.rectangle((x0, y0, x1, y1), fill=bg)
+        elif shape == "shield":
+            draw.rounded_rectangle((x0, y0, x1, y1 + 2), radius=5, fill=bg, outline=border, width=2)
+        elif shape == "pentagon":
+            draw.polygon([(x0, y0), (x1, y0), (x1, y1 - 4), (x, y1 + 3), (x0, y1 - 4)], fill=bg, outline=border)
+        elif shape == "rhombus":
+            draw.polygon([(x0 - 4, y), (x, y0 - 3), (x1 + 4, y), (x, y1 + 3)], fill=bg, outline=border)
+        else:
+            draw.rectangle((x0, y0, x1, y1), fill=bg, outline=border, width=1)
+        draw.text((x, y), text, fill=fg, font=font, anchor="mm")
+
+    def _build_label_texture(self, w, h, entries, shields=(), oneway=()):
         """Render every text label this redraw needs (road/city/POI names,
         picked-point numbers) onto ONE transparent RGBA image, for upload
         as a single GL texture alpha-blended over the GPU-drawn geometry
@@ -7271,24 +7410,26 @@ class App:
 
         Returns None if there's nothing to draw (common case: zoomed out
         past where any label qualifies)."""
-        if not entries and not shields:
+        if not entries and not shields and not oneway:
             return None
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
+        # `oneway`: [(x, y, ux, uy)] one-way symbols, under every label.
+        for x, y, ux, uy in oneway:
+            self._draw_oneway_symbol(draw, x, y, ux, uy)
         if shields:
             shield_font = self._gl_font(8, bold=True)
             for shield in shields:
-                # (x, y, text) or (x, y, text, route_class) -- see
-                # ROUTE_SHIELD_STYLES.
+                # (x, y, text) or (x, y, text, style) with `style` from
+                # maplabel_styles.label_style(): (shape, shown text, text,
+                # border and background colours).
                 x, y, text = shield[:3]
-                bg, border, fg = ROUTE_SHIELD_STYLES.get(
-                    shield[3] if len(shield) > 3 else None,
-                    (SHIELD_BG_COLOR, SHIELD_BORDER_COLOR, SHIELD_TEXT_COLOR))
-                tw = draw.textlength(text, font=shield_font)
-                pad_x, pad_y = 4, 3
-                box = (x - tw / 2 - pad_x, y - pad_y - 6, x + tw / 2 + pad_x, y + pad_y + 6)
-                draw.rounded_rectangle(box, radius=3, fill=bg, outline=border, width=1)
-                draw.text((x, y), text, fill=fg, font=shield_font, anchor="mm")
+                style = shield[3] if len(shield) > 3 else None
+                if style:
+                    shape, text, fg, border, bg = style
+                else:
+                    shape, fg, border, bg = "rect_roundframe", SHIELD_TEXT_COLOR, SHIELD_BORDER_COLOR, SHIELD_BG_COLOR
+                self._draw_badge(draw, shape, x, y, text, fg, border, bg, shield_font)
         for x, y, text, fill_hex, font, anchor in entries:
             draw.text((x, y), text, fill=fill_hex, font=font, anchor=anchor)
         return img
@@ -8421,7 +8562,7 @@ class App:
                     if not shield_far_enough(code, mx, my):
                         continue
                     shield_placed.append((code, mx, my))
-                    shields.append((mx, my, code))
+                    shields.append((mx, my, code, mls.label_style("???", 2, code)))
 
         # Road-number labels from eeuz.fea (type 195): every point is a
         # candidate position. Best class first; one per name within
@@ -8432,7 +8573,7 @@ class App:
         except Exception:
             fea_cands = []
         fea_added = 0
-        for _, code, sx, sy, cls in fea_cands:
+        for _, code, sx, sy, style in fea_cands:
             if fea_added >= MAX_FEA_SHIELDS:
                 break
             clash = False
@@ -8443,7 +8584,7 @@ class App:
                     break
             if clash:
                 continue
-            shields.append((sx, sy, code, cls))
+            shields.append((sx, sy, code, style))
             fea_added += 1
 
         # POI name labels (README §10 "v19 -> v20"/"v20 -> v21") -- only up
@@ -8512,6 +8653,13 @@ class App:
                 label_entries.append((ax, ay, name, color, self._gl_font(8), "mm"))
                 placed.append((name, ax, ay))
                 area_drawn += 1
+
+        # One-way symbols over the roads (detailed zoom steps only), drawn
+        # into the label texture.
+        try:
+            oneway_symbols = self._oneway_symbols(w, h)
+        except Exception:
+            oneway_symbols = []
 
         # Highlighted TMC location (tmc_highlight): a wide bright line over
         # the roads, added last so it draws on top of them.
@@ -8638,7 +8786,7 @@ class App:
         # aren't reference-counted/GC'd the way a Tkinter PhotoImage is,
         # so the old one must be explicitly freed or every redraw leaks
         # one GL texture object.
-        label_img = self._build_label_texture(w, h, label_entries, shields)
+        label_img = self._build_label_texture(w, h, label_entries, shields, oneway_symbols)
         old_tex = self._label_tex_id
         new_tex = gl_texture_from_rgba_image(label_img) if label_img is not None else None
         if old_tex is not None:
