@@ -4953,9 +4953,13 @@ class App:
         # graph to compute degree from in the first place). See _redraw().
         self.show_junctions_var = tk.BooleanVar(value=False)
 
-        # "Speed limits" checkbox: color connected roads by their ADAS speed
-        # limit (parcel `adas` section, mp0 only) instead of by road tier.
-        # Unchecked by default; toggling is a plain redraw.
+        # "Speed limit colours" checkbox (a developer view, not on the unit):
+        # color connected roads by their ADAS speed limit (parcel `adas`
+        # section, mp0 only) instead of by road tier. Unchecked by default;
+        # toggling is a plain redraw.
+        self.speed_colors_var = tk.BooleanVar(value=False)
+        # Setup Map "Show speed limitation": the firmware's speed-limit sign
+        # in the map bar.
         self.show_speed_limits_var = tk.BooleanVar(value=False)
 
         # "Turn restrictions" checkbox: dot every junction that has a banned
@@ -4971,9 +4975,10 @@ class App:
         # a traffic sign (TRAFFIC_SIGN_COLOR). Unchecked by default.
         self.show_traffic_signs_var = tk.BooleanVar(value=False)
 
-        # "Land & water" checkbox: the eeuz.fea background map (seas, lakes,
-        # rivers, forests, parks, built-up areas, borders, railways) under
-        # the roads, plus water/park/island names. Toggling is a plain redraw.
+        # Land & water: the eeuz.fea background map (seas, lakes, rivers,
+        # forests, parks, built-up areas, borders, railways) under the roads,
+        # plus water/park/island names. Map options "Topographic" -- the only
+        # control for it. On by default; toggling is a plain redraw.
         self.show_land_water_var = tk.BooleanVar(value=True)
 
         # Map palette: Day / Night, the head unit's own map colours from the
@@ -5242,15 +5247,15 @@ class App:
         tk.Label(data_row, text="Map data:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
                  font=("Segoe UI", 9)).pack(side="left", padx=(0, 0))
 
-        # ---- "Speed limits" checkbox + its color legend (shown only while
-        # checked) ---- see show_speed_limits_var's comment in __init__.
-        self.show_speed_limits_cb = tk.Checkbutton(
-            data_row, text="Speed limits", variable=self.show_speed_limits_var,
+        # ---- "Speed limit colours" checkbox + its color legend (shown only
+        # while checked) ---- see speed_colors_var's comment in __init__.
+        self.speed_colors_cb = tk.Checkbutton(
+            data_row, text="Speed limit colours", variable=self.speed_colors_var,
             onvalue=True, offvalue=False, command=self._on_show_speed_limits_changed,
             bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
             font=("Segoe UI", 9), highlightthickness=0)
-        self.show_speed_limits_cb.pack(side="left", padx=(10, 0))
+        self.speed_colors_cb.pack(side="left", padx=(10, 0))
         self.speed_legend = tk.Frame(data_row, bg=SEARCH_PANEL_BG)
         for _, color, label in SPEED_LIMIT_BANDS:
             tk.Label(self.speed_legend, text=label, bg=color, fg="#111111",
@@ -5289,16 +5294,6 @@ class App:
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
             font=("Segoe UI", 9), highlightthickness=0)
         self.show_traffic_signs_cb.pack(side="left", padx=(10, 0))
-
-        # ---- "Land & water" checkbox ---- see show_land_water_var.
-        self._status_divider(data_row)
-        self.show_land_water_cb = tk.Checkbutton(
-            data_row, text="Land & water", variable=self.show_land_water_var,
-            onvalue=True, offvalue=False, command=self._on_show_turn_bans_changed,
-            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
-            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
-            font=("Segoe UI", 9), highlightthickness=0)
-        self.show_land_water_cb.pack(side="left", padx=(10, 0))
 
         # ---- "Real zoom layers" checkbox ---- see real_zoom_var.
         self._status_divider(data_row)
@@ -5360,26 +5355,10 @@ class App:
             combo.pack(side="left")
             combo.bind("<<ComboboxSelected>>", lambda e: self.hmi_apply_skin())
 
-        # ---- "Show POIs" checkbox (README §10 "v19 -> v20") ----
-        # Real POIs (gas stations, hotels, restaurants, airports, ...)
-        # from EDB/POI/POI.DB3, made possible by this session's crack of
-        # its own Coordinate field (research/poi_db_reader.py). CHECKED
-        # by default, same as the road layers -- POI display is already
-        # self-limiting via each POI's own partition zoom threshold
-        # (MapData.pois_for_bbox()), so there's no dense-clutter risk at
-        # a normal zoomed-out view the other checkboxes exist to guard
-        # against. Purely a rendering-time filter (no background reload
-        # needed, unlike the layer/connected-roads checkboxes) -- toggling
-        # it just calls _redraw() directly.
+        # POIs on the map (EDB/POI/POI.DB3, zoom-limited by each category's
+        # own MapZoomLevel): Setup Map "Select map details" -- the only
+        # control for it. On by default; toggling is a plain redraw.
         self.show_pois_var = tk.BooleanVar(value=True)
-        self._status_divider(layers_row)
-        self.show_pois_cb = tk.Checkbutton(
-            layers_row, text="Show POIs", variable=self.show_pois_var,
-            onvalue=True, offvalue=False, command=lambda: self._redraw(),
-            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
-            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
-            font=("Segoe UI", 9), highlightthickness=0)
-        self.show_pois_cb.pack(side="left", padx=(10, 0))
 
         # ---- "Show Sirius POIs" checkbox ----
         # A separate, optional data source (MapData.load_sirius_data()) --
@@ -8433,7 +8412,7 @@ class App:
         main thread only."""
         return (self.connected_roads_var.get(), self.show_junctions_var.get(),
                 self.data is not None and self.data.si_records is not None,
-                self.show_speed_limits_var.get(), self.show_turn_bans_var.get(),
+                self.speed_colors_var.get(), self.show_turn_bans_var.get(),
                 self.show_signposts_var.get(), self.show_traffic_signs_var.get(),
                 CURRENT_PALETTE, PALETTE_REV)
 
@@ -10534,10 +10513,10 @@ class App:
         self._redraw()
 
     def _on_show_speed_limits_changed(self):
-        """Checkbutton command for "Speed limits": show/hide the legend and
-        redraw (the limits are already decoded with every tile)."""
-        if self.show_speed_limits_var.get():
-            self.speed_legend.pack(side="left", padx=(4, 0), after=self.show_speed_limits_cb)
+        """Checkbutton command for "Speed limit colours": show/hide the legend
+        and redraw (the limits are already decoded with every tile)."""
+        if self.speed_colors_var.get():
+            self.speed_legend.pack(side="left", padx=(4, 0), after=self.speed_colors_cb)
         else:
             self.speed_legend.pack_forget()
         if self.data is None or self.center_lon is None:

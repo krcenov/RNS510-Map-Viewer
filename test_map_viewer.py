@@ -1755,6 +1755,11 @@ def main(shared=None):
                        and tuple(w.cget("values")) != tuple(viewer.fwm.SKIN_NAMES)]
         assert not combo_texts, "a layer dropdown/Combobox is still present in the UI: %s" % combo_texts
         assert not hasattr(app, "palette_combo"), "no Palette dropdown: Day / Night is the firmware's Setup"
+        assert not hasattr(app, "show_pois_cb") and not hasattr(app, "show_land_water_cb"), \
+            "no side-panel POI / Land & water checkboxes: Setup 'Select map details' and Map options " \
+            "'Topographic' are the only controls"
+        assert app.speed_colors_var is not app.show_speed_limits_var, \
+            "the speed-limit colour overlay (developer view) is separate from Setup 'Show speed limitation'"
         assert not hasattr(app, "layer_var"), "App must not keep a user-facing layer selection variable"
         log("Confirmed: no layer dropdown/Combobox anywhere in the widget tree")
 
