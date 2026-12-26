@@ -1142,7 +1142,7 @@ def centre_point(app, screen):
     point of the 800x480 screen the map is centred on. Menu_MAP_MAIN's
     depends on the orientation and the split screen (see above)."""
     if screen == MAP_SCREEN:
-        north = app.hmi.settings.get("north_up", True)
+        north = app.hmi.settings.get("north_up", True) and not app.hmi.settings.get("view_3d")
         x = MAP_MAIN_X_SPLIT_LEFT if split_screen_on(app) else MAP_MAIN_X_FULL
         return x, (MAP_MAIN_Y_NORTH_UP if north else MAP_MAIN_Y_HEADING_UP)
     stack = [app.hmi_fw.screens[screen]]
@@ -1324,7 +1324,8 @@ class MapBar:
                 c["Image"] = c["Image"] - (0 if app.hmi.settings.get("auto_zoom") else 1)
         view = by_event("ControlBar_View")
         icon = next((c for c in view.get("children", []) if c.get("name", "").startswith("Icon")), None)
-        view2d = hfw.find_node(app.hmi_fw.screens["Menu_MAP_POSITIONMAP_OPT"], "Button_4") or {}
+        view2d = hfw.find_node(app.hmi_fw.screens["Menu_MAP_POSITIONMAP_OPT"],
+                               "Button_3" if app.hmi.settings.get("view_3d") else "Button_4") or {}
         img2d = next((c.get("Image") for c in view2d.get("children", []) if "Image" in c), None)
         if icon is not None and isinstance(img2d, int):
             icon["Image"] = img2d
@@ -1341,6 +1342,7 @@ class MapBar:
         # GuidanceSingle_1 or GuidanceTour_1 (flag icon and "distance /
         # arrival" text).
         self.variant = nav_variant(app)
+        self.view3d = bool(app.hmi.settings.get("view_3d"))
         nav = hfw.find_node(navc, self.variant) or hfw.find_node(navc, "NoGuidance_1") or {}
         nav_btn = next((n for n in hfw._buttons(nav) if n != self.variant), None)
         self.nav_label = None
@@ -1416,7 +1418,8 @@ class MapBar:
         return out
 
     def _tick(self):
-        if self.bar.winfo_exists() and nav_variant(self.app) != self.variant:
+        if self.bar.winfo_exists() and (nav_variant(self.app) != self.variant
+                                        or bool(self.app.hmi.settings.get("view_3d")) != self.view3d):
             # The route state changed: a new bar (made by the map-bar watch).
             self.bar.destroy()
             self.north.destroy()
@@ -1426,6 +1429,9 @@ class MapBar:
                 self.carc = None
             if self.north.winfo_exists():
                 self.north.destroy()
+            if getattr(self, "limit", None) is not None:
+                self.limit.destroy()
+                self.limit = None
             return
         t = self.texts()
         if t != {k: self.bar.texts.get(k) for k in t}:
@@ -1433,7 +1439,33 @@ class MapBar:
         self._car_centre_button()
         self._update_compass()
         self._update_lanes()
+        self._update_speed_limit()
         self.app.root.after(300, self._tick)
+
+    def _update_speed_limit(self):
+        """Menu_MAP_MAIN's SpeedLimit_Icon_1 (under the car-centre button's
+        place) with the limit of the car's road, while Setup's "Show speed
+        limitation" is on (Nav_PositionInfo_SpeedLimitInfoOn)."""
+        app = self.app
+        lim = getattr(app, "road_info", {}).get("limit", 0)
+        want = lim if (lim and app.show_speed_limits_var.get()) else 0
+        if want == getattr(self, "_limit_shown", 0):
+            return
+        self._limit_shown = want
+        old = getattr(self, "limit", None)
+        if old is not None:
+            old.destroy()
+            self.limit = None
+        if not want:
+            return
+        node = hfw.find_node(app.hmi_fw.screens[MAP_SCREEN], "Control_MapOrientation_1") or {}
+        icon = hfw.find_node(node, "SpeedLimit_Icon_1") or {}
+        px, py = (node.get("Bounds") or [700, 5])[:2]
+        ix, iy, iw, ih = icon.get("Bounds") or [0, 160, 100, 90]
+        hidden = {c.get("name") for c in node.get("children", []) if c.get("name") != "SpeedLimit_Icon_1"}
+        self.limit = FwOverlay(app, MAP_SCREEN, [(px + ix, py + iy, iw, ih)], texts={"Text_1": str(want)},
+                               hidden=hidden, shown={"SpeedLimit_Icon_1"})
+        self.limit.is_map_bar = True
 
     def _update_lanes(self):
         """The lane plate on the map (Control_LaneGuidance_1, centred in its
@@ -1471,6 +1503,10 @@ class MapBar:
 
     def close(self):
         """Minimise: hide the bar until the MAP key brings it back."""
+        if getattr(self, "limit", None) is not None:
+            self.limit.destroy()
+            self.limit = None
+        self._limit_shown = 0
         self.app.canvas.set_screen_overlay("lane_plate", [])
         self._lanes_shown = ()
         self.app._map_bar_hidden = True
@@ -1632,10 +1668,11 @@ def map_bar_open(app):
 
 
 def position_map_options(app):
-    """Menu_MAP_POSITIONMAP_OPT: 2D (3D greyed out), Topographic = land &
-    water layer, auto zoom, zoom +/-."""
+    """Menu_MAP_POSITIONMAP_OPT: 2D / 3D (the tilted view), Topographic =
+    land & water layer, auto zoom, zoom +/-."""
     def states():
-        return {"Button_4": "selected", "Button_3": "disabled",
+        d3 = bool(app.hmi.settings.get("view_3d"))
+        return {"Button_4": "normal" if d3 else "selected", "Button_3": "selected" if d3 else "normal",
                 "Button_2": "selected" if app.show_land_water_var.get() else "normal",
                 "Button_5": "selected" if app.hmi.settings.get("auto_zoom") else "normal"}
 
@@ -1657,7 +1694,11 @@ def position_map_options(app):
         app.hmi_toggle_orientation()
         _set_compass(tree, compass_image(app))
         p.refresh()
+    def view(on):
+        app.hmi_set_3d(on)
+        p.set_content(states=states())
     p = FwPanel(app, tree, handlers={
+        "Button_4": lambda: view(False), "Button_3": lambda: view(True),
         "Button_2": topo, "Button_5": auto, "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1),
         "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
         "MapOrientation_Button_1": orientation},
@@ -2635,17 +2676,43 @@ def _draw_needles(app, base, img, values):
         img.paste(patch, pos, pm)
 
 
-def cluster_image(app, info, width=900, background=None, gauges=None):
+def trip_canvas(app, trip):
+    """The cluster's trip page (the viewer's own; the head unit's firmware has
+    no cluster pages): driving time, distance and average speed of the
+    simulated drive, in the skin's font and colours. 400x309 RGBA."""
+    from PIL import ImageDraw
+    img = Image.new("RGBA", (400, 309), (0, 0, 0, 255))
+    d = ImageDraw.Draw(img)
+    sk = app.hmi_fw.skin
+    big, small = sk.font(1, 4), sk.font(1, 0)
+    col = tuple(sk.color(64) or (192, 192, 192, 255))
+    secs = trip.get("time_s", 0.0)
+    km = trip.get("dist_m", 0.0) / 1000.0
+    avg = km / (secs / 3600.0) if secs > 1 else 0.0
+    rows = (("Trip", ""), ("Driving time", "%d:%02d h" % (secs // 3600, (secs % 3600) // 60)),
+            ("Distance", "%.1f km" % km), ("Average speed", "%d km/h" % round(avg)))
+    d.text((200, 30), rows[0][0], fill=col, font=big, anchor="mm")
+    for k, (label, value) in enumerate(rows[1:]):
+        y = 100 + 62 * k
+        d.text((30, y), label, fill=col, font=small, anchor="lm")
+        d.text((370, y), value, fill=col, font=big, anchor="rm")
+    return img
+
+
+def cluster_image(app, info, width=900, background=None, gauges=None, screen_img=None):
     """The instrument cluster: the photo with the guidance display (the
     firmware pictogram, bar, distance and road) in its middle screen
     (_cluster_mask()); `info` None = the screen off. `gauges` {"speed": mph,
     "rpm": 1/min} sets the needles (0 when missing). A plain dark frame if
     the photo is missing. PIL RGB."""
-    canvas = (guidance_canvas(app, info) if info else Image.new("RGBA", (400, 309), (0, 0, 0, 255))).convert("RGB")
+    if screen_img is not None:
+        canvas = screen_img.convert("RGB")
+    else:
+        canvas = (guidance_canvas(app, info) if info else Image.new("RGBA", (400, 309), (0, 0, 0, 255))).convert("RGB")
     if os.path.exists(CLUSTER_PHOTO):
         base = _cluster_base(app, width, background)
         img = base["img"].copy()
-        if info:
+        if info or screen_img is not None:
             bx0, by0, bx1, by1 = base["box"]
             sw, sh = bx1 - bx0, by1 - by0
             k = min(sw / float(canvas.width), sh / float(canvas.height))

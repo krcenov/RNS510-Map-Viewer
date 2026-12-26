@@ -198,7 +198,21 @@ ROUTE_COLOR = "#3a5fd8"
 ROUTE_OFF_M = 45.0
 ROUTE_REROUTE_S = 3.0
 GUIDANCE_FOLLOW_M = 1500.0
+MAP_TILT_3D = 52.0           # the 3D view's tilt (the viewer's choice), degrees
 LANE_SHOW_M = 500.0          # the lane plate shows this close to a manoeuvre
+# Demo mode (Setup Navigation): the car drives the route at the speeds it was
+# costed with, slowing to DEMO_TURN_KMH for turns within DEMO_SLOW_M.
+DEMO_TURN_KMH, DEMO_SLOW_M = 25.0, 120.0
+# Spoken guidance: the viewer's own English sentences (the firmware's speech
+# files hold only voice-control prompts; the unit's engine composes the
+# guidance itself), spoken with Windows' speech synthesis.
+ANNOUNCE_STAGES = ((800.0, 70.0), (300.0, 0.0), (60.0, 0.0))   # (distance m, from road speed km/h)
+ANNOUNCE_WORDS = {
+    "Turn-045_r": "bear right", "Turn-045_l": "bear left", "Turn-090_r": "turn right",
+    "Turn-090_l": "turn left", "Turn-135_r": "turn sharp right", "Turn-135_l": "turn sharp left",
+    "U-Turn-Right": "make a U-turn", "U-Turn-Left": "make a U-turn",
+    "Exit_R": "take the exit on the right", "Exit_L": "take the exit on the left",
+}
 CLUSTER_WIDTH_PX = 500       # the instrument cluster above the checkboxes
 # Engine speed for the rev counter: the viewer's own five-speed gearbox (the
 # upper km/h of each gear) between 1200 and 3800 1/min, idle 800 1/min.
@@ -4326,6 +4340,8 @@ class MapGLFrame(OpenGLFrame):
         # Turn applied on top of the built buffers until the next rebuild
         # (driving with heading up): (degrees clockwise, pivot x, pivot y).
         self._preview_rot = None
+        # 3D view: (tilt in degrees, pivot x, pivot y) or None (see tilt_*).
+        self._tilt = None
         # Fixed-screen-position "N" compass badge (reference photos --
         # user's explicit request, every one of them shows this in the
         # same top-right corner) -- built once, lazily, and reused every
@@ -4420,6 +4436,11 @@ class MapGLFrame(OpenGLFrame):
         drawn last, also when no map is loaded."""
         if not self.context_created:
             return
+        w = getattr(self, "width", 1) or 1
+        h = getattr(self, "height", 1) or 1
+        GL.glMatrixMode(GL.GL_PROJECTION)       # flat, also after a 3D map
+        GL.glLoadIdentity()
+        GL.glOrtho(0, w, h, 0, -1, 1)
         GL.glMatrixMode(GL.GL_MODELVIEW)
         if self._screen_overlays:
             GL.glLoadIdentity()
@@ -4480,8 +4501,7 @@ class MapGLFrame(OpenGLFrame):
         data = self._render_data
         if not data:
             return
-        GL.glMatrixMode(GL.GL_MODELVIEW)
-        GL.glLoadIdentity()
+        self._apply_tilt()
         GL.glTranslatef(data.get("pan_x", 0.0), data.get("pan_y", 0.0), 0.0)
         if self._preview_rot:
             deg, px, py = self._preview_rot
@@ -4630,6 +4650,68 @@ class MapGLFrame(OpenGLFrame):
         outside the normal Tk-driven sequence, silently produced a blank or
         stale frame)."""
         self._display()
+
+    # 3D view ----------------------------------------------------------------
+    # The map plane is tilted back by `tilt` degrees about the horizontal
+    # line through the pivot (the car), seen by a perspective camera whose
+    # distance makes the plane through the pivot match the flat view.
+    TILT_FOVY = 40.0
+
+    def _tilt_params(self):
+        w = getattr(self, "width", 1) or 1
+        h = getattr(self, "height", 1) or 1
+        t, fx, fy = self._tilt
+        D = (h / 2.0) / math.tan(math.radians(self.TILT_FOVY / 2.0))
+        return w, h, math.radians(t), fx, fy, D
+
+    def tilt_project(self, x, y):
+        """Screen pixel of map-plane point (x, y) (flat-view pixels, pan
+        included); unchanged without a tilt."""
+        if not self._tilt:
+            return x, y
+        w, h, t, fx, fy, D = self._tilt_params()
+        X, Y = x - fx, y - fy
+        c, s_ = math.cos(t), math.sin(t)
+        z = Y * s_
+        k = D / max(1e-6, D - z)
+        return w / 2.0 + (fx + X - w / 2.0) * k, h / 2.0 + (fy + Y * c - h / 2.0) * k
+
+    def tilt_unproject(self, sx, sy):
+        """The map-plane point under screen pixel (sx, sy) (inverse of
+        tilt_project())."""
+        if not self._tilt:
+            return sx, sy
+        w, h, t, fx, fy, D = self._tilt_params()
+        c, s_ = math.cos(t), math.sin(t)
+        den = c * D + (sy - h / 2.0) * s_
+        Y = D * (sy - fy) / den if abs(den) > 1e-9 else -1e9
+        k = D / max(1e-6, D - Y * s_)
+        X = (sx - w / 2.0) / k - fx + w / 2.0
+        return fx + X, fy + Y
+
+    def _apply_tilt(self):
+        """Projection and the tilt for drawing the map (call with the
+        modelview selected); the flat projection otherwise."""
+        w = getattr(self, "width", 1) or 1
+        h = getattr(self, "height", 1) or 1
+        GL.glMatrixMode(GL.GL_PROJECTION)
+        GL.glLoadIdentity()
+        if not self._tilt:
+            GL.glOrtho(0, w, h, 0, -1, 1)
+            GL.glMatrixMode(GL.GL_MODELVIEW)
+            GL.glLoadIdentity()
+            return
+        w, h, t, fx, fy, D = self._tilt_params()
+        n, f = 1.0, D * 50.0
+        GL.glFrustum(-n * (w / 2.0) / D, n * (w / 2.0) / D, -n * (h / 2.0) / D, n * (h / 2.0) / D, n, f)
+        GL.glMatrixMode(GL.GL_MODELVIEW)
+        GL.glLoadIdentity()
+        GL.glTranslatef(0.0, 0.0, -D)
+        GL.glScalef(1.0, -1.0, 1.0)
+        GL.glTranslatef(-w / 2.0, -h / 2.0, 0.0)
+        GL.glTranslatef(fx, fy, 0.0)
+        GL.glRotatef(math.degrees(t), 1.0, 0.0, 0.0)
+        GL.glTranslatef(-fx, -fy, 0.0)
 
     def set_car(self, car, preview_rot=None, pan=None):
         """Move the car marker (see _car) and set the preview turn
@@ -4939,6 +5021,13 @@ class App:
         self._split_screen = None
         self._cluster_key = None
         self.cluster_var = tk.BooleanVar(value=True)
+        self.speak_enabled = True     # spoken announcements (tests turn it off)
+        # The cluster's screen page ("nav" / "trip", click to switch) and the
+        # trip of the simulated drive.
+        self.cluster_page = "nav"
+        self.trip = {"time_s": 0.0, "dist_m": 0.0}
+        self._announced = set()
+        self._speech_proc = None
 
         # Last-opened-ISO path (this session), read once at startup from
         # VIEWER_CONFIG_PATH -- see that constant's own comment. None if
@@ -5154,7 +5243,9 @@ class App:
         # ---- instrument cluster (fwm.cluster_image()), centred above the
         # checkbox rows; shown with the firmware and the "Instrument
         # cluster" checkbox on (_cluster_update()).
-        self.cluster_label = tk.Label(search_panel, bd=0, bg=SEARCH_PANEL_BG)
+        self.cluster_label = tk.Label(search_panel, bd=0, bg=SEARCH_PANEL_BG, cursor="hand2")
+        self.cluster_label.bind("<Button-1>", lambda e: self.cluster_next_page())
+        self.cluster_label.bind("<Double-Button-1>", lambda e: self.trip_reset())
         self._cluster_anchor = tk.Frame(search_panel, height=0, bg=SEARCH_PANEL_BG)
         self._cluster_anchor.pack(fill="x")
 
@@ -6066,7 +6157,8 @@ class App:
 
         def near(lon, lat, up, r):
             x, y = self._to_canvas_nopan(lon, lat)
-            d2 = (x + self.pan_x - cx) ** 2 + (y + self.pan_y - up * k - cy) ** 2
+            x, y = self.canvas.tilt_project(x + self.pan_x, y + self.pan_y)   # 3D: where it shows
+            d2 = (x - cx) ** 2 + (y - up * k - cy) ** 2
             return d2 if d2 <= (r * k) ** 2 else None
 
         def add(kind, e, up, r, category=""):
@@ -6185,6 +6277,32 @@ class App:
         self._redraw()
         self._schedule_viewport_check()
 
+    def view_3d(self):
+        return bool(fwm.available(self) and self.hmi.settings.get("view_3d"))
+
+    def _apply_view_tilt(self):
+        """The 3D view's tilt about the map's centre point (the car)."""
+        if self.view_3d():
+            fx, fy = self.map_focus_px()
+            self.canvas._tilt = (MAP_TILT_3D, fx, fy)
+        else:
+            self.canvas._tilt = None
+
+    def hmi_set_3d(self, on):
+        """Map options 2D / 3D: the map tilted (3D) or flat (2D); the car
+        moves to the centre point for the view (y 330 in 3D)."""
+        moved = self.map_is_moved()
+        self.hmi.settings["view_3d"] = bool(on)
+        self.hmi.save()
+        if not moved and self.center_lon is not None:
+            self._follow_car = True
+            self.pan_x, self.pan_y = self.home_pan()
+            self._last_home_pan = (self.pan_x, self.pan_y)
+        self._apply_view_tilt()
+        if self.center_lon is not None:
+            self._redraw()
+            self._schedule_viewport_check()
+
     def map_is_moved(self):
         """True while the map is moved away from the current position (the
         car-centre button shows): not while it follows a driving car."""
@@ -6299,6 +6417,12 @@ class App:
         dt = max(0.0, min(0.2, now - (self._sim_last or now)))
         self._sim_last = now
         keys, v = self._sim_keys, self.car_speed
+        if self.demo_active() and not keys:
+            self._demo_step(dt)
+            self._sim_frame()
+            self._sim_after_move(now)
+            self._sim_job = self.root.after(SIM_TICK_MS, self._sim_tick)
+            return
         if "Up" in keys:
             v += (SIM_ACCEL if v >= 0 else SIM_BRAKE) * dt
         elif "Down" in keys:
@@ -6319,9 +6443,7 @@ class App:
             self._sim_pos = [lon2, lat2]
             self._sim_arrival()
         self._sim_frame()
-        if now - getattr(self, "_cluster_t", 0) > 0.1:
-            self._cluster_t = now
-            self._cluster_update()
+        self._sim_after_move(now)
         if keys or v:
             self._sim_job = self.root.after(SIM_TICK_MS, self._sim_tick)
             if now - getattr(self, "_sim_status_t", 0) > 0.5:
@@ -6331,6 +6453,41 @@ class App:
             # Stopped: a last rebuild at the final position.
             self._sim_rebuild()
             self._sim_pos = None
+
+    def demo_active(self):
+        """Demo mode drives: Setup's "Demo mode", guidance with a route."""
+        return bool(self.hmi.settings.get("demo_mode") and self.hmi.guidance and self.route is not None
+                    and self.center_lon is not None)
+
+    def _demo_step(self, dt):
+        """Demo mode: move the car `dt` seconds along the route, easing its
+        speed towards the road's speed (slower before a turn)."""
+        r = self.route
+        along = self._route_along
+        target = min(r.speed_at(along), SIM_MAX_KMH)
+        m = r.next_maneuver(along)
+        if m is not None and m["at"] - along < DEMO_SLOW_M:
+            target = min(target, DEMO_TURN_KMH if not m["stop"] else 15.0)
+        v = self.car_speed
+        v += max(-SIM_BRAKE * dt, min(SIM_ACCEL * dt, target - v))
+        self.car_speed = max(0.0, v)
+        along = min(r.length, along + self.car_speed / 3.6 * dt)
+        self._route_along = along
+        lon, lat, hd = r.point_at(along)
+        self._sim_pos = [lon, lat]
+        self.car_heading = hd
+        # the end of the first leg is where the next stop meets the road
+        self._sim_arrival(force=along >= r.leg_end[0] - 1.0)
+
+    def _sim_after_move(self, now):
+        dt = now - getattr(self, "_trip_t", now)
+        self._trip_t = now
+        if self.car_speed and 0 < dt < 1.0:
+            self.trip["time_s"] += dt
+            self.trip["dist_m"] += abs(self.car_speed) / 3.6 * dt
+        if now - getattr(self, "_cluster_t", 0) > 0.1:
+            self._cluster_t = now
+            self._cluster_update()
 
     def _sim_frame(self):
         """Show the car at its live position without rebuilding the map:
@@ -6373,15 +6530,16 @@ class App:
         self._redraw()
         self._schedule_viewport_check()
 
-    def _sim_arrival(self):
+    def _sim_arrival(self, force=False):
         """Reaching the next stopover takes it off the tour; reaching the
         destination ends guidance (SystemEvent_NAV_GUIDANCE_FINISHED)."""
         if not (self.hmi.guidance and self.hmi.destination):
             return
         lon, lat = self._sim_pos
         target = (self.hmi.stopovers or [self.hmi.destination])[0]
-        if hmi.lonlat_dist_km(lon, lat, target["lon"], target["lat"]) * 1000.0 > SIM_ARRIVE_M:
+        if not force and hmi.lonlat_dist_km(lon, lat, target["lon"], target["lat"]) * 1000.0 > SIM_ARRIVE_M:
             return
+        self.route = None          # the next leg's route replaces it
         if self.hmi.stopovers:
             self.hmi.stopovers.pop(0)
             self._set_status("NAV: stopover %s reached." % target["name"])
@@ -6506,7 +6664,7 @@ class App:
             return "%s-%s" % (prefix, steps[int(round((deg % 360) / 22.5)) % 16])
         if not (self.hmi.guidance and self.hmi.destination) or self.center_lon is None:
             return {"pictogram": dir_name("Compass", self.car_heading), "distance": None,
-                    "street": "", "dest": ""}
+                    "street": getattr(self, "road_info", {}).get("name", ""), "dest": ""}
         lon, lat = self.car_position()
         dest = self.hmi.destination
         target = (self.hmi.stopovers or [dest])[0]
@@ -6542,6 +6700,12 @@ class App:
         """Follow the car along the route: progress, leaving the route (a new
         route after ROUTE_REROUTE_S), and the guidance displays."""
         r = self.route
+        if self.demo_active() and self._sim_job is None:
+            # Demo mode: start the car along the route.
+            self._sim_pos = list(self.car_position())
+            self._follow_car = True
+            self._sim_last = time.time()
+            self._sim_job = self.root.after(SIM_TICK_MS, self._sim_tick)
         if r is not None and self.hmi.guidance and self.center_lon is not None:
             lon, lat = self.car_position()
             along, off = r.locate(lon, lat, self._route_along)
@@ -6553,9 +6717,108 @@ class App:
             elif time.time() - self._route_off_since > ROUTE_REROUTE_S and not self._route_busy:
                 self._route_off_since = time.time()
                 self.hmi_route_changed(reroute=True)
+        self._update_road_info()
+        self._announce_step()
         if self._split_screen is not None:
             self._split_screen.update()
         self._cluster_update()
+
+    @staticmethod
+    def announcement_text(m, dist, now=False):
+        """The sentence for manoeuvre `m` at `dist` metres ("In 300 metres,
+        turn right onto X" / "Now turn right")."""
+        pic = m["pictogram"]
+        if pic == "Arrived":
+            return "You have reached your %s." % ("stopover" if m.get("stopover") else "destination")
+        if pic.startswith("Roundabout"):
+            a = m.get("angle", 0.0)
+            way = ("straight on" if abs(a) < 25 else ("to the right" if a > 0 else "to the left")) \
+                if abs(a) < 160 else "back the way you came"
+            words = "at the roundabout, go %s" % way
+        else:
+            words = ANNOUNCE_WORDS.get(pic, "follow the road")
+        onto = (" onto %s" % m["name"].title()) if m.get("name") else ""
+        if now:
+            return "Now %s%s." % (words, onto)
+        d = int(round(dist / 50.0) * 50) if dist < 1000 else round(dist / 100.0) * 100
+        unit = "%d metres" % d if d < 1000 else "%.1f kilometres" % (d / 1000.0)
+        return "In %s, %s%s." % (unit, words, onto)
+
+    def _announce_step(self):
+        """Announce the next manoeuvre at ANNOUNCE_STAGES (Setup "Nav.
+        announcements")."""
+        r = self.route
+        if r is None or not self.hmi.guidance or self.hmi.settings.get("announcements") == "Off":
+            return
+        along = self._route_along
+        m = r.next_maneuver(along)
+        if m is None:
+            return
+        d = m["at"] - along
+        speed = r.speed_at(along)
+        for k, (dist, min_speed) in enumerate(ANNOUNCE_STAGES):
+            key = (round(m["at"]), k)
+            if key in self._announced:
+                continue
+            if d <= dist and speed >= min_speed and (k == len(ANNOUNCE_STAGES) - 1 or d > ANNOUNCE_STAGES[-1][0]):
+                self._announced.add(key)
+                if k == len(ANNOUNCE_STAGES) - 1 or m["pictogram"] == "Arrived" and d <= 60:
+                    text = self.announcement_text(m, d, now=True)
+                else:
+                    text = self.announcement_text(m, d)
+                self.announce(text)
+                break
+
+    def announce(self, text):
+        """Say `text` (Windows speech, in a background process) and show it."""
+        self.last_announcement = text
+        self._set_status("NAV: " + text)
+        if not self.speak_enabled or os.name != "nt":
+            return
+        import subprocess
+        try:
+            if self._speech_proc is not None and self._speech_proc.poll() is None:
+                self._speech_proc.terminate()
+            cmd = ("Add-Type -AssemblyName System.Speech; "
+                   "(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('%s')" % text.replace("'", "''"))
+            self._speech_proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError:
+            self._speech_proc = None
+
+    def _update_road_info(self):
+        """The road the car is on (every 0.7 s, when it has moved): its name
+        and its speed limit (km/h, 0 = none) for the way the car faces."""
+        if self.center_lon is None or self.data is None:
+            self.road_info = {"name": "", "limit": 0}
+            return
+        now = time.time()
+        pos = self.car_position()
+        last = getattr(self, "_road_info_at", None)
+        if last and now - last[0] < 0.7:
+            return
+        if last and last[1] == pos and last[2] == round(self.car_heading):
+            return
+        self._road_info_at = (now, pos, round(self.car_heading))
+        router = self._get_router()
+        info = {"name": "", "limit": 0}
+        if router is not None:
+            try:
+                hit = router.nearest(pos[0], pos[1], max_m=30.0)
+            except Exception:
+                hit = None
+            if hit is not None:
+                tg, i = hit[0], hit[1]
+                pts = tg.points(i)
+                fwd = True
+                if len(pts) >= 2:
+                    b = rroute.bearing(pts[0][0], pts[0][1], pts[-1][0], pts[-1][1])
+                    fwd = abs((b - self.car_heading + 180.0) % 360.0 - 180.0) <= 90.0
+                lim = tg.speed_lr[i] if fwd else tg.speed_rl[i]
+                info = {"name": tg.name(i), "limit": int(lim) if lim and lim < 250 else 0}
+        self.road_info = info
 
     def _cluster_update(self, force=False):
         """The instrument cluster (fwm.cluster_image()) above the checkbox
@@ -6573,6 +6836,9 @@ class App:
         # compass for the car's heading, or the guidance display.
         info = self.guidance_info() if self.center_lon is not None else None
         gauges = self.cluster_gauges()
+        trip_page = self.cluster_page == "trip" and self.center_lon is not None
+        if trip_page:
+            info = {"trip": round(self.trip["time_s"] / 30), "km": round(self.trip["dist_m"] / 100)}
         key = (tuple(sorted((k, str(v if not isinstance(v, float) else round(v / 10)))
                             for k, v in info.items())) if info else None, self.hmi_fw.skin_name,
                round(gauges["speed"]), int(gauges["rpm"] // 50))
@@ -6582,11 +6848,21 @@ class App:
         if not force and key == self._cluster_key:
             return
         self._cluster_key = key
-        img = fwm.cluster_image(self, info, width=CLUSTER_WIDTH_PX, background=SEARCH_PANEL_BG, gauges=gauges)
+        img = fwm.cluster_image(self, info, width=CLUSTER_WIDTH_PX, background=SEARCH_PANEL_BG, gauges=gauges,
+                                screen_img=fwm.trip_canvas(self, self.trip) if trip_page else None)
         self._cluster_img = img
         photo = ImageTk.PhotoImage(img)
         lab.configure(image=photo)
         lab.image = photo
+
+    def cluster_next_page(self):
+        """Click on the cluster: navigation <-> trip computer."""
+        self.cluster_page = "trip" if self.cluster_page == "nav" else "nav"
+        self._cluster_update(force=True)
+
+    def trip_reset(self):
+        self.trip = {"time_s": 0.0, "dist_m": 0.0}
+        self._cluster_update(force=True)
 
     def cluster_gauges(self):
         """The cluster's needles: {"speed": mph (the dial is in mph), "rpm"}
@@ -7412,13 +7688,18 @@ class App:
     def _canvas_to_lonlat(self, cx, cy):
         """canvas_to_lonlat() for the current view, map rotation included."""
         w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        cx, cy = self.canvas.tilt_unproject(cx, cy)          # 3D: the point on the map plane
         x, y = self._rotate(cx - w / 2.0 - self.pan_x, cy - h / 2.0 - self.pan_y, inverse=True)
         return canvas_to_lonlat(x + w / 2.0, y + h / 2.0, self.center_lon, self.center_lat, self.scale,
                                 0.0, 0.0, w, h)
 
     def _view_bbox(self, w, h):
         """compute_visible_bbox() for a w x h window around the view; with
-        the map turned, the square around the turn that covers it."""
+        the map turned, the square around the turn that covers it; in 3D a
+        larger square (the tilted view reaches further ahead)."""
+        if getattr(self, "hmi", None) is not None and self.view_3d():
+            d = math.hypot(w, h) * 2.6 + 2 * math.hypot(self.pan_x, self.pan_y)
+            return compute_visible_bbox(self.center_lon, self.center_lat, self.scale, 0.0, 0.0, d, d)
         if not getattr(self, "map_rotation", 0.0):
             return compute_visible_bbox(self.center_lon, self.center_lat, self.scale, self.pan_x, self.pan_y, w, h)
         d = math.hypot(w, h) + 2 * math.hypot(self.pan_x, self.pan_y)
@@ -9020,6 +9301,7 @@ class App:
         else:
             self.canvas._car = None
         self.canvas._preview_rot = None
+        self._apply_view_tilt()
 
         # Destination flag (NAV menus): a pole with a red pennant.
         dest = self.hmi.destination

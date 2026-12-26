@@ -49,6 +49,7 @@ class Harness:
         # the cluster above the checkboxes is off for the layout checks
         # (check_route turns it on)
         self.app.cluster_var.set(False)
+        self.app.speak_enabled = False         # announcements as text only
         self.root.geometry("1500x950+10+10")
         end = time.time() + 90
         while self.app.hmi_fw is None and self.app.hmi_fw_error is None and time.time() < end:
@@ -804,6 +805,93 @@ def check_tours(t):
         "tour memory delete all -- OK")
 
 
+def check_demo_and_extras(t):
+    """Demo mode, announcements, speed-limit sign, trip page, 3D view."""
+    app = t.app
+    app.hmi_close_all()
+    app._map_bar_hidden = False
+    app.hmi_car_centre()
+    t.settle()
+    lon, lat = SOFIA
+    # announcements: the sentences
+    m = {"pictogram": "Turn-090_r", "name": "VITOSHA", "angle": 90.0, "at": 0}
+    assert app.announcement_text(m, 300) == "In 300 metres, turn right onto Vitosha."
+    assert app.announcement_text(m, 40, now=True) == "Now turn right onto Vitosha."
+    assert "roundabout" in app.announcement_text({"pictogram": "Roundabout-RHD-090_l", "name": "", "angle": -90}, 300)
+    # demo mode drives the route to the destination
+    dest = hmi.HmiState.entry("DEMO END", lon + 0.004, lat + 0.001)
+    app.hmi.settings["demo_mode"] = True
+    app.hmi_go_to_destination(dest, ask=False)
+    app.wait_route()
+    assert app.route is not None
+    start = app.car_position()
+    t0 = time.time()
+    announced = set()
+    while app.hmi.guidance and time.time() - t0 < 120:
+        t.root.update()
+        time.sleep(0.01)
+        if getattr(app, "last_announcement", None):
+            announced.add(app.last_announcement)
+    app.hmi.settings["demo_mode"] = False
+    assert not app.hmi.guidance, "demo mode reached the destination"
+    end = app.car_position()
+    assert rroute_dist(start, end) > 200, (start, end)
+    assert any(a.startswith(("In ", "Now ", "You have")) for a in announced), announced
+    end_t = time.time() + 15
+    while (app.car_speed or app._sim_pos is not None) and time.time() < end_t:
+        t.settle(5)
+    # the road's speed limit sign with Setup's "Show speed limitation"
+    real_lookup = app._update_road_info
+    app._update_road_info = lambda: None          # keep the test road
+    app.road_info = {"name": "TEST", "limit": 50}
+    app.show_speed_limits_var.set(True)
+    end_t = time.time() + 5
+    bar = None
+    while time.time() < end_t:
+        t.settle(10)
+        bar = next((w for w in app.hmi_widgets if getattr(w, "regions", None) == [(700, 165, 100, 90)]), None)
+        if bar:
+            break
+    assert bar is not None and bar.texts.get("Text_1") == "50", "speed-limit sign"
+    app.show_speed_limits_var.set(False)
+    app._update_road_info = real_lookup
+    # trip computer page on the cluster
+    app.cluster_var.set(True)
+    app.trip = {"time_s": 1800.0, "dist_m": 25000.0}
+    app.cluster_next_page()
+    assert app.cluster_page == "trip"
+    trip_img = fwm.trip_canvas(app, app.trip)
+    assert trip_img.size == (400, 309) and trip_img.getbbox()
+    app.cluster_next_page()
+    app.trip_reset()
+    assert app.trip["dist_m"] == 0
+    app.cluster_var.set(False)
+    app._cluster_update()
+    # 3D: tilt about the car, centre point y 330, projection round trip
+    app.hmi_set_3d(True)
+    t.settle()
+    assert fwm.centre_point(app, fwm.MAP_SCREEN)[1] == 330 and app.canvas._tilt
+    sx, sy = 120.0, 60.0
+    px, py = app.canvas.tilt_unproject(sx, sy)
+    bx, by = app.canvas.tilt_project(px, py)
+    assert abs(bx - sx) < 1e-6 and abs(by - sy) < 1e-6
+    fx, fy = app.map_focus_px()
+    assert near(app.canvas.tilt_project(fx, fy), (fx, fy), 1e-6), "the car stays put"
+    app.hmi_set_3d(False)
+    assert app.canvas._tilt is None and fwm.centre_point(app, fwm.MAP_SCREEN)[1] == 240
+    app.hmi.destination = None
+    app.car_heading = 0.0
+    app.hmi_car_centre()
+    t.settle()
+    log("demo mode drives the route to the end (%d announcements); speed-limit sign; trip page; 3D tilt "
+        "about the car (y 330), projection round trip -- OK" % len(announced))
+
+
+def rroute_dist(a, b):
+    import rns510_route as rr
+    return rr.dist_m(a[0], a[1], b[0], b[1])
+
+
 def main():
     if not os.path.exists(fwm.DEFAULT_FIRMWARE) or not os.path.exists(ISO_PATH):
         print("SKIPPED: needs %s and %s" % (fwm.DEFAULT_FIRMWARE, ISO_PATH))
@@ -826,6 +914,7 @@ def main():
     check_driving(t)
     check_route(t)
     check_tours(t)
+    check_demo_and_extras(t)
     t.root.destroy()
     log("ALL FIRMWARE MENU TESTS PASSED")
 

@@ -738,6 +738,10 @@ class Route:
         while next_leg_end is not None:
             out.append({"pictogram": "Arrived", "at": next_leg_end, "name": "", "angle": 0.0, "stop": True})
             next_leg_end = next(leg_ends, None)
+        final = self.leg_end[-1] if self.leg_end else 0.0
+        for m in out:
+            if m["pictogram"] == "Arrived":
+                m["stopover"] = m["at"] < final - 1.0
         return [m for m in out if m["pictogram"]]
 
     @staticmethod
@@ -781,6 +785,28 @@ class Route:
         j = int(np.argmin(d))
         seg = cum[lo + j + 1] - cum[lo + j]
         return float(cum[lo + j] + seg * t[j]), float(d[j])
+
+    def point_at(self, along):
+        """(lon, lat, heading) of the point `along` metres along the route."""
+        cum = self.cum
+        if len(self.points) < 2:
+            p = self.points[0] if self.points else (0.0, 0.0)
+            return p[0], p[1], 0.0
+        along = max(0.0, min(self.length, along))
+        k = max(0, min(len(cum) - 2, int(np.searchsorted(cum, along, side="right")) - 1))
+        a, b = self.points[k], self.points[k + 1]
+        seg = cum[k + 1] - cum[k]
+        f = 0.0 if seg <= 0 else (along - cum[k]) / seg
+        return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, bearing(a[0], a[1], b[0], b[1]))
+
+    def speed_at(self, along):
+        """Travel speed (km/h) the route was costed with at `along` metres."""
+        cum, tim = self.cum, self.tim
+        if len(cum) < 2:
+            return 30.0
+        k = max(0, min(len(cum) - 2, int(np.searchsorted(cum, along, side="right")) - 1))
+        dt = tim[k + 1] - tim[k]
+        return (cum[k + 1] - cum[k]) / dt * 3.6 if dt > 0 else 30.0
 
     def time_at(self, along):
         return float(np.interp(along, self.cum, self.tim)) if self.cum else 0.0
