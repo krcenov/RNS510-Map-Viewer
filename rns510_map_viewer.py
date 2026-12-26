@@ -198,6 +198,7 @@ ROUTE_COLOR = "#3a5fd8"
 ROUTE_OFF_M = 45.0
 ROUTE_REROUTE_S = 3.0
 GUIDANCE_FOLLOW_M = 1500.0
+CLUSTER_WIDTH_PX = 500       # the instrument cluster above the checkboxes
 DEST_FLAG_POLE_COLOR = "#202020"
 TMC_MIN_JUMP_SPAN_DEG = 0.003     # TMC-code search loads at least this much around the stretch
 TMC_MIN_ZOOM_SPAN_M = 600         # ... and zooms to fit it, no closer than this
@@ -4931,7 +4932,6 @@ class App:
         self._route_along = 0.0
         self._route_off_since = None
         self._split_screen = None
-        self._cluster_win = None
         self._cluster_key = None
         self.cluster_var = tk.BooleanVar(value=True)
 
@@ -5060,22 +5060,12 @@ class App:
             anchor="w", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM, font=("Segoe UI", 8))
         self.iso_label.pack(side="left", fill="x", expand=True)
 
-        # Breadcrumb-style address display, in the spirit of photo #2's
-        # "BALGARIA / SOFIA / ZHK LYULIN..." country->city->street build-up
-        # -- populated from whatever was last searched/selected/jumped to
-        # (see _update_breadcrumb_from_hit()/_update_breadcrumb_coords()),
-        # not a real drill-down destination-entry UI.
-        crumb = tk.Frame(search_panel, bg=SEARCH_PANEL_BG)
-        crumb.pack(fill="x", padx=10, pady=(2, 8))
+        # Country / city / street of the last search, selection or jump
+        # (_update_breadcrumb_from_hit()/_update_breadcrumb_coords()): kept
+        # as values, no longer shown -- the NAV menus and the map show it.
         self.crumb_var1 = tk.StringVar(value="NO MAP LOADED")
         self.crumb_var2 = tk.StringVar(value="")
         self.crumb_var3 = tk.StringVar(value="")
-        tk.Label(crumb, textvariable=self.crumb_var1, bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
-                 font=("Segoe UI", 9), anchor="w").pack(fill="x")
-        tk.Label(crumb, textvariable=self.crumb_var2, bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
-                 font=("Segoe UI", 9), anchor="w").pack(fill="x")
-        tk.Label(crumb, textvariable=self.crumb_var3, bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG,
-                 font=("Segoe UI", 13, "bold"), anchor="w").pack(fill="x")
 
         # Address / POI search boxes, results list and Lon/Lat entry: built
         # (the search methods and tests still use them) but not shown --
@@ -5156,6 +5146,13 @@ class App:
         # ---- per-layer visibility checkboxes (README §10 "v8 -> v9") ----
         # User request (verbatim): "add an option for me to see only ...
         # (Details: wiki Map Viewer Tool.)
+        # ---- instrument cluster (fwm.cluster_image()), centred above the
+        # checkbox rows; shown with the firmware and the "Instrument
+        # cluster" checkbox on (_cluster_update()).
+        self.cluster_label = tk.Label(search_panel, bd=0, bg=SEARCH_PANEL_BG)
+        self._cluster_anchor = tk.Frame(search_panel, height=0, bg=SEARCH_PANEL_BG)
+        self._cluster_anchor.pack(fill="x")
+
         layers_row = tk.Frame(search_panel, bg=SEARCH_PANEL_BG)
         layers_row.pack(fill="x", padx=10, pady=(0, 2))
         tk.Label(layers_row, text="Show layers:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
@@ -6525,41 +6522,33 @@ class App:
         self._cluster_update()
 
     def _cluster_update(self, force=False):
-        """The instrument cluster window (fwm.cluster_image()): the cluster
-        photo with the guidance display in its middle screen."""
-        if not fwm.available(self) or not self.cluster_var.get():
-            if self._cluster_win is not None:
-                try:
-                    self._cluster_win.destroy()
-                except tk.TclError:
-                    pass
-                self._cluster_win = None
+        """The instrument cluster (fwm.cluster_image()) above the checkbox
+        rows: the cluster photo with the guidance display in its middle
+        screen."""
+        lab = getattr(self, "cluster_label", None)
+        if lab is None:
             return
-        info = self.guidance_info()
-        key = (tuple(sorted((k, str(v if not isinstance(v, float) else round(v / 10))) for k, v in info.items())),
-               self.hmi_fw.skin_name)
-        if self._cluster_win is None:
-            win = tk.Toplevel(self.root)
-            win.title("Instrument cluster")
-            try:
-                win.attributes("-alpha", self.root.attributes("-alpha"))
-            except tk.TclError:
-                pass
-            win.configure(bg="#ffffff")
-            lab = tk.Label(win, bd=0, bg="#ffffff")
-            lab.pack()
-            win.protocol("WM_DELETE_WINDOW", lambda: (self.cluster_var.set(False), self._cluster_update()))
-            win._label = lab
-            self._cluster_win = win
+        if not fwm.available(self) or not self.cluster_var.get():
+            if lab.winfo_ismapped():
+                lab.pack_forget()
+            self._cluster_key = None
+            return
+        # The unit off (no map yet): the cluster's screen stays dark. On: the
+        # compass for the car's heading, or the guidance display.
+        info = self.guidance_info() if self.center_lon is not None else None
+        key = (tuple(sorted((k, str(v if not isinstance(v, float) else round(v / 10)))
+                            for k, v in info.items())) if info else None, self.hmi_fw.skin_name)
+        if not lab.winfo_ismapped():
+            lab.pack(after=self._cluster_anchor, pady=(0, 4))     # centred horizontally
             force = True
         if not force and key == self._cluster_key:
             return
         self._cluster_key = key
-        img = fwm.cluster_image(self, info)
+        img = fwm.cluster_image(self, info, width=CLUSTER_WIDTH_PX, background=SEARCH_PANEL_BG)
         self._cluster_img = img
         photo = ImageTk.PhotoImage(img)
-        self._cluster_win._label.configure(image=photo)
-        self._cluster_win._label.image = photo
+        lab.configure(image=photo)
+        lab.image = photo
 
     def _split_screen_watch(self):
         """Show the split screen (Setup Map "Split-screen") with the map."""
@@ -8004,6 +7993,8 @@ class App:
         if gen != self._redraw_gen:
             return  # superseded -- a newer _redraw() has since started
         state = self._redraw_state
+        if state is None:
+            return  # this redraw already finished (a duplicate chunk call)
         feats = state["features"]
         tiles = _tiles_of(feats)
         units = tiles if tiles is not None else feats

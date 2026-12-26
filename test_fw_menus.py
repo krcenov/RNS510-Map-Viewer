@@ -46,6 +46,9 @@ class Harness:
         self.root = tk.Tk()
         self.root.attributes("-alpha", 0.0)
         self.app = viewer.App(self.root)
+        # the cluster above the checkboxes is off for the layout checks
+        # (check_route turns it on)
+        self.app.cluster_var.set(False)
         self.root.geometry("1500x950+10+10")
         end = time.time() + 90
         while self.app.hmi_fw is None and self.app.hmi_fw_error is None and time.time() < end:
@@ -642,6 +645,14 @@ def check_driving(t):
     app.car_heading = 0.0
     app.hmi_car_centre()
     t.settle()
+    # the cluster: the round compass for the heading; dark with the unit off
+    app.hmi.guidance = False
+    app.car_heading = 95.0
+    assert app.guidance_info()["pictogram"] == "Compass-090", app.guidance_info()
+    app.car_heading = 0.0
+    off = fwm.cluster_image(app, None, width=400)
+    on = fwm.cluster_image(app, app.guidance_info(), width=400)
+    assert off.size == on.size and off.tobytes() != on.tobytes()
     log("driving: arrow keys move / steer the car, the map follows; heading up turns the map and the "
         "compass; arrival ends guidance -- OK")
 
@@ -671,8 +682,10 @@ def check_route(t):
     # guidance canvas and the cluster with its screen mask
     img = fwm.guidance_canvas(app, info)
     assert img.size == (400, 309) and img.getbbox()
+    app.cluster_var.set(True)
     app._cluster_update(force=True)
-    assert app._cluster_win is not None and app._cluster_img.size[0] == 900
+    t.settle()
+    assert app.cluster_label.winfo_ismapped() and app._cluster_img.size[0] == viewer.CLUSTER_WIDTH_PX
     # Route push-up lists
     lst = fwm.maneuver_list(app)
     t.settle()
@@ -709,6 +722,9 @@ def check_route(t):
     assert fwm.centre_point(app, fwm.MAP_SCREEN) == (400, 240)
     app.hmi_stop_guidance()
     assert app.route is None
+    app.cluster_var.set(False)
+    app._cluster_update()
+    assert not app.cluster_label.winfo_ismapped()
     app.hmi.destination, app.hmi.stopovers = None, []
     app.hmi_car_centre()
     t.settle()

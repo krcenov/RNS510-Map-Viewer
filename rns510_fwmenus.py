@@ -1938,23 +1938,29 @@ def address_panel(dlg):
 
 # ---------------------------------------------------------------- guidance
 
-def _guidance(app):
+def _guidance(app, variant="VWHU_2D"):
     fwh = app.hmi_fw
-    g = getattr(fwh, "_guidance", None)
-    if g is None:
-        g = fwh._guidance = fwh.fw.guidance_pictograms("VWHU_2D")
-    return g
+    cache = fwh.__dict__.setdefault("_guidance_sets", {})
+    if variant not in cache:
+        cache[variant] = fwh.fw.guidance_pictograms(variant)
+    return cache[variant]
 
 
-def pictogram_image(app, name, groups=(0,)):
+# The compass is the round dial of the 2.5D set; everything else the 2D set.
+COMPASS_VARIANT = "VWHU_25D"
+
+
+def pictogram_image(app, name, groups=(0,), variant=None):
     """Firmware guidance pictogram `name` (Turn-090_r, Follow, Arrived ...)
     as a 400x250 RGBA image in the guidance canvas's coordinates, or None."""
-    g = _guidance(app)
+    if variant is None:
+        variant = COMPASS_VARIANT if name.startswith("Compass-") else "VWHU_2D"
+    g = _guidance(app, variant)
     pid = g["names"].get(name)
     if pid is None:
         return None
     cache = app.hmi_fw.__dict__.setdefault("_picto_cache", {})
-    k = (app.hmi_fw.skin_name, pid, tuple(groups))
+    k = (app.hmi_fw.skin_name, variant, pid, tuple(groups))
     if k not in cache:
         cache[k] = app.hmi_fw.skin.pictogram(g["layers"].get(pid, []), groups=groups)
     return cache[k]
@@ -1981,9 +1987,24 @@ def guidance_canvas(app, info):
     node = guidance_node(app)
     W, H = (node.get("Bounds") or [0, 0, 400, 309])[2:]
     img = Image.new("RGBA", (W, H), (0, 0, 0, 255))
-    pic = pictogram_image(app, info.get("pictogram") or "Follow")
+    name = info.get("pictogram") or "Follow"
+    pic = pictogram_image(app, name)
     if pic is not None:
-        img.alpha_composite(pic.crop((0, 0, min(W, pic.width), min(H, pic.height))), (0, 0))
+        pic = pic.crop((0, 0, min(W, pic.width), min(H, pic.height)))
+        dx = dy = 0
+        if name.startswith("Compass-"):
+            # The pictograms sit in the arrow area left of the distance bar;
+            # the compass (nothing else drawn with it) is centred on the
+            # canvas, measured on its solid pixels (not the faint shadow).
+            import numpy as np
+            solid = np.asarray(pic.split()[3]) > 128
+            ys, xs = np.nonzero(solid)
+            if len(xs):
+                dx = int(round((W - (xs.max() + 1 - xs.min())) / 2.0 - xs.min()))
+                dy = int(round((H - (ys.max() + 1 - ys.min())) / 2.0 - ys.min()))
+        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        layer.paste(pic, (dx, dy))
+        img.alpha_composite(layer)
     dist = info.get("distance")
     bx, by, bw, bh = node.get("Bargraph2DBounds") or [337, 60, 32, 166]
     bar_shown = False
@@ -2144,6 +2165,14 @@ CLUSTER_SCREEN_BOX = (622, 396, 966, 648)
 
 
 CLUSTER_OUTLINE = os.path.join(HERE, "assets", "cluster_photo_outline.png")
+# The photo is taken turned 1.14 degrees clockwise (its housing's bottom edge
+# drops 0.0198 px per px); it and the outline are turned back by this much.
+CLUSTER_PHOTO_TILT_DEG = 1.14
+
+
+def _straight(img):
+    """`img` (the cluster photo or its outline copy) turned level."""
+    return img.rotate(CLUSTER_PHOTO_TILT_DEG, resample=Image.BICUBIC, fillcolor=(255, 255, 255))
 
 
 def _cluster_mask(photo):
@@ -2156,14 +2185,14 @@ def _cluster_mask(photo):
     fx, fy = photo.width / 1600.0, photo.height / 1200.0
     x0, y0, x1, y1 = [int(round(v * f)) for v, f in zip(CLUSTER_SCREEN_BOX, (fx, fy, fx, fy))]
     if os.path.exists(CLUSTER_OUTLINE):
-        o = np.asarray(Image.open(CLUSTER_OUTLINE).convert("RGB").resize(photo.size)).astype(int)
+        o = np.asarray(_straight(Image.open(CLUSTER_OUTLINE).convert("RGB")).resize(photo.size)).astype(int)
         orig = np.asarray(photo).astype(int)
         # the drawn line: red where the copy differs from the photo (the
         # dial needles are red in both)
         red = ((o[..., 0] > 190) & (o[..., 1] < 80) & (o[..., 2] < 80)
                & (np.abs(o - orig).sum(axis=2) > 60))
         if red.sum() > 50:
-            wall = Image.fromarray((red * 255).astype(np.uint8), "L")
+            wall = Image.fromarray((red * 255).astype(np.uint8), "L").copy()
             ys, xs = np.nonzero(red)
             seed = (int(xs.mean()), int(ys.mean()))
             filled = wall.copy()
@@ -2178,15 +2207,16 @@ def _cluster_mask(photo):
     return Image.fromarray(mask, "L").filter(ImageFilter.MedianFilter(5))
 
 
-def cluster_image(app, info, width=900):
+def cluster_image(app, info, width=900, background=None):
     """The instrument cluster: the photo with the guidance display (the
     firmware pictogram, bar, distance and road) in its middle screen
-    (_cluster_mask()); a plain dark frame if the photo is missing. PIL RGB."""
-    canvas = guidance_canvas(app, info).convert("RGB")
+    (_cluster_mask()); `info` None = the screen off (the photo as it is).
+    A plain dark frame if the photo is missing. PIL RGB."""
+    canvas = (guidance_canvas(app, info) if info else Image.new("RGBA", (400, 309), (0, 0, 0, 255))).convert("RGB")
     if os.path.exists(CLUSTER_PHOTO):
         photo = getattr(app, "_cluster_photo", None)
         if photo is None:
-            photo = app._cluster_photo = Image.open(CLUSTER_PHOTO).convert("RGB")
+            photo = app._cluster_photo = _straight(Image.open(CLUSTER_PHOTO).convert("RGB"))
             app._cluster_mask = _cluster_mask(photo)
         mask = app._cluster_mask
         bx0, by0, bx1, by1 = mask.getbbox() or (0, 0, photo.width, photo.height)
@@ -2196,9 +2226,36 @@ def cluster_image(app, info, width=900):
         screen = Image.new("RGB", (sw, sh), (0, 0, 0))
         screen.paste(canvas.resize((cw, ch), Image.LANCZOS), ((sw - cw) // 2, (sh - ch) // 2))
         out = photo.copy()
-        out.paste(screen, (bx0, by0), mask.crop((bx0, by0, bx1, by1)))
-        kk = width / float(photo.width)
-        return out.resize((width, int(photo.height * kk)), Image.LANCZOS)
+        if info:
+            out.paste(screen, (bx0, by0), mask.crop((bx0, by0, bx1, by1)))
+        crop = getattr(app, "_cluster_crop", None)
+        if crop is None:
+            # the cluster itself, without the photo's white margins
+            import numpy as np
+            g = np.asarray(photo.convert("L"))
+            ys, xs = np.nonzero(g < 235)
+            crop = app._cluster_crop = ((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+                                        if len(xs) else (0, 0, photo.width, photo.height))
+        out = out.crop(crop)
+        if background:
+            # the photo's white surround in the colour behind the cluster
+            # (the light area joined to the photo's corners, so the chrome
+            # highlights inside the cluster stay)
+            import numpy as np
+            from PIL import ImageDraw, ImageFilter
+            a = np.asarray(out).copy()
+            # (.copy(): an image over a numpy buffer ignores floodfill)
+            light = Image.fromarray(((a.min(axis=2) > 190) * 255).astype(np.uint8), "L").copy()
+            for corner in ((0, 0), (light.width - 1, 0), (0, light.height - 1),
+                           (light.width - 1, light.height - 1)):
+                if light.getpixel(corner) == 255:
+                    ImageDraw.floodfill(light, corner, 128)
+            ring = Image.fromarray(((np.asarray(light) == 128) * 255).astype(np.uint8), "L")
+            surround = np.asarray(ring.filter(ImageFilter.MaxFilter(3))) == 255
+            a[surround] = Image.new("RGB", (1, 1), background).getpixel((0, 0))
+            out = Image.fromarray(a, "RGB")
+        kk = width / float(out.width)
+        return out.resize((width, max(1, int(out.height * kk))), Image.LANCZOS)
     base = Image.new("RGB", (width, int(width * 0.42)), (24, 24, 26))
     x0, y0 = int(width * 0.36), int(width * 0.06)
     x1, y1 = int(width * 0.64), int(width * 0.36)
