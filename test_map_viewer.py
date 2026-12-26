@@ -144,6 +144,7 @@ can be proven to work without clicking through a UI:
 import math
 import os
 import sys
+import tempfile
 import time
 import zlib
 
@@ -1676,6 +1677,9 @@ def main():
         return _orig_build_label_texture(self, w, h, entries, shields, oneway)
 
     viewer.App._build_label_texture = _patched_build_label_texture
+    # Keep the menus' saved destinations/settings out of the user's own
+    # viewer_config.json.
+    viewer.VIEWER_CONFIG_PATH = os.path.join(tempfile.mkdtemp(prefix="rns510_test_cfg_"), "viewer_config.json")
     try:
         app = viewer.App(root)
         root.update_idletasks()
@@ -3007,7 +3011,13 @@ def main():
         saved_map_state = (app.center_lon, app.center_lat, app.scale, app.pan_x, app.pan_y, len(app.features))
 
         before_screen_children = set(app.screen_frame.winfo_children())
-        app.on_bezel_nav()
+        nav_main = app.on_bezel_nav()
+        root.update()
+        assert isinstance(nav_main, viewer.hmi.NavMainScreen) and nav_main.winfo_ismapped(), \
+            "NAV must open the Navigation main menu"
+        dest_main = viewer.hmi.DestInputMainScreen(app)
+        root.update()
+        dest_main._address()
         root.update()
 
         assert count_toplevels() == baseline_toplevels, \
@@ -3031,6 +3041,9 @@ def main():
         assert count_toplevels() == baseline_toplevels
         assert panel not in app.screen_frame.winfo_children(), \
             "dismissing the Address Entry panel must actually remove the overlay"
+        app.hmi_close_all()
+        root.update()
+        assert not app.hmi_widgets and not nav_main.winfo_exists(), "hmi_close_all() must close every menu"
         assert (app.center_lon, app.center_lat, app.scale, app.pan_x, app.pan_y, len(app.features)) == saved_map_state, \
             "dismissing the Address Entry panel must restore the map view exactly as it was -- since the map " \
             "canvas/status bar were only ever covered, never rebuilt, this should be automatic"
@@ -3194,8 +3207,13 @@ def main():
         # established pattern as the bezel's own decorative buttons.
         addr_dlg2 = viewer.AddressEntryDialog(app)
         root.update()
-        addr_dlg2._on_decorative("Save")()
-        assert "decorative" in addr_dlg2.status_var.get().lower()
+        # Save stores the resolved address in the destination memory.
+        addr_dlg2.values.update(country="BALGARIA", city="SOFIA")
+        n_mem = len(app.hmi.memory)
+        addr_dlg2._on_save()
+        assert len(app.hmi.memory) == n_mem + 1, "Address entry Save must add to the destination memory"
+        assert app.hmi.destination is not None, "Start above must have set the NAV destination"
+        addr_dlg2.values.update(country="", city="")
         # Street requires City text first (README §10 "v13 -> v14" required
         # order) -- set a real city so this purely-decorative-controls check
         # can still reach a real, opened Street speller.
@@ -3212,7 +3230,7 @@ def main():
         root.update()
         assert count_toplevels() == baseline_toplevels, \
             "the entire Address Entry / Speller test flow must never have created a single tk.Toplevel window"
-        log("Decorative Address entry / speller controls (Save/POI/Map/Intersect./numeric-toggle/Cyrillic-toggle) "
+        log("Address entry Save (adds to the destination memory) and the decorative speller controls (numeric-toggle/Cyrillic-toggle) "
             "confirmed non-crashing and self-reporting, same pattern as the bezel's own decorative buttons -- PASSED")
 
         # --- Street's exhaustive fallback (README §10 "v14 -> v15"),

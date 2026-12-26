@@ -402,6 +402,39 @@ def check_maplabel_styles():
     print(f'maplabel styles: OK ({len(m.STYLES)} country/type entries)')
 
 
+A_HDD_1500 = os.path.join(HERE, 'BASE', 'Firmware', '1500', 'APPS', 'SILVER_1', 'RNSMIDEC', 'PROG',
+                          'A_HDD.frg')
+
+
+def check_hmi_text():
+    """Language-table reader (research/bgl_reader.py) on a synthetic table,
+    and every menu label in rns510_hmi.HMI_TEXT against firmware 1500's
+    English table when that firmware image is present."""
+    import struct
+    import bgl_reader as bgl
+    import rns510_hmi as hmi
+    words = ['Select', 'Repeat', 'CD list']
+    text = b''.join(w.encode('utf-16-be') for w in words)
+    ints, off = [len(words)], 0
+    for w in words:
+        n = len(w.encode('utf-16-be'))
+        ints += [off, n]
+        off += n
+    blob = (b'junk' + text + b'\xac\xed\x00\x05ur\x00\x02[I' + b'\0' * 8 + b'\x02\x00\x00xp'
+            + struct.pack('>I', len(ints)) + struct.pack('>%di' % len(ints), *ints))
+    assert bgl.find_tables(blob) == [(4, words)]
+    assert bgl.english_table(blob) == words
+    if not os.path.exists(A_HDD_1500):
+        print(f'hmi text: OK (synthetic only; {A_HDD_1500} not present)')
+        return
+    with open(A_HDD_1500, 'rb') as f:
+        en = bgl.english_table(f.read())
+    assert en is not None and len(en) == 3425
+    bad = {i: (t, en[i]) for i, t in hmi.HMI_TEXT.items() if en[i] != t}
+    assert not bad, bad
+    print(f'hmi text: OK ({len(hmi.HMI_TEXT)} labels match Language_EnglishUK.bgl)')
+
+
 def check_map(path, catalog_offset=None, samples=10):
     cat = pr.read_catalog(path, catalog_offset)
     print(f'{path}: {cat["num_tiles"]} tiles, catalog @ {cat["table_offset"]:#x}')
@@ -443,6 +476,7 @@ def main(argv=None):
     check_il_entries()
     check_node_rank()
     check_maplabel_styles()
+    check_hmi_text()
     if args.map:
         check_map(args.map, args.catalog_offset, args.samples)
     return 0

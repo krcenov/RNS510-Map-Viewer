@@ -53,6 +53,7 @@ import iof_reader as iofr
 import poi_db_reader as poidb
 import swl_5238_reader as swlfw
 from rns510_gui import BackgroundTask
+import rns510_hmi as hmi
 
 APP_TITLE = "RNS510 Map Viewer (read-only)"
 
@@ -127,8 +128,16 @@ def _save_last_iso_path(path):
     never block or crash a successful Open Map ISO -- it only means the
     "Load last ISO" button won't have anything to offer next time."""
     try:
+        with open(VIEWER_CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data["last_iso_path"] = path
+    try:
         with open(VIEWER_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump({"last_iso_path": path}, f)
+            json.dump(data, f, ensure_ascii=False, indent=1)
     except OSError:
         pass
 
@@ -163,6 +172,8 @@ FEA_ISO_PATH = "/DB/EEUZ.FEA"
 TMC_ISO_PATH = "/DB/EEU.TMC"
 TMC_HIGHLIGHT_COLOR = "#00b8d9"   # highlighted TMC location roads
 TMC_HIGHLIGHT_WIDTH = 5
+DEST_FLAG_COLOR = "#e0201b"       # destination flag pennant
+DEST_FLAG_POLE_COLOR = "#202020"
 TMC_MIN_JUMP_SPAN_DEG = 0.003     # TMC-code search loads at least this much around the stretch
 TMC_MIN_ZOOM_SPAN_M = 600         # ... and zooms to fit it, no closer than this
 # Address search query naming a TMC location: table code + number, "801 3209".
@@ -4750,8 +4761,17 @@ class App:
         # path it loads.
         self.last_iso_path = _load_last_iso_path()
 
+        # On-screen menus (rns510_hmi): destination, home, destination
+        # lists and Setup values, plus the open menu widgets.
+        self.hmi = hmi.HmiState(VIEWER_CONFIG_PATH)
+        self.hmi_widgets = []
+        self._hmi_hidden = []
+        # Map options "Traffic": show the highlighted TMC location.
+        self.show_traffic_var = tk.BooleanVar(value=True)
+
         self._build_menu()
         self._build_widgets()
+        self.hmi_apply_day_night()
         self._set_status("No ISO loaded. Use File > Open Map ISO...")
         self._set_controls_enabled(False)
         # Real bug found and fixed (later session): MapData.__init__()
@@ -5615,67 +5635,203 @@ class App:
     # -------------------------------------------------------- bezel actions
 
     def on_bezel_map(self):
-        """"MAP" hardware button -- the one bezel button with an obvious
-        sensible mapping for a map-only viewer: re-center/re-home the
-        current view (reset any pan offset), like a real unit's MAP
-        button returns to the map screen."""
+        """"MAP" key: back to the map (closing any menu); on the map itself
+        it shows or hides the map control bar (ControlBar_Map)."""
         if self.data is None or self.center_lon is None:
             self._set_status("MAP: nothing loaded yet -- search a place or enter lat/lon first.")
             return
-        self.pan_x = self.pan_y = 0.0
-        self._redraw()
-        self._set_status("MAP: view re-centered.")
+        bars = [w for w in self.hmi_widgets if isinstance(w, hmi.MapControlBar)]
+        others = [w for w in self.hmi_widgets if not isinstance(w, hmi.MapControlBar)]
+        if others:
+            for w in others:
+                self._hmi_destroy(w)
+            self._set_status("MAP")
+            return
+        if bars:
+            for w in bars:
+                self._hmi_destroy(w)
+        else:
+            hmi.MapControlBar(self)
 
     def on_bezel_nav(self):
-        """"NAV" hardware button (README §10 "v11 -> v12"): opens the
-        "Address entry" screen (AddressEntryDialog), matching the real
-        unit's own destination-entry workflow (reference photo #1) --
-        Country/City/Street/Number rows, each opening a letter-by-letter
-        keyboard (SpellerDialog, reference photo #2) with LIVE per-letter
-        enable/disable computed from the real cracked `.rt`/`eeu.cty`/
-        `eeu.ctr` data as the user types (see MapData.street_enabled_next_
-        chars()/PrefixNameIndex/road_index_reader.rt_enabled_next_chars()
-        for exactly how). Only the previously-decorative bezel buttons
-        RADIO/MEDIA/PHONE/TONE/TRAFFIC remain purely decorative -- this is
-        the first bezel button (besides MAP) with real, functional behavior."""
+        """"NAV" key: the navigation main menu (NavMainScreen). The country
+        list and street-name index for address entry load in the background
+        the first time."""
         if self.data is None:
             self._set_status("NAV: open a map ISO first (File > Open Map ISO...).")
             return
         if self._area_loading or self.busy:
             return
-        if self.data.address_data_ready:
-            AddressEntryDialog(self)
+        self.hmi_close_all()
+        screen = hmi.NavMainScreen(self)
+        if not self.data.address_data_ready:
+            self._hmi_load_address_data()
+        return screen
+
+    def _hmi_load_address_data(self, then=None):
+        if getattr(self, "_address_loading", False):
             return
-        self._begin_busy("NAV: loading address-entry data (country list + street name index)...")
+        self._address_loading = True
+        self._set_status("NAV: loading address-entry data (country list + street name index)...")
 
         def do_load(progress):
             self.data.load_address_entry_data(progress=progress)
 
         def done(result, error):
-            self._end_busy()
+            self._address_loading = False
             if error:
-                messagebox.showerror("NAV", "Could not load address-entry data: %s" % error)
                 self._set_status("NAV: failed to load address-entry data (%s)." % error)
                 return
             self._set_status("NAV: address-entry data ready.")
-            AddressEntryDialog(self)
+            if then:
+                then()
 
         BackgroundTask(self.root, do_load, self._set_status, done).start()
 
     def on_bezel_traffic(self):
-        self._set_status("TRAFFIC: no live traffic data available in this offline map-data viewer.")
+        """"TRAFFIC" key: traffic messages (none without a TMC broadcast)."""
+        self.hmi_close_all()
+        return hmi.TrafficScreen(self)
 
     def on_bezel_setup(self):
-        messagebox.showinfo(
-            "RNS510 Map Viewer -- About",
-            "%s\n\n"
-            "Read-only viewer for reverse-engineered VW RNS510 navigation map data.\n\n"
-            "RADIO / MEDIA / PHONE / TONE / TRAFFIC are decorative, styled after "
-            "the real unit's hardware bezel.\n"
-            "MAP re-centers the current view.\n"
-            "NAV opens the Address entry screen (Country/City/Street/Number, with a "
-            "live letter-by-letter keyboard) and can jump the map to a resolved address.\n"
-            "SETUP shows this dialog." % APP_TITLE)
+        """"SETUP" key: the Setup list."""
+        self.hmi_close_all()
+        return hmi.SetupMainScreen(self)
+
+    # ------------------------------------------------------- on-screen menus
+
+    def hmi_register(self, widget):
+        self.hmi_widgets.append(widget)
+        widget.bind("<Destroy>", lambda e, w=widget: self._hmi_forget(w, e), add="+")
+
+    def _hmi_forget(self, widget, event):
+        if event.widget is widget and widget in self.hmi_widgets:
+            self.hmi_widgets.remove(widget)
+
+    @staticmethod
+    def _hmi_destroy(widget):
+        try:
+            widget.destroy()
+        except tk.TclError:
+            pass
+
+    def hmi_close_all(self):
+        """Close every open menu (a hard key leaves the current menus)."""
+        for w in list(reversed(self.hmi_widgets)):
+            self._hmi_destroy(w)
+        self.hmi_widgets = []
+        self._hmi_hidden = []
+
+    def hmi_hide_screens_temporarily(self):
+        self._hmi_hidden = [w for w in self.hmi_widgets if w.winfo_exists() and w.winfo_ismapped()]
+        for w in self._hmi_hidden:
+            w.place_forget()
+
+    def hmi_restore_screens(self):
+        for w in self._hmi_hidden:
+            if w.winfo_exists():
+                w.place(relx=0, rely=0, relwidth=1, relheight=1)
+                w.lift()
+        self._hmi_hidden = []
+
+    def hmi_view_center(self):
+        """(lon, lat) at the centre of the map view."""
+        bbox = self._visible_bbox()
+        if bbox is None:
+            return (0.0, 0.0)
+        lon_min, lon_max, lat_min, lat_max = bbox
+        return ((lon_min + lon_max) / 2.0, (lat_min + lat_max) / 2.0)
+
+    def hmi_place_name(self, lon, lat):
+        """Name for a point: the smallest eeu.cty place containing it, else
+        its coordinates."""
+        cache = self.data.cty_cache if self.data is not None else None
+        if cache is not None:
+            near = cache.query(lon - 0.02, lon + 0.02, lat - 0.02, lat + 0.02,
+                               min_area=0.0, limit=20, max_area=CITY_MAX_AREA_DEG2)
+            near = [c for c in near if c.bbox[0] <= lon <= c.bbox[2] and c.bbox[1] <= lat <= c.bbox[3]]
+            if near:
+                near.sort(key=lambda c: (c.bbox[2] - c.bbox[0]) * (c.bbox[3] - c.bbox[1]))
+                return "%s (%.4f, %.4f)" % (near[0].name, lat, lon)
+        return "%.5f, %.5f" % (lat, lon)
+
+    def hmi_show_on_map(self, lon, lat):
+        """Centre the map on (lon, lat), loading the area if needed."""
+        self._update_breadcrumb_coords(lon, lat)
+        if (self.center_lon is not None and self.features
+                and abs(lon - self.center_lon) < 0.3 and abs(lat - self.center_lat) < 0.3):
+            # Close by: pan there and let the viewport check load tiles.
+            cx, cy = self._to_canvas_nopan(lon, lat)
+            w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+            self.pan_x, self.pan_y = w / 2.0 - cx, h / 2.0 - cy
+            self._redraw()
+            self._schedule_viewport_check()
+            return
+        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        span_m = ZOOM_LEVELS_M[nearest_zoom_level_index(self.scale, w, h)] if self.center_lon is not None else None
+        self._jump_to(lon, lat, zoom_span_m=span_m)
+
+    def hmi_go_to_destination(self, entry):
+        """Destination handler: make `entry` the destination (added to Last
+        destinations), close the menus and show it on the map. The viewer
+        has no route calculation, so guidance is the flag on the map."""
+        self.hmi.set_destination(hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"]))
+        self.hmi_close_all()
+        self.hmi_show_on_map(entry["lon"], entry["lat"])
+        self._set_status("NAV: destination %s (route guidance is not available in this viewer)." % entry["name"])
+
+    def hmi_open_address_entry(self, on_done=None):
+        if not self.data.address_data_ready:
+            self._hmi_load_address_data(then=lambda: AddressEntryDialog(self, on_done=on_done))
+            return None
+        return AddressEntryDialog(self, on_done=on_done)
+
+    def hmi_overview(self):
+        """Overview (OverallZoom): the 1:1,000,000 zoom step."""
+        self.set_zoom_step(next(i for i, (n, _l, _r) in enumerate(reversed(MAP_SCALE_STEPS))
+                                if n <= 1000000))
+
+    def set_zoom_step(self, idx):
+        """Jump straight to ZOOM_LEVELS_M[idx] around the screen centre."""
+        if self.center_lon is None:
+            return
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        idx = max(0, min(idx, len(ZOOM_LEVELS_M) - 1))
+        ratio = scale_for_zoom_span_m(ZOOM_LEVELS_M[idx], w, h) / self.scale
+        self.pan_x *= ratio
+        self.pan_y *= ratio
+        self.scale *= ratio
+        self.canvas.set_zoom_preview(self.scale, self.pan_x, self.pan_y)
+        self._schedule_zoom_redraw()
+        self._schedule_viewport_check()
+
+    def hmi_car_centre(self):
+        """Car centre: back to the point the map was last centred on."""
+        if self.center_lon is None:
+            return
+        self.pan_x = self.pan_y = 0.0
+        self._redraw()
+        self._schedule_viewport_check()
+
+    def hmi_map_option_changed(self):
+        if self.data is not None and self.center_lon is not None:
+            self._redraw()
+
+    def hmi_apply_day_night(self):
+        name = hmi.day_night_palette(self.hmi.settings.get("day_night", "Day"))
+        if name in PALETTE_NAMES and name != self.palette_var.get():
+            self.palette_var.set(name)
+            self._on_palette_changed()
+
+    def hmi_display_off(self):
+        self.hmi_close_all()
+        hmi.DisplayOffOverlay(self)
+
+    def hmi_about_text(self):
+        return ("%s\n\nRead-only viewer for reverse-engineered VW RNS510 navigation map data. "
+                "Menus follow the head unit's own HMI (firmware 1500).\n\n"
+                "NAV: navigation menu. MAP: map / map control bar. TRAFFIC: traffic messages. "
+                "SETUP: settings. Right knob: zoom. Left knob: power." % APP_TITLE)
 
     # -------------------------------------------------------------- state
 
@@ -7775,13 +7931,23 @@ class App:
 
         # Highlighted TMC location (tmc_highlight): a wide bright line over
         # the roads, added last so it draws on top of them.
-        if self.tmc_highlight:
+        if self.tmc_highlight and self.show_traffic_var.get():
             key = _hex_to_rgb01(TMC_HIGHLIGHT_COLOR) + (TMC_HIGHLIGHT_WIDTH,)
             buf = lines.setdefault(key, [])
             for pts in self.tmc_highlight:
                 xy = [self._to_canvas_nopan(lon, lat) for lon, lat in pts]
                 for (x0, y0), (x1, y1) in zip(xy, xy[1:]):
                     buf.extend((x0, y0, x1, y1))
+
+        # Destination flag (NAV menus): a pole with a red pennant.
+        dest = self.hmi.destination
+        if dest:
+            x, y = self._to_canvas_nopan(dest["lon"], dest["lat"])
+            pole = lines.setdefault(_hex_to_rgb01(DEST_FLAG_POLE_COLOR) + (3,), [])
+            pole.extend((x, y, x, y - 26))
+            flag = lines.setdefault(_hex_to_rgb01(DEST_FLAG_COLOR) + (4,), [])
+            for dy in range(2, 13, 3):
+                flag.extend((x + 1, y - 26 + dy, x + 15 - abs(dy - 7) * 2, y - 26 + dy))
 
         # Center/search marker -- orange circle with a directional triangle
         # outline (photos #3/#4's "current position" marker style; the
@@ -8900,11 +9066,15 @@ class AddressEntryDialog(tk.Frame):
 
     Details: wiki Map Viewer Tool."""
 
-    FIELDS = [("country", "Country"), ("city", "City/P.cd."), ("street", "Street")]
+    FIELDS = [("country", hmi.T(576)), ("city", hmi.T(575)), ("street", hmi.T(585))]
 
-    def __init__(self, app):
-        super().__init__(app.screen_frame, bg=SEARCH_PANEL_BG)
+    def __init__(self, app, on_done=None):
+        super().__init__(app.screen_frame, bg=hmi.HMI_BG)
         self.app = app
+        # on_done(entry): set instead of the destination handler (Home edit).
+        self.on_done = on_done
+        if hasattr(app, "hmi_register"):
+            app.hmi_register(self)
         self.active_speller = None
 
         self.values = {"country": "", "city": "", "street": "", "number": ""}
@@ -8912,55 +9082,55 @@ class AddressEntryDialog(tk.Frame):
         self.intersection = None
         self.value_vars = {k: tk.StringVar(value="") for k in self.values}
 
-        header = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        header = tk.Frame(self, bg=hmi.HMI_BG)
         header.pack(fill="x", padx=10, pady=(10, 4))
-        tk.Label(header, text="Address entry", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG,
-                 font=("Segoe UI", 13, "bold")).pack(side="left")
-        tk.Button(header, text="←", command=self.destroy, bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG,
-                  relief="raised", bd=1, width=3, cursor="hand2").pack(side="right")
+        tk.Label(header, text=hmi.T(578), bg=hmi.HMI_BG, fg=hmi.HMI_FG,
+                 font=hmi.HMI_TITLE_FONT).pack(side="left")
+        tk.Button(header, text="←", command=self.destroy, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG,
+                  relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER, width=3, cursor="hand2").pack(side="right")
 
-        rows = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        rows = tk.Frame(self, bg=hmi.HMI_BG)
         rows.pack(fill="x", padx=10, pady=4)
         rows.grid_columnconfigure(0, weight=1)
         rows.grid_columnconfigure(1, weight=2)
 
         self.row_buttons = {}
         for i, (key, label) in enumerate(self.FIELDS):
-            tk.Label(rows, text=label, bg=ADDR_LABEL_BG, fg=SEARCH_PANEL_FG, anchor="w",
+            tk.Label(rows, text=label, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, anchor="w",
                      font=("Segoe UI", 9), padx=8, pady=6).grid(row=i, column=0, sticky="nsew", pady=2, padx=(0, 4))
-            btn = tk.Button(rows, textvariable=self.value_vars[key], anchor="w", bg=ADDR_VALUE_BG,
-                             fg=SEARCH_PANEL_FG, font=("Segoe UI", 9), relief="flat", bd=0, padx=8, pady=6,
+            btn = tk.Button(rows, textvariable=self.value_vars[key], anchor="w", bg=hmi.HMI_BTN_BG,
+                             fg=hmi.HMI_FG, font=("Segoe UI", 9), relief="flat", bd=0, padx=8, pady=6,
                              cursor="hand2", command=lambda k=key: self._open_speller(k))
             btn.grid(row=i, column=1, sticky="nsew", pady=2)
             self.row_buttons[key] = btn
 
         num_row = i + 1
-        tk.Label(rows, text="Number", bg=ADDR_LABEL_BG, fg=SEARCH_PANEL_FG, anchor="w",
+        tk.Label(rows, text=hmi.T(579), bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, anchor="w",
                  font=("Segoe UI", 9), padx=8, pady=6).grid(row=num_row, column=0, sticky="nsew", pady=2, padx=(0, 4))
-        num_frame = tk.Frame(rows, bg=SEARCH_PANEL_BG)
+        num_frame = tk.Frame(rows, bg=hmi.HMI_BG)
         num_frame.grid(row=num_row, column=1, sticky="nsew", pady=2)
-        num_entry = tk.Entry(num_frame, textvariable=self.value_vars["number"], bg=ADDR_VALUE_BG,
-                              fg=SEARCH_PANEL_FG, insertbackground=SEARCH_PANEL_FG, relief="flat",
+        num_entry = tk.Entry(num_frame, textvariable=self.value_vars["number"], bg=hmi.HMI_BTN_BG,
+                              fg=hmi.HMI_FG, insertbackground=hmi.HMI_FG, relief="flat",
                               font=("Segoe UI", 9))
         num_entry.pack(side="left", fill="both", expand=True, ipady=4)
-        tk.Button(num_frame, text="Intersect.", command=self._on_intersect,
-                  bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG, relief="raised", bd=1,
+        tk.Button(num_frame, text=hmi.T(577), command=self._on_intersect,
+                  bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER,
                   font=("Segoe UI", 8), cursor="hand2").pack(side="left", padx=(6, 0))
 
         self.status_var = tk.StringVar(value="")
-        tk.Label(self, textvariable=self.status_var, bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
+        tk.Label(self, textvariable=self.status_var, bg=hmi.HMI_BG, fg=hmi.HMI_FG_DIM,
                  font=("Segoe UI", 8), anchor="w", wraplength=430, justify="left").pack(
             fill="x", padx=10, pady=(6, 0))
 
-        bottom = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        bottom = tk.Frame(self, bg=hmi.HMI_BG)
         bottom.pack(fill="x", padx=10, pady=12, side="bottom")
         for text, cmd in [
-            ("Save", self._on_decorative("Save")),
-            ("POI", self._on_decorative("POI")),
-            ("Map", self._on_decorative("Map")),
-            ("Start", self._on_start),
+            (hmi.T(583), self._on_save),
+            (hmi.T(582), self._on_poi),
+            (hmi.T(580), self._on_map),
+            (hmi.T(581) if on_done else hmi.T(584), self._on_start),
         ]:
-            b = self.app._make_pill_button(bottom, text, cmd)
+            b = hmi.hmi_button(bottom, text, cmd)
             b.pack(side="left", expand=True, fill="x", padx=3)
 
         # Show this screen INSIDE the simulated unit's own screen area,
@@ -9089,30 +9259,64 @@ class AddressEntryDialog(tk.Frame):
         already-proven `.il`/`eeu.rd`/`eeu.cty` infrastructure, not the
         `.rt`/`.ct` tries, for this final step -- see resolve_address()'s
         own docstring for why)."""
+        entry = self._resolve("Start")
+        if entry is None:
+            return
+        if self.on_done is not None:
+            self.destroy()
+            self.on_done(entry)
+            return
+        if hasattr(self.app, "hmi"):
+            self.app.hmi.set_destination(hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"]))
+        self.app._update_breadcrumb_coords(entry["lon"], entry["lat"])
+        self.app._jump_to(entry["lon"], entry["lat"])
+        self.app._set_status("NAV Start: jumped to %s (%.5f, %.5f)." % (entry["name"], entry["lon"], entry["lat"]))
+        if hasattr(self.app, "hmi_close_all"):
+            self.app.hmi_close_all()
+        else:
+            self.destroy()
+
+    def _resolve(self, action):
+        """The entered address as {"name", "lon", "lat"}, or None (with the
+        reason in the status line)."""
         city = self.values.get("city", "").strip()
         street = self.values.get("street", "").strip()
         number = self.values.get("number", "").strip()
         cross = self.intersection
         if cross is not None and self.value_vars["number"].get() == self._intersection_label(cross):
-            self.app._update_breadcrumb_coords(cross["lon"], cross["lat"])
-            self.app._jump_to(cross["lon"], cross["lat"])
-            self.app._set_status("NAV Start: jumped to %s x %s (%.5f, %.5f)." % (
-                street, cross["name"], cross["lon"], cross["lat"]))
-            self.destroy()
-            return
+            return {"name": "%s x %s" % (street, cross["name"]), "lon": cross["lon"], "lat": cross["lat"]}
         if not city and not street:
-            self.status_var.set("Start: enter at least a City or Street first.")
-            return
-        result = self.app.data.resolve_address(
-            self.values.get("country", ""), city, street, number)
+            self.status_var.set("%s: enter at least a City or Street first." % action)
+            return None
+        result = self.app.data.resolve_address(self.values.get("country", ""), city, street, number)
         if result is None:
-            self.status_var.set("Start: could not resolve %r / %r to a real location." % (city, street))
+            self.status_var.set("%s: could not resolve %r / %r to a real location." % (action, city, street))
+            return None
+        return {"name": result["label"], "lon": result["lon"], "lat": result["lat"]}
+
+    def _on_save(self):
+        """Save: store the address in the destination memory."""
+        entry = self._resolve(hmi.T(583))
+        if entry is not None:
+            self.app.hmi.add_to_memory(hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"]))
+            self.status_var.set("%s: %s" % (hmi.T(811), entry["name"]))
+
+    def _on_poi(self):
+        """POI: search POIs around the entered address."""
+        entry = self._resolve(hmi.T(582))
+        if entry is not None:
+            hmi.PoiLocationScreen(self.app, entry["lon"], entry["lat"], hmi.T(721, entry["name"]))
+
+    def _on_map(self):
+        """Map: show the address on the map with the Map/GPS crosshair, to
+        fine-tune the point before OK."""
+        entry = self._resolve(hmi.T(580))
+        if entry is None:
             return
-        self.app._update_breadcrumb_coords(result["lon"], result["lat"])
-        self.app._jump_to(result["lon"], result["lat"])
-        self.app._set_status("NAV Start: jumped to %s (%.5f, %.5f)." % (
-            result["label"], result["lon"], result["lat"]))
-        self.destroy()
+        on_ok = self.on_done or self.app.hmi_go_to_destination
+        self.app.hmi_close_all()
+        self.app.hmi_show_on_map(entry["lon"], entry["lat"])
+        hmi.MapGpsScreen(self.app, on_ok=on_ok)
 
 
 class IntersectionDialog(tk.Frame):
@@ -9123,19 +9327,21 @@ class IntersectionDialog(tk.Frame):
     double-click, then the panel closes."""
 
     def __init__(self, app, street, crossings, on_pick):
-        super().__init__(app.screen_frame, bg=SEARCH_PANEL_BG)
+        super().__init__(app.screen_frame, bg=hmi.HMI_BG)
         self.crossings = crossings
         self.on_pick = on_pick
-        header = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        if hasattr(app, "hmi_register"):
+            app.hmi_register(self)
+        header = tk.Frame(self, bg=hmi.HMI_BG)
         header.pack(fill="x", padx=10, pady=(10, 4))
-        tk.Label(header, text="Crossing %s (%d)" % (street, len(crossings)), bg=SEARCH_PANEL_BG,
-                 fg=SEARCH_PANEL_FG, font=("Segoe UI", 11, "bold")).pack(side="left")
-        tk.Button(header, text="←", command=self.destroy, bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG,
-                  relief="raised", bd=1, width=3, cursor="hand2").pack(side="right")
-        body = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        tk.Label(header, text="Crossing %s (%d)" % (street, len(crossings)), bg=hmi.HMI_BG,
+                 fg=hmi.HMI_FG, font=("Segoe UI", 11, "bold")).pack(side="left")
+        tk.Button(header, text="←", command=self.destroy, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG,
+                  relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER, width=3, cursor="hand2").pack(side="right")
+        body = tk.Frame(self, bg=hmi.HMI_BG)
         body.pack(fill="both", expand=True, padx=10, pady=4)
-        self.listbox = tk.Listbox(body, bg=ADDR_VALUE_BG, fg=SEARCH_PANEL_FG, font=("Segoe UI", 9),
-                                  selectbackground="#2b6cb0", activestyle="none", relief="flat",
+        self.listbox = tk.Listbox(body, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, font=("Segoe UI", 9),
+                                  selectbackground=hmi.HMI_BTN_ACTIVE, activestyle="none", relief="flat",
                                   highlightthickness=0)
         scroll = tk.Scrollbar(body, command=self.listbox.yview)
         self.listbox.configure(yscrollcommand=scroll.set)
@@ -9145,9 +9351,9 @@ class IntersectionDialog(tk.Frame):
             self.listbox.insert("end", c["name"])
         self.listbox.selection_set(0)
         self.listbox.bind("<Double-Button-1>", lambda e: self._ok())
-        bottom = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        bottom = tk.Frame(self, bg=hmi.HMI_BG)
         bottom.pack(fill="x", padx=10, pady=10, side="bottom")
-        app._make_pill_button(bottom, "OK", self._ok).pack(side="left", expand=True, fill="x", padx=3)
+        hmi.hmi_button(bottom, "OK", self._ok).pack(side="left", expand=True, fill="x", padx=3)
         self.place(relx=0, rely=0, relwidth=1, relheight=1)
         self.lift()
 
@@ -9182,7 +9388,7 @@ class SpellerDialog(tk.Frame):
     else here is plain Tk glue."""
 
     def __init__(self, app, field_key, initial_text, on_confirm, country_name="", city_name=""):
-        super().__init__(app.screen_frame, bg=SEARCH_PANEL_BG)
+        super().__init__(app.screen_frame, bg=hmi.HMI_BG)
         self.app = app
         self.field_key = field_key
         self.on_confirm = on_confirm
@@ -9193,55 +9399,57 @@ class SpellerDialog(tk.Frame):
         # below); never mutated here.
         self.country_name = country_name
         self.city_name = city_name
+        if hasattr(app, "hmi_register"):
+            app.hmi_register(self)
         self.text_var = tk.StringVar(value=(initial_text or "").upper())
         self.count_var = tk.StringVar(value="")
         self.key_buttons = {}
 
-        header = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        header = tk.Frame(self, bg=hmi.HMI_BG)
         header.pack(fill="x", padx=10, pady=(10, 0))
-        tk.Label(header, text="%s entry" % field_key.capitalize(), bg=SEARCH_PANEL_BG,
-                 fg=SEARCH_PANEL_FG, font=("Segoe UI", 13, "bold")).pack(side="left")
-        tk.Button(header, text="←", command=self.destroy, bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG,
-                  relief="raised", bd=1, width=3, cursor="hand2").pack(side="right")
+        tk.Label(header, text="%s entry" % field_key.capitalize(), bg=hmi.HMI_BG,
+                 fg=hmi.HMI_FG, font=hmi.HMI_TITLE_FONT).pack(side="left")
+        tk.Button(header, text="←", command=self.destroy, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG,
+                  relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER, width=3, cursor="hand2").pack(side="right")
 
-        top = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        top = tk.Frame(self, bg=hmi.HMI_BG)
         top.pack(fill="x", padx=10, pady=(10, 4))
-        entry = tk.Entry(top, textvariable=self.text_var, bg=ADDR_VALUE_BG, fg=SEARCH_PANEL_FG,
-                          insertbackground=SEARCH_PANEL_FG, relief="flat", font=("Segoe UI", 14),
-                          state="readonly", readonlybackground=ADDR_VALUE_BG, justify="left")
+        entry = tk.Entry(top, textvariable=self.text_var, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG,
+                          insertbackground=hmi.HMI_FG, relief="flat", font=("Segoe UI", 14),
+                          state="readonly", readonlybackground=hmi.HMI_BTN_BG, justify="left")
         entry.pack(side="left", fill="both", expand=True, ipady=6)
         tk.Label(top, textvariable=self.count_var, bg=STATUS_BADGE_BG, fg="white",
                  font=("Segoe UI", 9, "bold"), padx=8, pady=4).pack(side="left", padx=(6, 0))
-        tk.Button(top, text="⌫", command=self._backspace, bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG,
-                  relief="raised", bd=1, width=3, cursor="hand2").pack(side="left", padx=(6, 0))
+        tk.Button(top, text="⌫", command=self._backspace, bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG,
+                  relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER, width=3, cursor="hand2").pack(side="left", padx=(6, 0))
 
-        grid = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        grid = tk.Frame(self, bg=hmi.HMI_BG)
         grid.pack(padx=10, pady=6)
         for r, row in enumerate(SPELLER_KEYBOARD_ROWS):
             for c, key in enumerate(row):
                 b = tk.Button(grid, text=key, width=4, font=("Segoe UI", 11, "bold"),
                               command=lambda k=key: self._on_key(k),
-                              bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG, activebackground=BEZEL_BUTTON_ACTIVE_BG,
-                              disabledforeground="#5a5d63", relief="raised", bd=1, cursor="hand2")
+                              bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, activebackground=hmi.HMI_BTN_ACTIVE,
+                              disabledforeground="#5a5d63", relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER, cursor="hand2")
                 b.grid(row=r, column=c, padx=2, pady=2)
                 self.key_buttons[key] = b
 
-        bottom = tk.Frame(self, bg=SEARCH_PANEL_BG)
+        bottom = tk.Frame(self, bg=hmi.HMI_BG)
         bottom.pack(fill="x", padx=10, pady=(4, 10))
         tk.Button(bottom, text="$..% 0..9", command=self._decorative("Numeric/symbol keyboard"),
-                  bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG, relief="raised", bd=1,
+                  bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER,
                   font=("Segoe UI", 8), cursor="hand2").pack(side="left")
         tk.Button(bottom, text="⌨", command=self._decorative("Keyboard layout"),
-                  bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG, relief="raised", bd=1,
+                  bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER,
                   width=3, cursor="hand2").pack(side="left", padx=4)
         tk.Button(bottom, text="ABC/АБВ", command=self._decorative("Cyrillic input"),
-                  bg=BEZEL_BUTTON_BG, fg=BEZEL_BUTTON_FG, relief="raised", bd=1,
+                  bg=hmi.HMI_BTN_BG, fg=hmi.HMI_FG, relief="flat", bd=0, highlightthickness=1, highlightbackground=hmi.HMI_BTN_BORDER,
                   font=("Segoe UI", 8), cursor="hand2").pack(side="left", padx=4)
-        self.ok_button = self.app._make_pill_button(bottom, "OK", self._on_ok)
+        self.ok_button = hmi.hmi_button(bottom, "OK", self._on_ok)
         self.ok_button.pack(side="right")
 
         self.status_var = tk.StringVar(value="")
-        tk.Label(self, textvariable=self.status_var, bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
+        tk.Label(self, textvariable=self.status_var, bg=hmi.HMI_BG, fg=hmi.HMI_FG_DIM,
                  font=("Segoe UI", 8), wraplength=320, justify="left").pack(fill="x", padx=10, pady=(0, 8))
 
         self._recompute()
