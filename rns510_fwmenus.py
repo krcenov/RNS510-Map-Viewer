@@ -570,39 +570,46 @@ def map_gps(app, on_ok, title=None):
     ov = FwOverlay(app, "Menu_NAV_DEST_INPUT_MAP_GPS_MAIN", regions, handlers={
         "OK_Button_1": ok, "Save_Button_1": save, "GPS_Button_1": gps,
         "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1), "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
-        "RocketZoom_Button_1": app.hmi_overview}, texts=texts, extra=lambda cw, ch: _crosshair(app))
+        "RocketZoom_Button_1": app.hmi_overview}, texts=texts,
+        extra=lambda cw, ch: _crosshair(app, getattr(app, "_drag_start", None) is not None))
     # This screen's map has its own centre point (400, 265): the crosshair
     # sits there while it is open.
     app.set_map_focus(MAP_GPS_SCREEN)
     ov._on_destroy = [lambda: app.set_map_focus(MAP_SCREEN)]
     ov.refresh()
-    last = [None]
+    last = [None, False]
 
     def tick():
         if not ov.winfo_exists():
             return
         t = pos_text()
+        dragging = getattr(app, "_drag_start", None) is not None
         if t != last[0]:
             last[0] = t
             ov.set_content({"Text_1": t})
-        app.root.after(400, tick)
+        elif dragging != last[1]:
+            ov.refresh()
+        last[1] = dragging
+        app.root.after(200 if dragging else 400, tick)
     tick()
     return ov
 
 
-def _crosshair(app):
-    """The red crosshair at the map's centre point (one GL quad)."""
-    from PIL import ImageDraw
-    size = 48
-    im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    c = size // 2
-    col = (216, 38, 44, 255)
-    for a, b in ((2, c - 8), (c + 8, size - 3)):
-        d.rectangle([c - 1, a, c + 1, b], fill=col)
-        d.rectangle([a, c - 1, b, c + 1], fill=col)
+def _crosshair(app, pressed=False):
+    """The Map/GPS graticule at the map's centre point (one GL quad): the
+    skin image its WMap names (GraticuleAppearanceUp, or ...Pressed while
+    the map is dragged), scaled with the screen."""
+    node = hfw.find_node(app.hmi_fw.screens[MAP_GPS_SCREEN], "Map_1") or {}
+    img = app.hmi_fw.skin.image(node.get("GraticuleAppearancePressed" if pressed else "GraticuleAppearanceUp",
+                                         11006 if pressed else 11007))
+    if img is None:
+        return []
+    cv = app.canvas
+    sx, sy = max(cv.winfo_width(), 1) / 800.0, max(cv.winfo_height(), 1) / 480.0
+    w, h = max(1, int(round(img.width * sx))), max(1, int(round(img.height * sy)))
     fx, fy = app.map_focus_px()
-    return [(im, int(round(fx)) - c, int(round(fy)) - c, size, size)]
+    return [(img.convert("RGBA").resize((w, h), Image.LANCZOS), int(round(fx - w / 2.0)), int(round(fy - h / 2.0)),
+             w, h)]
 
 
 # --------------------------------------------------------------------- POI
