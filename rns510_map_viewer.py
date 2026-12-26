@@ -600,25 +600,32 @@ def layers_for_scale(scale, available):
 # point, before any pan/zoom-triggered reload happens.
 DEFAULT_JUMP_SPAN_DEG = 0.3
 
-# Real-hardware-style discrete zoom levels (README §10 "v17 -> v18", user's
-# explicit request): the mouse-wheel zoom steps through this fixed table of
-# real-world distances -- matching how the actual RNS510's zoom
-# knob/buttons work -- instead of the previous continuous
-# `scale *= 1.15`-per-tick zoom. Ordered widest (most zoomed OUT) to
-# narrowest (most zoomed IN); `scale_for_zoom_span_m()` converts a span here
-# into a `scale` (pixels/degree) value, and `nearest_zoom_level_index()`
-# finds the table entry closest to the CURRENT `scale`, so stepping always
-# advances exactly one real level regardless of how `self.scale` was last
-# set (a discrete step, a jump's fixed default below, or -- in tests -- an
-# arbitrary direct assignment).
-ZOOM_LEVELS_M = (
-    500_000.0, 400_000.0, 300_000.0, 200_000.0, 150_000.0,
-    100_000.0, 75_000.0, 50_000.0, 40_000.0, 30_000.0,
-    20_000.0, 15_000.0, 10_000.0, 7_500.0, 5_000.0,
-    4_000.0, 3_000.0, 2_000.0, 1_500.0, 1_000.0,
-    750.0, 500.0, 400.0, 300.0, 200.0,
-    150.0, 100.0, 75.0, 50.0, 25.0,
+# The head unit's own zoom steps: DBAL.OUT's `map_scale_table_eurometric`
+# (map disc, dbal/V010_015), 13 records of (scale 1:n, zoom label, road
+# layer drawn at that scale: 0 = mp0 .. 4 = mg4). See the wiki's
+# "Zoom Levels and Detail" page.
+MAP_SCALE_STEPS = (
+    (5_000, "50m", 0), (10_000, "100m", 0), (20_000, "200m", 0),
+    (50_000, "500m", 1), (100_000, "1km", 1), (200_000, "2km", 2),
+    (500_000, "5km", 3), (1_000_000, "10km", 3), (2_000_000, "20km", 4),
+    (5_000_000, "50km", 4), (10_000_000, "100km", 4), (20_000_000, "200km", 4),
+    (50_000_000, "500km", 4),
 )
+# Height of the unit's 6.5" 5:3 screen: a 1:n step spans n x this many
+# metres across the canvas's smaller dimension (1:5000 -> 423 m).
+SCREEN_HEIGHT_M = 0.0849
+# Discrete zoom levels the mouse wheel steps through (span in metres of the
+# smaller canvas dimension), widest first: the real steps above.
+ZOOM_LEVELS_M = tuple(n * SCREEN_HEIGHT_M for n, _, _ in reversed(MAP_SCALE_STEPS))
+# Road layer name for each table layer number.
+ROAD_LAYER_BY_LEVEL = {0: "mp0", 1: "mg1", 2: "mg2", 3: "mg3", 4: "mg4"}
+
+
+def map_scale_step(scale, width_px, height_px):
+    """The MAP_SCALE_STEPS record nearest (log scale) to a view scale."""
+    i = nearest_zoom_level_index(scale, width_px, height_px)
+    return MAP_SCALE_STEPS[len(MAP_SCALE_STEPS) - 1 - i]
+
 
 # The zoom level a freshly-jumped-to location (search result, address entry
 # "Start", etc.) opens at -- user's explicit request ("make the start zoom
@@ -627,7 +634,7 @@ ZOOM_LEVELS_M = (
 # (App._initial_scale(), kept below as a general-purpose framing utility --
 # still used elsewhere, e.g. by tests that frame a specific ground-truth
 # area -- just no longer what a live jump uses for its OWN display scale).
-DEFAULT_ZOOM_SPAN_M = 5_000.0
+DEFAULT_ZOOM_SPAN_M = 50_000 * SCREEN_HEIGHT_M   # the 1:50,000 ("500m") step, ~4.2 km
 
 # Power-on destination (App.on_power_button()/_open_iso_path()): "show the
 # map in the centre of Sofia" once a fresh ISO finishes loading, the real
@@ -867,6 +874,7 @@ MAX_AREA_LABELS = 40
 AREA_TEX_MARGIN = 0.25        # texture extends this fraction past each screen edge
 FEA_MAX_CELLS = 48            # parcels per view before a coarser fea layer is used
 FEA_PARCEL_CACHE = 3000
+
 TURN_BAN_COLOR = "#ff2d55"
 TURN_BAN_DOT_SIZE = 7.0
 # "Signposts" mode: a dot where a signed road meets the junction its sign
@@ -976,6 +984,94 @@ MAX_FEA_SHIELDS = 30
 FEA_SHIELD_MIN_GAP_PX = 48
 CITY_DOT_COLOR = "#20304a"       # dark navy square markers (photo #4 style, adapted to light bg)
 CITY_LABEL_COLOR = "#141c28"
+
+# Outline colours drawn under the arterial / secondary / named / unnamed road
+# tiers (None = no outline, the Custom look). Set by apply_palette().
+ARTERIAL_OUTLINE_COLOR = None
+SECONDARY_OUTLINE_COLOR = None
+ROAD_OUTLINE_MAJOR = None
+ROAD_OUTLINE_UNNAMED = None
+# (fill width, outline width) per tier when an outline is drawn.
+ROAD_TIER_WIDTHS = {"arterial": (2.0, 3.6), "secondary": (1.6, 3.0),
+                    "named": (1.6, 2.8), "unnamed": (1.0, 2.2)}
+
+# Map palettes ("Palette" dropdown). Day and Night are the head unit's own
+# colours from firmware 1500's mapconfig_day.xml / mapconfig_night.xml
+# (A_HDD.frg): RoadNetwork/Design/Class0-4 for the road tiers (highway,
+# arterial, secondary, named, unnamed), Feature/* for areas and lines,
+# Labeling/Colors/Label_custom_10/11/13 for city / road / area text.
+# Custom is this viewer's own original look.
+def _day_night(bg, roads, ferry, water, city, wood, park, airport, airportroad,
+               hospital, parking, industry, beach, river, border, railway,
+               labels, city_dot):
+    (c0, o0), (c1, o1), (c2, o2), (c3, o3), (c4, o4) = roads
+    return {
+        "BG_COLOR": bg, "HIGHWAY_COLOR": c0, "HIGHWAY_BORDER_COLOR": o0,
+        "ARTERIAL_COLOR": c1, "ARTERIAL_OUTLINE_COLOR": o1,
+        "SECONDARY_COLOR": c2, "SECONDARY_OUTLINE_COLOR": o2,
+        "ROAD_COLOR_MAJOR": c3, "ROAD_OUTLINE_MAJOR": o3,
+        "ROAD_COLOR_UNNAMED": c4, "ROAD_OUTLINE_UNNAMED": o4,
+        "FERRY_COLOR": ferry, "AREA_WATER": water,
+        "AREA_FILLS": {125: water, 80: water, 75: water, 90: water, 95: water, 110: bg,
+                       35: city, 10: wood, 12: wood, 14: wood, 55: park, 204: park,
+                       150: airport, 201: hospital, 202: parking, 203: parking,
+                       206: parking, 207: industry, 208: parking, 210: parking,
+                       211: park, 214: beach},
+        "AREA_OTHER_FILL": industry,
+        "AREA_LINES": {90: (river, 2), 95: (river, 1), 183: (border, 2),
+                       200: (railway, 1), 155: (airportroad, 1)},
+        "AREA_LABEL_COLORS": {t: labels[2] for t in AREA_LABEL_COLORS},
+        "ROAD_LABEL_COLOR": labels[1], "CITY_LABEL_COLOR": labels[0],
+        "CITY_DOT_COLOR": city_dot,
+    }
+
+
+PALETTES = {
+    "Day": _day_night(
+        "#d8e0d0",
+        (("#f0f0f0", "#204098"), ("#e0e010", "#707070"), ("#f8f8b0", "#686868"),
+         ("#f8f8f8", "#787878"), ("#c8c8c8", "#787878")),
+        "#30469e", "#80a8c8", "#c8b898", "#90c090", "#88a870", "#989898", "#b8b8b8",
+        "#a8a8a8", "#a09070", "#b4b4b4", "#d0df93", "#80a8c8", "#484810", "#787878",
+        ("#000000", "#000000", "#3828b8"), "#503828"),
+    "Night": _day_night(
+        "#101818",
+        (("#b0b0c0", "#2848b0"), ("#a09000", "#c8c8c8"), ("#706840", "#a0a0a0"),
+         ("#484848", "#888888"), ("#282828", "#585858")),
+        "#183080", "#282848", "#383010", "#002818", "#002010", "#282828", "#404040",
+        "#303030", "#181800", "#282828", "#303050", "#282848", "#283010", "#586464",
+        ("#f0f0f0", "#f0f0f0", "#a59cff"), "#908080"),
+}
+PALETTES["Custom"] = {k: (dict(v) if isinstance(v, dict) else v)
+                      for k, v in ((k, globals()[k]) for k in PALETTES["Day"])}
+PALETTE_NAMES = ("Day", "Night", "Custom")
+DEFAULT_PALETTE = "Day"
+CURRENT_PALETTE = "Custom"
+
+
+def apply_palette(name):
+    """Switch the module-level map colours to palette `name`. Render plans
+    are keyed by the palette name (App._current_plan_key()), so cached
+    plans are rebuilt with the new colours."""
+    global CURRENT_PALETTE
+    for k, v in PALETTES[name].items():
+        globals()[k] = dict(v) if isinstance(v, dict) else v
+    CURRENT_PALETTE = name
+
+
+def road_bucket_order():
+    """Line-bucket keys of the road tiers in draw order for the current
+    palette: every outline first (minor to major), then every fill (minor
+    to major), so outlines never cover another road's fill."""
+    w = ROAD_TIER_WIDTHS
+    tiers = [(ROAD_COLOR_UNNAMED, ROAD_OUTLINE_UNNAMED, w["unnamed"]),
+             (ROAD_COLOR_MAJOR, ROAD_OUTLINE_MAJOR, w["named"]),
+             (SECONDARY_COLOR, SECONDARY_OUTLINE_COLOR, w["secondary"]),
+             (ARTERIAL_COLOR, ARTERIAL_OUTLINE_COLOR, w["arterial"]),
+             (HIGHWAY_COLOR, HIGHWAY_BORDER_COLOR, (2.2, 4.8))]
+    outlines = [_rgb_key(o, ow) for _, o, (fw, ow) in tiers if o]
+    fills = [_rgb_key(c, fw) for c, _, (fw, ow) in tiers]
+    return outlines + fills
 MARKER_FILL = "#e8821b"          # orange current-position marker (photos #3/#4)
 MARKER_OUTLINE = "#8a4c0a"
 PICK_MARK_COLOR = "#c2185b"      # magenta ring/number for click-to-identify picks (v6 -> v7) -- distinct
@@ -3502,7 +3598,22 @@ class MapData:
                 out.append(text)
         return out
 
-    def fea_features(self, lon0, lat0, lon1, lat1, max_cells=FEA_MAX_CELLS):
+    def fea_scale_choice(self, scale_denominator):
+        """(layer, scale index) of the eeuz.fea scale nearest a map scale
+        1:n; a layer's `scales` x 100 are 1:n denominators (layer 0's 50..500
+        = 1:5,000..1:50,000, matching DBAL's map_scale_table_eurometric)."""
+        fea = self._fea_file()
+        if fea is None:
+            return None
+        best = None
+        for li, L in enumerate(fea.layers):
+            for i, sc in enumerate(L.scales):
+                d = abs(math.log(sc * 100.0) - math.log(max(scale_denominator, 1.0)))
+                if best is None or d < best[0]:
+                    best = (d, li, i)
+        return best[1], best[2]
+
+    def fea_features(self, lon0, lat0, lon1, lat1, max_cells=FEA_MAX_CELLS, scale_denominator=None):
         """Background-map features (feature_reader.Feature) for a degree
         bbox, from the finest eeuz.fea layer that covers it in at most
         `max_cells` parcels; [] if eeuz.fea is unavailable. Parcels are
@@ -3510,7 +3621,14 @@ class MapData:
         fea = self._fea_file()
         if fea is None:
             return []
-        li = fea.layer_for_bbox(lon0, lat0, lon1, lat1, max_cells)
+        bit = None
+        if scale_denominator:
+            # The head unit's own rule: the layer serving this scale, and
+            # only features whose scaleFlag has this scale's bit.
+            li, i = self.fea_scale_choice(scale_denominator)
+            bit = 1 << i
+        else:
+            li = fea.layer_for_bbox(lon0, lat0, lon1, lat1, max_cells)
         r = fea.cell_range(li, lon0, lat0, lon1, lat1)
         if r is None:
             return []
@@ -3526,7 +3644,7 @@ class MapData:
                     except (ValueError, zlib.error):
                         feats = []
                 cache[key] = feats
-                out.extend(feats)
+                out.extend(feats if bit is None else [f for f in feats if f.scale_flags & bit])
         while len(cache) > FEA_PARCEL_CACHE:
             cache.pop(next(iter(cache)))
         return out
@@ -4969,6 +5087,7 @@ class MapGLFrame(OpenGLFrame):
             # resize matters, so this only guards a rare startup-ordering
             # edge case, not normal use.
             return
+        GL.glClearColor(*self._bg_color_gl, 1.0)
         GL.glClear(GL.GL_COLOR_BUFFER_BIT)
 
         if self._splash_tex_id is not None:
@@ -5371,6 +5490,17 @@ class App:
         # the roads, plus water/park/island names. Toggling is a plain redraw.
         self.show_land_water_var = tk.BooleanVar(value=True)
 
+        # "Palette" dropdown: Day / Night (the head unit's own map colours)
+        # or Custom (this viewer's original look). Day by default.
+        self.palette_var = tk.StringVar(value=DEFAULT_PALETTE)
+        apply_palette(DEFAULT_PALETTE)
+
+        # "Real zoom layers" checkbox: draw only the road layer the head
+        # unit's own scale table picks for the current zoom step
+        # (MAP_SCALE_STEPS), within the checked "Show layers" boxes. Off =
+        # every checked layer at every zoom (the earlier checkbox-only mode).
+        self.real_zoom_var = tk.BooleanVar(value=True)
+
         # Last-opened-ISO path (this session), read once at startup from
         # VIEWER_CONFIG_PATH -- see that constant's own comment. None if
         # nothing's been opened yet (or the config file is missing/corrupt).
@@ -5712,6 +5842,25 @@ class App:
             activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
             font=("Segoe UI", 9), highlightthickness=0)
         self.show_land_water_cb.pack(side="left", padx=(10, 0))
+
+        # ---- "Real zoom layers" checkbox ---- see real_zoom_var.
+        self._status_divider(data_row)
+        self.real_zoom_cb = tk.Checkbutton(
+            data_row, text="Real zoom layers", variable=self.real_zoom_var,
+            onvalue=True, offvalue=False, command=self._on_layer_visibility_changed,
+            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG, activebackground=SEARCH_PANEL_BG,
+            activeforeground=SEARCH_PANEL_FG, selectcolor="#0f2130",
+            font=("Segoe UI", 9), highlightthickness=0)
+        self.real_zoom_cb.pack(side="left", padx=(10, 0))
+
+        # ---- "Palette" dropdown ---- see palette_var.
+        self._status_divider(data_row)
+        tk.Label(data_row, text="Palette:", bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM,
+                 font=("Segoe UI", 9)).pack(side="left", padx=(10, 4))
+        self.palette_combo = ttk.Combobox(data_row, textvariable=self.palette_var, values=PALETTE_NAMES,
+                                          state="readonly", width=7, font=("Segoe UI", 9))
+        self.palette_combo.pack(side="left")
+        self.palette_combo.bind("<<ComboboxSelected>>", lambda e: self._on_palette_changed())
 
         # ---- "Show POIs" checkbox (README §10 "v19 -> v20") ----
         # Real POIs (gas stations, hotels, restaurants, airports, ...)
@@ -6184,6 +6333,16 @@ class App:
             text = ("%.0f km" if km >= 10 else "%.1f km") % km
         else:
             text = "%d m" % int(nice_m)
+        # On one of the head unit's own zoom steps, show its label (the
+        # distance 1 cm of the real screen covers) with a bar that long.
+        w = max(self.canvas.winfo_width(), 1)
+        h = max(self.canvas.winfo_height(), 1)
+        n, label, _ = map_scale_step(self.scale, w, h)
+        step_scale = scale_for_zoom_span_m(n * SCREEN_HEIGHT_M, w, h)
+        if abs(math.log(step_scale / self.scale)) < 0.02:
+            label_m = float(label[:-2]) * 1000 if label.endswith("km") else float(label[:-1])
+            text = label.replace("km", " km") if label.endswith("km") else label[:-1] + " m"
+            bar_px = max(4.0, min(78.0, label_m / meters_per_px))
         self.scale_text_var.set(text)
         y = 4
         c.create_line(4, y, 4 + bar_px, y, fill="white", width=2)
@@ -6999,6 +7158,11 @@ class App:
             self._gl_font_cache[key] = font
         return font
 
+    def _scale_denominator(self, w, h):
+        """The current view as a map scale 1:n (n = metres the smaller canvas
+        dimension spans / the real screen's height)."""
+        return span_m_for_scale(self.scale, w, h) / SCREEN_HEIGHT_M
+
     def _build_area_layer(self, w, h):
         """Rasterize the eeuz.fea background map for the current view into
         one RGBA image. Returns (image, x0, y0, label_candidates) with
@@ -7011,7 +7175,8 @@ class App:
         tw, th = w + 2 * mx, h + 2 * my
         lon_min, lon_max, lat_min, lat_max = compute_visible_bbox(
             self.center_lon, self.center_lat, self.scale, self.pan_x, self.pan_y, tw, th)
-        feats = self.data.fea_features(lon_min, lat_min, lon_max, lat_max)
+        feats = self.data.fea_features(lon_min, lat_min, lon_max, lat_max,
+                                       scale_denominator=self._scale_denominator(w, h))
         if not feats:
             return None
         x0, y0 = -self.pan_x - mx, -self.pan_y - my
@@ -7066,7 +7231,8 @@ class App:
             return []
         lon_min, lon_max, lat_min, lat_max = vb
         out = []
-        for f in self.data.fea_features(lon_min, lat_min, lon_max, lat_max):
+        for f in self.data.fea_features(lon_min, lat_min, lon_max, lat_max,
+                                        scale_denominator=self._scale_denominator(w, h)):
             info = fear.route_label_info(f)
             if info is None or not f.names:
                 continue
@@ -7317,7 +7483,9 @@ class App:
         # "lines"/"dots": {(r,g,b,width_or_size): [x,y,x,y,...]}, all in
         # NO-PAN projected space (see MapGLFrame's own docstring).
         self._redraw_state = {
-            "lines": {},
+            # Road tier buckets pre-registered in palette draw order
+            # (road_bucket_order()): all outlines, then all fills.
+            "lines": {k: [] for k in road_bucket_order()},
             "dashed_lines": {},
             "dots": {},
             # Road-segment vertices, as numpy chunks per bucket key, one
@@ -7351,7 +7519,8 @@ class App:
         return (self.connected_roads_var.get(), self.show_junctions_var.get(),
                 self.data is not None and self.data.si_records is not None,
                 self.show_speed_limits_var.get(), self.show_turn_bans_var.get(),
-                self.show_signposts_var.get(), self.show_traffic_signs_var.get())
+                self.show_signposts_var.get(), self.show_traffic_signs_var.get(),
+                CURRENT_PALETTE)
 
     def _warm_render_plans(self, features, plan_key):
         """Build and cache the tile render plans (_tile_block_plan()) for a
@@ -7554,21 +7723,33 @@ class App:
                               kid((_RK_EDGES, 0, _rgb_key(HIGHWAY_COLOR, 2.2))))
                 add(mw, 0, gb, 0, n - 1)
                 add(mw, 1, gf, 0, n - 1)
+            tw = ROAD_TIER_WIDTHS
             art = road & ~is_mw & is_art
             if art.any():
-                g = np.where(rank >= 2, kid((_RK_EDGES, 0, _rgb_key(ARTERIAL_COLOR, 2.0))),
-                             kid((_RK_EDGES, 0, _rgb_key(SECONDARY_COLOR, 1.6))))
-                add(art, 0, g, 0, n - 1)
+                # Palette outlines (Day/Night) go under the fill, same edges.
+                if ARTERIAL_OUTLINE_COLOR and SECONDARY_OUTLINE_COLOR:
+                    go = np.where(rank >= 2,
+                                  kid((_RK_EDGES, 0, _rgb_key(ARTERIAL_OUTLINE_COLOR, tw["arterial"][1]))),
+                                  kid((_RK_EDGES, 0, _rgb_key(SECONDARY_OUTLINE_COLOR, tw["secondary"][1]))))
+                    add(art, 0, go, 0, n - 1)
+                g = np.where(rank >= 2, kid((_RK_EDGES, 0, _rgb_key(ARTERIAL_COLOR, tw["arterial"][0]))),
+                             kid((_RK_EDGES, 0, _rgb_key(SECONDARY_COLOR, tw["secondary"][0]))))
+                add(art, 1, g, 0, n - 1)
             plain = road & ~is_mw & ~is_art
             if plain.any():
+                paved = plain & ~unpaved
+                if ROAD_OUTLINE_MAJOR and ROAD_OUTLINE_UNNAMED and paved.any():
+                    go = np.where(named, kid((_RK_EDGES, 0, _rgb_key(ROAD_OUTLINE_MAJOR, tw["named"][1]))),
+                                  kid((_RK_EDGES, 0, _rgb_key(ROAD_OUTLINE_UNNAMED, tw["unnamed"][1]))))
+                    add(paved, 0, go, 0, n - 1)
                 g = np.empty(m, dtype=np.int64)
                 for t in (0, 1):
                     for nm in (False, True):
-                        style = (ROAD_COLOR_MAJOR, 1.6) if nm else (ROAD_COLOR_UNNAMED, 1.0)
+                        style = (ROAD_COLOR_MAJOR, tw["named"][0]) if nm else (ROAD_COLOR_UNNAMED, tw["unnamed"][0])
                         sel = plain & (unpaved == bool(t)) & (named == nm)
                         if sel.any():
                             g[sel] = kid((_RK_EDGES, t, _rgb_key(*style)))
-                add(plain, 0, g, 0, n - 1)
+                add(plain, 1, g, 0, n - 1)
         else:
             g = np.empty(m, dtype=np.int64)
             for radius, sel in ((1.6, n >= 60), (1.3, (n < 60) & (n >= 15)),
@@ -7901,33 +8082,50 @@ class App:
         elif lines_drawn and is_arterial:
             # Arterial tier (rank 1-2): single tone, no border, split by
             # rank itself (see ARTERIAL_COLOR/SECONDARY_COLOR).
-            color, width = (ARTERIAL_COLOR, 2.0) if seginfo.rank >= 2 else (SECONDARY_COLOR, 1.6)
-            entries.append(((_RK_EDGES, 0, _rgb_key(color, width)), 0, n - 1))
+            tw = ROAD_TIER_WIDTHS["arterial" if seginfo.rank >= 2 else "secondary"]
+            color = ARTERIAL_COLOR if seginfo.rank >= 2 else SECONDARY_COLOR
+            outline = ARTERIAL_OUTLINE_COLOR if seginfo.rank >= 2 else SECONDARY_OUTLINE_COLOR
+            if outline:
+                entries.append(((_RK_EDGES, 0, _rgb_key(outline, tw[1])), 0, n - 1))
+            entries.append(((_RK_EDGES, 0, _rgb_key(color, tw[0])), 0, n - 1))
         elif lines_drawn:
             # Plain tier: per-edge named/unnamed color, batched into runs of
             # consecutive edges sharing one (color, width). Unpaved (eeu.si
             # `paved`, this tier only -- see UNPAVED_DASH_*) goes to the
             # dashed_lines target instead.
             target = 1 if (seginfo is not None and not seginfo.paved) else 0
+            fill_start = len(entries)
+            tw = ROAD_TIER_WIDTHS
             if not named_ranges or (len(named_ranges) == 1 and named_ranges[0][0] <= 0
                                     and named_ranges[0][1] >= n - 1):
                 # Common case: no name ranges at all, or one covering every
                 # point -- every edge gets the same style, one run.
                 named = named_ranges and named_ranges[0][2]
-                style = (ROAD_COLOR_MAJOR, 1.6) if named else (ROAD_COLOR_UNNAMED, 1.0)
+                style = (ROAD_COLOR_MAJOR, tw["named"][0]) if named else (ROAD_COLOR_UNNAMED, tw["unnamed"][0])
                 entries.append(((_RK_EDGES, target, _rgb_key(*style)), 0, n - 1))
             else:
                 run_start = 0
                 run_style = None
                 for a in range(n - 1):
                     named = _name_at_point(named_ranges, a) or _name_at_point(named_ranges, a + 1)
-                    style = (ROAD_COLOR_MAJOR, 1.6) if named else (ROAD_COLOR_UNNAMED, 1.0)
+                    style = (ROAD_COLOR_MAJOR, tw["named"][0]) if named else (ROAD_COLOR_UNNAMED, tw["unnamed"][0])
                     if run_style is None:
                         run_style = style
                     elif style != run_style:
                         entries.append(((_RK_EDGES, target, _rgb_key(*run_style)), run_start, a))
                         run_start, run_style = a, style
                 entries.append(((_RK_EDGES, target, _rgb_key(*run_style)), run_start, n - 1))
+            # Palette outlines (Day/Night) for paved plain roads: the same
+            # runs, outline colour, placed before the fills.
+            if target == 0 and ROAD_OUTLINE_MAJOR and ROAD_OUTLINE_UNNAMED:
+                major = _rgb_key(ROAD_COLOR_MAJOR, tw["named"][0])
+                outl = []
+                for (kind, tgt, key), a0, a1 in entries[fill_start:]:
+                    if key == major:
+                        outl.append(((kind, tgt, _rgb_key(ROAD_OUTLINE_MAJOR, tw["named"][1])), a0, a1))
+                    else:
+                        outl.append(((kind, tgt, _rgb_key(ROAD_OUTLINE_UNNAMED, tw["unnamed"][1])), a0, a1))
+                entries[fill_start:fill_start] = outl
 
         labels = []
         for start, rng_end, name in ranges:
@@ -9264,7 +9462,21 @@ class App:
         own docstring). All-checked (the default) returns the full
         ALL_LAYERS set, which is a no-op restriction -- every layer
         `available_layers()` reports gets pooled, at every scale."""
-        return {layer for layer, var in self.layer_visible.items() if var.get()}
+        checked = {layer for layer, var in self.layer_visible.items() if var.get()}
+        if not self.real_zoom_var.get() or self.data is None or self.center_lat is None:
+            return checked
+        # Real zoom layers: the head unit's scale table picks one road layer
+        # per zoom step; if that layer is unchecked or not loaded yet, the
+        # nearest usable one (coarser on a tie) stands in.
+        w = max(self.canvas.winfo_width(), 1)
+        h = max(self.canvas.winfo_height(), 1)
+        want = map_scale_step(self.scale, w, h)[2]
+        usable = [lv for lv, name in ROAD_LAYER_BY_LEVEL.items()
+                  if name in checked and name in self.data.available_layers()]
+        if not usable:
+            return checked
+        best = min(usable, key=lambda lv: (abs(lv - want), -lv))
+        return {ROAD_LAYER_BY_LEVEL[best]}
 
     def _on_layer_visibility_changed(self):
         """Checkbutton command: toggling ANY layer checkbox immediately
@@ -9319,6 +9531,16 @@ class App:
         else:
             self.speed_legend.pack_forget()
         if self.data is None or self.center_lon is None:
+            return
+        self._redraw()
+
+    def _on_palette_changed(self):
+        """Palette dropdown: switch the map colours and redraw (render plans
+        are keyed by palette, so they rebuild with the new colours)."""
+        apply_palette(self.palette_var.get())
+        self.canvas.set_bg_color(_hex_to_rgb01(BG_COLOR))
+        if self.data is None or self.center_lon is None:
+            self.canvas.repaint()
             return
         self._redraw()
 

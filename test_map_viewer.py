@@ -440,28 +440,28 @@ def main():
     assert viewer.bbox_contains(padded, bbox), "padding a bbox must still contain the original"
     log("projection / viewport-bbox math sanity checks passed")
 
-    # --- 1a. discrete zoom levels (README §10 "v17 -> v18") ----------------
-    assert viewer.ZOOM_LEVELS_M[0] == 500_000.0 and viewer.ZOOM_LEVELS_M[-1] == 25.0, \
-        "zoom table must run from 500km (widest) to 25m (narrowest)"
+    # --- 1a. discrete zoom levels: the head unit's own 13 scale steps
+    #         (DBAL.OUT map_scale_table_eurometric, 1:5,000 .. 1:50,000,000) ---
+    steps = viewer.MAP_SCALE_STEPS
+    assert [s[1] for s in steps] == ["50m", "100m", "200m", "500m", "1km", "2km", "5km", "10km",
+                                     "20km", "50km", "100km", "200km", "500km"]
+    assert [s[2] for s in steps] == [0, 0, 0, 1, 1, 2, 3, 3, 4, 4, 4, 4, 4], "road layer per step"
+    assert len(viewer.ZOOM_LEVELS_M) == 13
     assert list(viewer.ZOOM_LEVELS_M) == sorted(viewer.ZOOM_LEVELS_M, reverse=True), \
         "zoom table must be strictly descending (widest to narrowest)"
-    assert len(viewer.ZOOM_LEVELS_M) == 30, "expected exactly the 30 real-hardware-style levels requested"
-    # A wider real-world span at the SAME canvas size must mean a SMALLER
-    # scale (fewer pixels/degree needed to fit more real distance on screen).
-    s_500km = viewer.scale_for_zoom_span_m(500_000.0, 1100, 700)
-    s_5km = viewer.scale_for_zoom_span_m(5_000.0, 1100, 700)
-    s_25m = viewer.scale_for_zoom_span_m(25.0, 1100, 700)
-    assert s_500km < s_5km < s_25m, "scale must increase monotonically as the named span narrows"
-    # Round-trip: the scale computed FOR a given level must itself be
-    # recognized as the level nearest to that exact scale.
+    assert abs(viewer.ZOOM_LEVELS_M[-1] - 5000 * viewer.SCREEN_HEIGHT_M) < 1e-6
+    s_wide = viewer.scale_for_zoom_span_m(viewer.ZOOM_LEVELS_M[0], 1100, 700)
+    s_mid = viewer.scale_for_zoom_span_m(viewer.DEFAULT_ZOOM_SPAN_M, 1100, 700)
+    s_near = viewer.scale_for_zoom_span_m(viewer.ZOOM_LEVELS_M[-1], 1100, 700)
+    assert s_wide < s_mid < s_near, "scale must increase monotonically as the span narrows"
     for i, span_m in enumerate(viewer.ZOOM_LEVELS_M):
         s = viewer.scale_for_zoom_span_m(span_m, 1100, 700)
         assert viewer.nearest_zoom_level_index(s, 1100, 700) == i, \
             "scale_for_zoom_span_m(%r)'s own scale must round-trip to level index %d" % (span_m, i)
-    # DEFAULT_ZOOM_SPAN_M must actually be the 5km level a jump opens at.
-    assert viewer.DEFAULT_ZOOM_SPAN_M == 5_000.0, "user's explicit request: jumps must open at 5km"
-    log("discrete zoom-level table (500km -> 25m, 30 real-hardware-style steps) and "
-        "scale_for_zoom_span_m()/nearest_zoom_level_index() round-trip checks passed")
+        assert viewer.map_scale_step(s, 1100, 700) == steps[len(steps) - 1 - i]
+    # Jumps open at the 1:50,000 ("500m") step, ~4.2 km across.
+    assert viewer.map_scale_step(s_mid, 1100, 700)[0] == 50_000
+    log("real zoom table (13 steps, 50m .. 500km, road layer per step) and round-trip checks passed")
 
     # city importance thresholds must get stricter (smaller min-area) as scale increases
     a1 = viewer.city_min_area_for_scale(1000.0)
@@ -1690,6 +1690,21 @@ def main():
             root.update()
         log("App widget tree constructed OK (title=%r)" % root.title())
 
+        # Palette and zoom defaults: Day palette (the head unit's own
+        # colours) and real zoom layers on. The pixel/colour checks below
+        # were written against the Custom look and the all-checked-layers
+        # pooling, so switch to those for the rest of this run.
+        assert app.palette_var.get() == "Day" and viewer.CURRENT_PALETTE == "Day"
+        assert viewer.BG_COLOR == "#d8e0d0" and viewer.ARTERIAL_OUTLINE_COLOR == "#707070"
+        assert app.real_zoom_var.get() is True
+        assert [s[0] for s in viewer.MAP_SCALE_STEPS][:4] == [5000, 10000, 20000, 50000]
+        assert len(viewer.ZOOM_LEVELS_M) == 13 and viewer.ZOOM_LEVELS_M[-1] < viewer.ZOOM_LEVELS_M[0]
+        app.palette_var.set("Custom")
+        app._on_palette_changed()
+        assert viewer.BG_COLOR == "#f1e9d2" and viewer.ARTERIAL_OUTLINE_COLOR is None
+        app.real_zoom_var.set(False)
+        log("Defaults: Day palette + real zoom layers; switched to Custom + all layers for the checks below -- PASSED")
+
         # "Hide decode garbage" checkbox REMOVAL check (later session, user
         # request: "remove the hide decode garbage mechanism, i keep it
         # always off because it doesnt help" -- the oscillation filter had
@@ -1710,8 +1725,11 @@ def main():
             yield w
             for c in w.winfo_children():
                 yield from all_widgets(c)
-        combo_texts = [str(w) for w in all_widgets(root) if isinstance(w, ttk.Combobox)]
+        # The only dropdown allowed is the map Palette one (Day/Night/Custom).
+        combo_texts = [str(w) for w in all_widgets(root) if isinstance(w, ttk.Combobox)
+                       and w is not app.palette_combo]
         assert not combo_texts, "a layer dropdown/Combobox is still present in the UI: %s" % combo_texts
+        assert tuple(app.palette_combo.cget("values")) == viewer.PALETTE_NAMES
         assert not hasattr(app, "layer_var"), "App must not keep a user-facing layer selection variable"
         log("Confirmed: no layer dropdown/Combobox anywhere in the widget tree")
 
@@ -2424,29 +2442,30 @@ def main():
         app.scale = viewer.scale_for_zoom_span_m(viewer.DEFAULT_ZOOM_SPAN_M, zoom_w, zoom_h)  # as if just jumped
         zoom_ev = FakeEvent()
         zoom_ev.x, zoom_ev.y = zoom_w // 2, zoom_h // 2  # centered -- isolates the scale change from panning
-        app._on_zoom(zoom_ev, delta=120)  # zoom IN one step: 5km -> 4km
-        expected_4km = viewer.scale_for_zoom_span_m(4_000.0, zoom_w, zoom_h)
-        assert abs(app.scale - expected_4km) < 1e-6, \
-            "one zoom-IN tick from the 5km level must land exactly on the 4km level's scale, got %r (expected %r)" % (
-                app.scale, expected_4km)
-        app._on_zoom(zoom_ev, delta=-120)  # zoom back OUT one step: 4km -> 5km
-        expected_5km = viewer.scale_for_zoom_span_m(viewer.DEFAULT_ZOOM_SPAN_M, zoom_w, zoom_h)
-        assert abs(app.scale - expected_5km) < 1e-6, \
-            "one zoom-OUT tick back from 4km must land exactly on the 5km level's scale again, got %r" % app.scale
-        log("discrete zoom step (5km <-> 4km, one real ZOOM_LEVELS_M level per wheel tick) confirmed -- PASSED")
+        app._on_zoom(zoom_ev, delta=120)  # zoom IN one step: 1:50,000 -> 1:20,000
+        expected_in = viewer.scale_for_zoom_span_m(20_000 * viewer.SCREEN_HEIGHT_M, zoom_w, zoom_h)
+        assert abs(app.scale - expected_in) < 1e-6, \
+            "one zoom-IN tick from 1:50,000 must land exactly on the 1:20,000 step, got %r (expected %r)" % (
+                app.scale, expected_in)
+        app._on_zoom(zoom_ev, delta=-120)  # zoom back OUT one step
+        expected_out = viewer.scale_for_zoom_span_m(viewer.DEFAULT_ZOOM_SPAN_M, zoom_w, zoom_h)
+        assert abs(app.scale - expected_out) < 1e-6, \
+            "one zoom-OUT tick back must land exactly on the 1:50,000 step again, got %r" % app.scale
+        log("discrete zoom step (1:50,000 <-> 1:20,000, one real step per wheel tick) confirmed -- PASSED")
 
         # Clamp at the narrowest (25m) end -- must NOT crash or overshoot
         # past the table.
-        app.scale = viewer.scale_for_zoom_span_m(25.0, zoom_w, zoom_h)
+        nearest = viewer.ZOOM_LEVELS_M[-1]
+        app.scale = viewer.scale_for_zoom_span_m(nearest, zoom_w, zoom_h)
         app._on_zoom(zoom_ev, delta=120)
-        assert abs(app.scale - viewer.scale_for_zoom_span_m(25.0, zoom_w, zoom_h)) < 1e-6, \
-            "zooming IN past the narrowest real level (25m) must clamp there, not overshoot"
-        # Clamp at the widest (500km) end.
-        app.scale = viewer.scale_for_zoom_span_m(500_000.0, zoom_w, zoom_h)
+        assert abs(app.scale - viewer.scale_for_zoom_span_m(nearest, zoom_w, zoom_h)) < 1e-6, \
+            "zooming IN past the nearest real step (1:5,000) must clamp there, not overshoot"
+        widest = viewer.ZOOM_LEVELS_M[0]
+        app.scale = viewer.scale_for_zoom_span_m(widest, zoom_w, zoom_h)
         app._on_zoom(zoom_ev, delta=-120)
-        assert abs(app.scale - viewer.scale_for_zoom_span_m(500_000.0, zoom_w, zoom_h)) < 1e-6, \
-            "zooming OUT past the widest real level (500km) must clamp there, not overshoot"
-        log("discrete zoom clamps correctly at both the 25m and 500km table ends -- PASSED")
+        assert abs(app.scale - viewer.scale_for_zoom_span_m(widest, zoom_w, zoom_h)) < 1e-6, \
+            "zooming OUT past the widest real step (1:50,000,000) must clamp there, not overshoot"
+        log("discrete zoom clamps correctly at both ends of the real table -- PASSED")
 
         # Cursor-centered zoom math must still hold with discrete steps: a
         # wheel tick NOT centered on screen must move pan_x/pan_y so the
