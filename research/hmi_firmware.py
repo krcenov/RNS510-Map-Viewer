@@ -795,6 +795,35 @@ class HmiSkin:
                 draw.text((tx, ty), ln, font=f, fill=fg)
                 ty += lh
 
+        def draw_thumb(node, X, Y, nrows, off, page):
+            """The scrollbar thumb (WSlider ThumbAppearanceUp, with its
+            RippleImage grip) for `page` of `nrows` rows from `off`; the
+            track above / below it pages up / down."""
+            sb = next((c for c in node.get("children", []) if c.get("cls") == "WScrollBar"), None)
+            sl = next((c for c in (sb or {}).get("children", []) if c.get("cls") == "WSlider"), None)
+            if sl is None or page <= 0:
+                return
+            sx, sy = (sb.get("Bounds") or [0, 0])[:2]
+            tx, ty, tw, th = sl.get("Bounds") or [0, 0, 0, 0]
+            X0, Y0 = X + sx + tx, Y + sy + ty
+            if nrows > page:
+                thumb_h = max(40, min(th, int(th * page / float(nrows))))
+                pos = Y0 + int((th - thumb_h) * off / float(nrows - page))
+                look = sl.get("ThumbAppearanceUp")
+            else:
+                thumb_h, pos, look = th, Y0, sl.get("ThumbAppearanceDisabledUp")
+            im = self.scaled(look, tw, thumb_h)
+            if im is not None:
+                img.alpha_composite(im if im.size == (tw, thumb_h) else im.resize((tw, thumb_h)), (X0, pos))
+            grip = self.scaled(sl.get("RippleImage"), tw, thumb_h)
+            if grip is not None and nrows > page:
+                img.alpha_composite(grip, (X0 + (tw - grip.width) // 2, pos + (thumb_h - grip.height) // 2))
+            if pos > Y0:
+                hotspots.append(("ScrollTrack_up", "ScrollBar_Up", X0, Y0, tw, pos - Y0, "normal"))
+            if pos + thumb_h < Y0 + th:
+                hotspots.append(("ScrollTrack_down", "ScrollBar_Down", X0, pos + thumb_h, tw,
+                                 Y0 + th - pos - thumb_h, "normal"))
+
         def draw_list(node, X, Y, spec):
             """Rows of a VWGUIList: spec = {"templates": [component tree, ...]
             (one per anchor, or one for all), "rows": [str or {label: text}],
@@ -805,6 +834,7 @@ class HmiSkin:
             px, py = (pm.get("Bounds") or [0, 0])[:2]
             ax, ay = pm.get("AnchorsX") or [], pm.get("AnchorsY") or []
             rows, tpls, off = spec.get("rows", []), spec.get("templates", []), spec.get("offset", 0)
+            draw_thumb(node, X, Y, len(rows), off, min(len(ax), len(ay)))
             for k in range(min(len(ax), len(ay))):
                 r = off + k
                 if r >= len(rows) or not tpls:

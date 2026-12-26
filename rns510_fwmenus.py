@@ -164,64 +164,26 @@ class _Dispatch:
             self.destroy()
 
 
-class FwPanel(tk.Canvas, _Dispatch):
-    """A firmware screen filling the unit's screen (letterboxed 800x480)."""
-
-    def __init__(self, app, screen, handlers=None, texts=None, states=None, hidden=(), shown=(), lists=None,
-                 on_back=None, parent=None):
-        super().__init__(parent or app.screen_frame, bg="#000000", highlightthickness=0, bd=0, cursor="hand2")
-        self._init_dispatch(app, screen, handlers, texts, states, hidden, shown, lists, on_back)
-        if parent is None:
-            app.hmi_register(self)
-        self._photo = None
-        self._geom = (1.0, 0.0, 0.0)
-        self.bind("<Configure>", lambda e: self.refresh())
-        self.bind("<Button-1>", self._click)
-        self.place(relx=0, rely=0, relwidth=1, relheight=1)
-        self.lift()
-        self.refresh()
-
-    def lift(self, *args):
-        """Raise the widget (tk.Canvas.lift would raise a canvas item)."""
-        if args:
-            return tk.Canvas.tag_raise(self, *args)
-        return tk.Misc.tkraise(self)
-
-    def refresh(self):
-        if not self.winfo_exists():
-            return
-        img = self.render_image()
-        w, h = max(self.winfo_width(), 1), max(self.winfo_height(), 1)
-        if w < 10 or h < 10:
-            w, h = 800, 480
-        s, ox, oy = _fit(w, h)
-        self._geom = (s, ox, oy)
-        scaled = img.convert("RGB").resize((max(1, int(800 * s)), max(1, int(480 * s))), Image.LANCZOS)
-        self._photo = ImageTk.PhotoImage(scaled)
-        self.delete("all")
-        self.create_image(int(ox), int(oy), image=self._photo, anchor="nw")
-
-    def _click(self, e):
-        s, ox, oy = self._geom
-        self.dispatch((e.x - ox) / s, (e.y - oy) / s)
-
-
 class FwOverlay(_Dispatch):
-    """Parts of a firmware screen laid over the live map: each region (a
-    rectangle of the 800x480 screen) becomes its own image label, so the
-    map stays visible and draggable everywhere else."""
+    """A firmware screen, or parts of one, drawn with OpenGL into the map
+    canvas (MapGLFrame.set_screen_overlay): each region (a rectangle of the
+    800x480 screen) becomes a textured quad with its alpha, so the map stays
+    visible and draggable everywhere else. Clicks come from the map canvas
+    (App._on_drag_start -> canvas_hit)."""
 
     def __init__(self, app, screen, regions, handlers=None, texts=None, states=None, hidden=(), shown=(),
-                 on_back=None, origin=(0, 0), fill=(16, 16, 16)):
-        self._init_dispatch(app, screen, handlers, texts, states, hidden, shown, None, on_back)
+                 on_back=None, origin=(0, 0), lists=None, opaque=False, parent=None, extra=None):
+        self._init_dispatch(app, screen, handlers, texts, states, hidden, shown, lists, on_back)
         self.regions = regions
         self.origin = origin
-        self.fill = fill
-        self.labels = []
-        self._photos = []
+        self.opaque = opaque      # a full screen: black behind, swallows every click
+        self.extra = extra        # callable(cw, ch) -> more (image, x, y, w, h) quads
         self._alive = True
-        self.frame = app.screen_frame
+        self._shown = True
+        self._geom = (1.0, 1.0, 0, 0)
         app.hmi_register(self)
+        if parent is not None:
+            parent.bind("<Destroy>", lambda e: e.widget is parent and self.destroy(), add="+")
         self.refresh()
 
     # hmi_register() expects a widget-like object
@@ -232,61 +194,86 @@ class FwOverlay(_Dispatch):
         return self._alive
 
     def winfo_ismapped(self):
-        return self._alive
+        return self._alive and self._shown
 
     def place_forget(self):
-        for lb in self.labels:
-            lb.place_forget()
-
-    def lift(self):
-        for lb in self.labels:
-            lb.lift()
+        self._shown = False
+        self.app.canvas.set_screen_overlay(id(self), [])
 
     def place(self, **kw):
+        self._shown = True
         self.refresh()
 
+    def lift(self):
+        if self._alive and self._shown:
+            self.app.canvas.set_screen_overlay(id(self), [])
+            self.refresh()
+
     def render_image(self, base=None):
-        base = Image.new("RGBA", (800, 480), self.fill + (255,))
-        img, self.hotspots = self.fwh.skin.render(self.tree, self.texts, self.states, self.hidden, None,
+        base = Image.new("RGBA", (800, 480), (0, 0, 0, 255) if self.opaque else (0, 0, 0, 0))
+        img, self.hotspots = self.fwh.skin.render(self.tree, self.texts, self.states, self.hidden, self.lists,
                                                   img=base, origin=self.origin, shown=self.shown)
         return img
 
     def refresh(self):
-        if not self._alive:
+        if not (self._alive and self._shown):
             return
         img = self.render_image()
-        fw_, fh_ = max(self.frame.winfo_width(), 1), max(self.frame.winfo_height(), 1)
-        s, ox, oy = _fit(fw_, fh_)
-        self._geom = (s, ox, oy)
-        for lb in self.labels:
-            lb.destroy()
-        self.labels, self._photos = [], []
+        cv = self.app.canvas
+        cw, ch = max(cv.winfo_width(), 1), max(cv.winfo_height(), 1)
+        sx, sy = cw / 800.0, ch / 480.0
+        self._geom = (sx, sy, 0, 0)
+        items = []
         for (x, y, w, h) in self.regions:
-            crop = img.crop((x, y, x + w, y + h)).convert("RGB")
-            sw, sh = max(1, int(round(w * s))), max(1, int(round(h * s)))
-            photo = ImageTk.PhotoImage(crop.resize((sw, sh), Image.LANCZOS))
-            lb = tk.Label(self.frame, image=photo, bd=0, highlightthickness=0, cursor="hand2")
-            lb.place(x=int(ox + x * s), y=int(oy + y * s), width=sw, height=sh)
-            lb.bind("<Button-1>", lambda e, rx=x, ry=y: self.dispatch(rx + e.x / self._geom[0],
-                                                                      ry + e.y / self._geom[0]))
-            lb.lift()
-            self.labels.append(lb)
-            self._photos.append(photo)
+            sw, sh = max(1, int(round(w * sx))), max(1, int(round(h * sy)))
+            items.append((img.crop((x, y, x + w, y + h)).resize((sw, sh), Image.LANCZOS),
+                          int(round(x * sx)), int(round(y * sy)), sw, sh))
+        if self.extra:
+            items.extend(self.extra(cw, ch))
+        cv.set_screen_overlay(id(self), items)
+
+    def canvas_hit(self, cx, cy):
+        """A click at canvas pixel (cx, cy): dispatch it if it falls on one
+        of this overlay's regions; True if the click was taken."""
+        if not (self._alive and self._shown):
+            return False
+        sx, sy = self._geom[0], self._geom[1]
+        x, y = cx / sx, cy / sy
+        for (rx, ry, rw, rh) in self.regions:
+            if rx <= x < rx + rw and ry <= y < ry + rh:
+                self.dispatch(x, y)
+                return True
+        return False
 
     def destroy(self):
         if not self._alive:
             return
         self._alive = False
-        for lb in self.labels:
-            try:
-                lb.destroy()
-            except tk.TclError:
-                pass
-        self.labels = []
+        try:
+            self.app.canvas.set_screen_overlay(id(self), [])
+        except Exception:
+            pass
         if self in self.app.hmi_widgets:
             self.app.hmi_widgets.remove(self)
         for fn in getattr(self, "_on_destroy", []):
             fn()
+
+
+class FwPanel(FwOverlay):
+    """A firmware screen covering the whole unit screen (OpenGL layer)."""
+
+    def __init__(self, app, screen, handlers=None, texts=None, states=None, hidden=(), shown=(), lists=None,
+                 on_back=None, parent=None):
+        super().__init__(app, screen, [(0, 0, 800, 480)], handlers, texts, states, hidden, shown, on_back,
+                         lists=lists, opaque=True, parent=parent)
+
+
+def blank_screen(app):
+    """"Switch off display": a black screen until it is clicked."""
+    tree = {"cls": "MGraphicPresSpace", "name": "DisplayOff", "children": []}
+    ov = FwPanel(app, tree)
+    ov.canvas_hit = lambda cx, cy: (ov.destroy(), True)[1]
+    return ov
 
 
 def refresh_all(app):
@@ -575,23 +562,15 @@ def map_gps(app, on_ok, title=None):
 
     def gps():
         lon, lat = app.hmi_view_center()
-        pushup(app, [(T(637), lambda: hmi.CoordEntryScreen(app, "lat", lat, lambda v: app.hmi_show_on_map(lon, v)),
-                      True),
-                     (T(638), lambda: hmi.CoordEntryScreen(app, "lon", lon, lambda v: app.hmi_show_on_map(v, lat)),
-                      True)])
+        pushup(app, [(T(637), lambda: gps_speller(app, "lat", lat, lambda v: app.hmi_show_on_map(lon, v)), True),
+                     (T(638), lambda: gps_speller(app, "lon", lon, lambda v: app.hmi_show_on_map(v, lat)), True)])
     texts = {"Text_1": pos_text()}
     if title and title_lab:
         texts[title_lab] = title
     ov = FwOverlay(app, "Menu_NAV_DEST_INPUT_MAP_GPS_MAIN", regions, handlers={
         "OK_Button_1": ok, "Save_Button_1": save, "GPS_Button_1": gps,
         "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1), "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
-        "RocketZoom_Button_1": app.hmi_overview}, texts=texts)
-    cross = []
-    for w, h, x, y in ((2, 14, -1, -22), (2, 14, -1, 8), (14, 2, -22, -1), (14, 2, 8, -1)):
-        f = tk.Frame(app.canvas_frame, bg="#d8262c", width=w, height=h)
-        f.place(relx=0.5, rely=0.5, x=x, y=y)
-        cross.append(f)
-    ov._on_destroy = [lambda: [f.destroy() for f in cross]]
+        "RocketZoom_Button_1": app.hmi_overview}, texts=texts, extra=_crosshair)
     last = [None]
 
     def tick():
@@ -604,6 +583,20 @@ def map_gps(app, on_ok, title=None):
         app.root.after(400, tick)
     tick()
     return ov
+
+
+def _crosshair(cw, ch):
+    """The red crosshair at the map centre (one GL quad)."""
+    from PIL import ImageDraw
+    size = 48
+    im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    c = size // 2
+    col = (216, 38, 44, 255)
+    for a, b in ((2, c - 8), (c + 8, size - 3)):
+        d.rectangle([c - 1, a, c + 1, b], fill=col)
+        d.rectangle([a, c - 1, b, c + 1], fill=col)
+    return [(im, cw // 2 - c, ch // 2 - c, size, size)]
 
 
 # --------------------------------------------------------------------- POI
@@ -775,12 +768,16 @@ def cross_list(app, street, crossings, on_pick):
 
 class MapBar:
     """ControlBar_Map along the bottom of the map and the north-up button
-    (Menu_MAP_MAIN), shown by the MAP key."""
+    (Menu_MAP_MAIN), shown on the map. As on the unit: the clock sits on the
+    audio button's face (no source playing), the scale button shows the
+    number with its unit and bar (the magnifier only with auto zoom), and
+    the View button shows the map mode."""
 
     def __init__(self, app):
+        import copy
         self.app = app
         bar_y = 480 - 94
-        tree = app.hmi_fw.screens["ControlBar_Map"]
+        tree = copy.deepcopy(app.hmi_fw.screens["ControlBar_Map"])
         panel = hfw.find_node(tree, "Buttons_1") or tree
 
         def by_event(ev, root=panel):
@@ -794,19 +791,42 @@ class MapBar:
         # Widget numbers differ between firmware versions: find the buttons
         # by event sender.
         scale = by_event("ControlBar_Scale")
-        self.scale_label = next((c.get("name") for c in scale.get("children", [])
+        kids = scale.get("children", [])
+        self.scale_value = next((c.get("name") for c in kids
                                  if isinstance(c.get("Text"), str) and c["Text"].startswith("%")), None)
+        self.scale_unit = next((c.get("name") for c in kids if c.get("cls") == "WLabel" and "LabelIdx" in c), None)
+        for c in kids:
+            # The firmware's own next image is the plain bar without the
+            # auto-zoom magnifier.
+            if c.get("name", "").startswith("LabelBitmap") and isinstance(c.get("Image"), int):
+                c["Image"] = c["Image"] - (0 if app.hmi.settings.get("auto_zoom") else 1)
+        view = by_event("ControlBar_View")
+        icon = next((c for c in view.get("children", []) if c.get("name", "").startswith("Icon")), None)
+        view2d = hfw.find_node(app.hmi_fw.screens["Menu_MAP_POSITIONMAP_OPT"], "Button_4") or {}
+        img2d = next((c.get("Image") for c in view2d.get("children", []) if "Image" in c), None)
+        if icon is not None and isinstance(img2d, int):
+            icon["Image"] = img2d
+        audio = hfw.find_node(panel, "ControlBar_Button4_1") or {}
+        other = hfw.find_node(audio, "Other_Source_Button_1")
+        self.clock_label = None
+        if other is not None:
+            audio["children"] = [other]
+            other_btn = next(iter(hfw._buttons(other)), None)
+            self.clock_label = _label_of(other, other_btn) if other_btn else None
+        clock_hidden = {"Text_Clock_1"} if self.clock_label else set()
         navc = hfw.find_node(panel, "ControlBar_Button3_1") or {}
         nav = hfw.find_node(navc, "NoGuidance_1") or {}
         nav_btn = next((n for n in hfw._buttons(nav) if n != "NoGuidance_1"), None)
-        hidden = {"Minimized_1", "Zoom_1", "ControlBar_Button4_1", "Animation_2"}
+        hidden = {"Minimized_1", "Zoom_1", "Animation_2"} | clock_hidden
+        if not self.clock_label:
+            hidden.add("ControlBar_Button4_1")
         hidden |= {c.get("name") for c in navc.get("children", []) if c.get("name") != "NoGuidance_1"}
-        handlers = {by_event("ControlBar_View").get("name"): lambda: position_map_options(app),
+        handlers = {view.get("name"): lambda: position_map_options(app),
                     by_event("ControlBar_FktButton").get("name"): self.extras,
                     scale.get("name"): self.scale, by_event("ControlBar_Minimize").get("name"): self.close}
         if nav_btn:
             handlers[nav_btn] = lambda: app.on_bezel_nav()
-        self.bar = FwOverlay(app, "ControlBar_Map", [(0, bar_y, 800, 94)], handlers=handlers,
+        self.bar = FwOverlay(app, tree, [(0, bar_y, 800, 94)], handlers=handlers,
                              texts=self.texts(), hidden=hidden, shown={"Text_Clock_1", "NoGuidance_1"},
                              origin=(0, bar_y))
         self.bar.is_map_bar = True
@@ -814,26 +834,53 @@ class MapBar:
             "MapOrientation_Button_1": lambda: app._set_status("Map is north up.")},
             hidden={"CarCenter_Button_1", "Control_LaneGuidance_1", "Text_1"})
         self.north.is_map_bar = True
+        self.carc = None
         self._tick()
 
+    def _car_centre_button(self):
+        """CarCenter_Button_1 under the north button, shown while the map is
+        moved away from the current position; it re-centres the map."""
+        app = self.app
+        off = abs(app.pan_x) > 2 or abs(app.pan_y) > 2
+        if off and self.carc is None:
+            def centre():
+                app.hmi_car_centre()
+                self._car_centre_button()
+            self.carc = FwOverlay(app, "Menu_MAP_MAIN", [(700, 85, 100, 80)],
+                                  handlers={"CarCenter_Button_1": centre},
+                                  hidden={"MapOrientation_Button_1", "Control_LaneGuidance_1", "Text_1"})
+            self.carc.is_map_bar = True
+        elif not off and self.carc is not None:
+            self.carc.destroy()
+            self.carc = None
+
     def texts(self):
-        w, h = self.app.canvas.winfo_width(), self.app.canvas.winfo_height()
         try:
             label = self.app.scale_text_var.get()
         except Exception:
             label = ""
+        parts = label.split()
+        value, unit = (parts[0], parts[1]) if len(parts) == 2 else (label, "")
         out = {"Text_Clock_1": time.strftime("%H:%M")}
-        if getattr(self, "scale_label", None):
-            out[self.scale_label] = label
+        if getattr(self, "clock_label", None):
+            out[self.clock_label] = time.strftime("%H:%M")
+        if getattr(self, "scale_value", None):
+            out[self.scale_value] = value
+        if getattr(self, "scale_unit", None):
+            out[self.scale_unit] = unit
         return out
 
     def _tick(self):
         if not self.bar.winfo_exists():
+            if self.carc is not None:
+                self.carc.destroy()
+                self.carc = None
             return
         t = self.texts()
         if t != {k: self.bar.texts.get(k) for k in t}:
             self.bar.set_content(t)
-        self.app.root.after(1000, self._tick)
+        self._car_centre_button()
+        self.app.root.after(300, self._tick)
 
     def extras(self):
         app = self.app
@@ -847,8 +894,13 @@ class MapBar:
                      (T(368), app.hmi_overview, True)], bottom=480 - 94)
 
     def close(self):
+        """Minimise: hide the bar until the MAP key brings it back."""
+        self.app._map_bar_hidden = True
         self.bar.destroy()
         self.north.destroy()
+        if self.carc is not None:
+            self.carc.destroy()
+            self.carc = None
 
 
 def map_bar_open(app):
@@ -1071,6 +1123,118 @@ def _speller_tree(fwh, screen, keys):
     return tree
 
 
+def _add_entry_label(tree, field, name):
+    """A text label inside a speller entry field, in the field's own style."""
+    entry = hfw.find_node(tree, field)
+    if entry is None:
+        return None
+    if isinstance(entry.get("BackgroundImage"), int):
+        entry["Image"] = entry["BackgroundImage"]
+    entry.setdefault("children", []).append(
+        {"cls": "WLabel", "name": name, "Bounds": [10, 6, entry["Bounds"][2] - 20, entry["Bounds"][3] - 12],
+         "Text": "", "Foreground": entry.get("Foreground", 69),
+         "FontNameIdx": entry.get("FontNameIdx", 1), "FontSizeIdx": entry.get("FontSizeIdx", 4),
+         "HorizontalAlignment": entry.get("HorizontalAlignment", 1), "VerticalAlignment": 1})
+    return name
+
+
+def _keyboard(app, name):
+    fwh = app.hmi_fw
+    boards = getattr(fwh, "_keyboards", None)
+    if boards is None:
+        boards = fwh._keyboards = fwh.fw.keyboards()
+    return boards.get(name, [])
+
+
+def number_speller(app, value, on_ok):
+    """Menu_NAV_DEST_INPUT_HOUSENUMBER_SPELLER with the Numbers keyboard."""
+    keys = _keyboard(app, "Numbers")
+    tree = _speller_tree(app.hmi_fw, "Menu_NAV_DEST_INPUT_HOUSENUMBER_SPELLER", keys)
+    text = [value or ""]
+
+    def press(i):
+        k = keys[i]
+        if k["template"] == "ButtonDel":
+            text[0] = text[0][:-1]
+        elif k["template"] == "ButtonOK":
+            p.destroy()
+            on_ok(text[0])
+            return
+        elif k["value"]:
+            text[0] += k["value"]
+        p.set_content({"EntryText": text[0]})
+    handlers = {"Close_Button_1": lambda: p.destroy()}
+    for i in range(len(keys)):
+        handlers["Key_%d" % i] = (lambda i=i: press(i))
+    p = FwPanel(app, tree, handlers=handlers, texts={"EntryText": text[0], "LabelText_12": ""})
+    return p
+
+
+def gps_speller(app, which, value, on_ok):
+    """Menu_NAV_DEST_INPUT_MAP_GPS_LAT / _LON with the GPS_LAT / GPS_LON
+    keyboard: hemisphere, degrees, minutes and seconds fields; the cursor
+    keys move between them and full fields advance."""
+    import copy
+    screen = "Menu_NAV_DEST_INPUT_MAP_GPS_LAT" if which == "lat" else "Menu_NAV_DEST_INPUT_MAP_GPS_LON"
+    keys = _keyboard(app, "GPS_LAT" if which == "lat" else "GPS_LON")
+    tree = _speller_tree(app.hmi_fw, screen, keys)
+    fields = ["EntryField_1", "EntryField_Hours_1", "EntryField_Minutes_1", "EntryField_Longitude_1"]
+    labels = [_add_entry_label(tree, f, f + "_text") for f in fields]
+    v = abs(value)
+    d = int(v)
+    m = int((v - d) * 60)
+    sec = int(round(((v - d) * 60 - m) * 60))
+    hemi = ("N" if value >= 0 else "S") if which == "lat" else ("E" if value >= 0 else "W")
+    vals = [hemi, str(d), "%02d" % m, "%02d" % min(sec, 59)]
+    limits = [1, 2 if which == "lat" else 3, 2, 2]
+    cur = [1]
+    fresh = [True]
+    title = _label_of(tree, "Title_2")
+
+    def texts():
+        out = {lab: vals[k] + ("_" if k == cur[0] else "") for k, lab in enumerate(labels) if lab}
+        if title:
+            out[title] = T(637) if which == "lat" else T(638)
+        return out
+
+    def press(i):
+        k = keys[i]
+        cursors = [j for j, x in enumerate(keys) if x["template"] == "CursorButton"]
+        if k["template"] == "ButtonOK":
+            try:
+                deg = int(vals[1] or 0) + int(vals[2] or 0) / 60.0 + int(vals[3] or 0) / 3600.0
+            except ValueError:
+                return
+            if deg > (90 if which == "lat" else 180):
+                app._set_status(T(345).replace("\n", " ") if 345 in hmi.HMI_TEXT else "Invalid coordinate.")
+                return
+            p.destroy()
+            on_ok(-deg if vals[0] in ("S", "W") else deg)
+            return
+        if k["template"] == "CursorButton":
+            step = -1 if cursors and i == cursors[0] else 1
+            cur[0] = max(0, min(3, cur[0] + step))
+            fresh[0] = True
+        elif k["value"] in ("N", "S", "E", "W"):
+            vals[0] = k["value"]
+        elif k["value"]:
+            if cur[0] == 0:
+                cur[0] = 1
+            if fresh[0]:
+                vals[cur[0]] = ""
+                fresh[0] = False
+            vals[cur[0]] = (vals[cur[0]] + k["value"])[-limits[cur[0]]:]
+            if len(vals[cur[0]]) >= limits[cur[0]] and cur[0] < 3:
+                cur[0] += 1
+                fresh[0] = True
+        p.set_content(texts())
+    handlers = {}
+    for i in range(len(keys)):
+        handlers["Key_%d" % i] = (lambda i=i: press(i))
+    p = FwPanel(app, tree, handlers=handlers, texts=texts())
+    return p
+
+
 def speller_panel(sp):
     """The firmware speller (Upper_Match keyboard) inside a SpellerDialog;
     keys enable/disable from the dialog's live name index."""
@@ -1122,9 +1286,10 @@ def speller_panel(sp):
             return
 
         def pick(r):
+            lst.destroy()
             sp.text_var.set(names[r])
             sp._on_ok()
-        single_list(app, LIST_SCREENS.get(sp.field_key, ROW_TEMPLATE_SCREEN), None, names, pick)
+        lst = single_list(app, LIST_SCREENS.get(sp.field_key, ROW_TEMPLATE_SCREEN), None, names, pick)
 
     def handlers():
         h = {"Close_Button_1": sp.destroy, "Hits_Button_1": hits}
@@ -1140,9 +1305,19 @@ def speller_panel(sp):
                 states=key_states(), on_back=sp.destroy, parent=sp)
 
     def refresh_keys():
-        if p.winfo_exists():
-            p.states = key_states()
-            p.set_content(texts())
+        if not p.winfo_exists():
+            return
+        # Like the head unit: once only one name is left, fill it in.
+        index = sp._backing_index()
+        prefix = sp.text_var.get()
+        if index is not None and prefix and index.count_matches(prefix) == 1:
+            full = index.matches(prefix, limit=1)[0]
+            if full != prefix.upper():
+                sp.text_var.set(full)
+                sp._recompute()
+                return
+        p.states = key_states()
+        p.set_content(texts())
     p.refresh_keys = refresh_keys
     return p
 
@@ -1172,7 +1347,7 @@ def address_panel(dlg):
         def done(v):
             dlg.values["number"] = v
             dlg.value_vars["number"].set(v)
-        hmi.NumberEntryScreen(app, T(579), dlg.values.get("number", ""), done)
+        number_speller(app, dlg.values.get("number", ""), done)
     handlers = {"Button_Country_1": lambda: dlg._open_speller("country"),
                 "Button_City_1": lambda: dlg._open_speller("city"),
                 "Button_Street_1": lambda: dlg._open_speller("street"),

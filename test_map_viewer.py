@@ -2144,7 +2144,9 @@ def main():
         # A click that lands on neither a point nor a rendered edge (with
         # connected-roads mode on) must still be a harmless miss.
         far_ev_edge = FakeEvent()
-        far_ev_edge.x, far_ev_edge.y = -900, -900
+        # Tens of degrees off-screen: a fixed few hundred pixels can land on
+        # an off-screen edge depending on the canvas size.
+        far_ev_edge.x, far_ev_edge.y = -10 ** 7, -10 ** 7
         picks_before_edge_miss = len(app.picked_points)
         app._on_point_pick(far_ev_edge)
         assert len(app.picked_points) == picks_before_edge_miss, \

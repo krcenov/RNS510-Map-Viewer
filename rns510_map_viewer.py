@@ -178,6 +178,7 @@ TMC_ISO_PATH = "/DB/EEU.TMC"
 TMC_HIGHLIGHT_COLOR = "#00b8d9"   # highlighted TMC location roads
 TMC_HIGHLIGHT_WIDTH = 5
 DEST_FLAG_COLOR = "#e0201b"       # destination flag pennant
+POSITION_COLOR = "#e8461e"        # current-position ring
 DEST_FLAG_POLE_COLOR = "#202020"
 TMC_MIN_JUMP_SPAN_DEG = 0.003     # TMC-code search loads at least this much around the stretch
 TMC_MIN_ZOOM_SPAN_M = 600         # ... and zooms to fit it, no closer than this
@@ -4244,6 +4245,10 @@ class MapGLFrame(OpenGLFrame):
         # texture shown INSTEAD OF the normal map rendering while it's set,
         # suspending it entirely (see redraw()'s own early-return below).
         self._splash_tex_id = None
+        # Screen-fixed images drawn over the map with their alpha (firmware
+        # buttons floating on the map): {key: [(PIL RGBA, x, y, w, h)]}.
+        self._screen_overlays = {}
+        self._overlay_tex = {}
         # Fixed-screen-position "N" compass badge (reference photos --
         # user's explicit request, every one of them shows this in the
         # same top-right corner) -- built once, lazily, and reused every
@@ -4330,6 +4335,35 @@ class MapGLFrame(OpenGLFrame):
         GL.glLoadIdentity()
 
     def redraw(self):
+        self._redraw_scene()
+        self._draw_screen_overlays()
+
+    def _draw_screen_overlays(self):
+        """Firmware screens and buttons over the map (set_screen_overlay),
+        drawn last, also when no map is loaded."""
+        if not self.context_created:
+            return
+        GL.glMatrixMode(GL.GL_MODELVIEW)
+        if self._screen_overlays:
+            GL.glLoadIdentity()
+            GL.glEnable(GL.GL_TEXTURE_2D)
+            GL.glColor4f(1, 1, 1, 1)
+            for key, items in list(self._screen_overlays.items()):
+                texs = self._overlay_tex.get(key)
+                if texs is None:
+                    texs = self._overlay_tex[key] = [gl_texture_from_rgba_image(it[0]) for it in items]
+                for tex, (_img, x0, y0, ow, oh) in zip(texs, items):
+                    GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+                    GL.glBegin(GL.GL_QUADS)
+                    GL.glTexCoord2f(0, 0); GL.glVertex2f(x0, y0)
+                    GL.glTexCoord2f(1, 0); GL.glVertex2f(x0 + ow, y0)
+                    GL.glTexCoord2f(1, 1); GL.glVertex2f(x0 + ow, y0 + oh)
+                    GL.glTexCoord2f(0, 1); GL.glVertex2f(x0, y0 + oh)
+                    GL.glEnd()
+            GL.glDisable(GL.GL_TEXTURE_2D)
+
+
+    def _redraw_scene(self):
         if not self.context_created:
             # A <Configure> event (e.g. an early programmatic .config(width=
             # ..., height=...) before the widget is actually mapped/visible)
@@ -4340,7 +4374,11 @@ class MapGLFrame(OpenGLFrame):
             # resize matters, so this only guards a rare startup-ordering
             # edge case, not normal use.
             return
-        GL.glClearColor(*self._bg_color_gl, 1.0)
+        # Black screen while there is no map (unit off / nothing loaded).
+        if getattr(self, "_render_data", None) is None:
+            GL.glClearColor(0.0, 0.0, 0.0, 1.0)
+        else:
+            GL.glClearColor(*self._bg_color_gl, 1.0)
         GL.glClear(GL.GL_COLOR_BUFFER_BIT)
 
         if self._splash_tex_id is not None:
@@ -4483,25 +4521,21 @@ class MapGLFrame(OpenGLFrame):
             GL.glEnd()
             GL.glDisable(GL.GL_TEXTURE_2D)
 
-        # Compass badge -- fixed to the screen's own top-right corner
-        # (reference photos), so UNLIKE every draw call above, this one
-        # DOES reset the MODELVIEW matrix first: it must NOT move with
-        # the map's own pan/zoom, just sit on top of it like the rest of
-        # this app's on-screen chrome (status bar, etc).
-        GL.glLoadIdentity()
-        w = getattr(self, "width", 1) or 1
-        size, margin = 44, 10
-        x0, y0 = w - size - margin, margin
-        GL.glEnable(GL.GL_TEXTURE_2D)
-        GL.glBindTexture(GL.GL_TEXTURE_2D, self._compass_texture())
-        GL.glColor4f(1, 1, 1, 1)
-        GL.glBegin(GL.GL_QUADS)
-        GL.glTexCoord2f(0, 0); GL.glVertex2f(x0, y0)
-        GL.glTexCoord2f(1, 0); GL.glVertex2f(x0 + size, y0)
-        GL.glTexCoord2f(1, 1); GL.glVertex2f(x0 + size, y0 + size)
-        GL.glTexCoord2f(0, 1); GL.glVertex2f(x0, y0 + size)
-        GL.glEnd()
-        GL.glDisable(GL.GL_TEXTURE_2D)
+    def set_screen_overlay(self, key, items):
+        """Show `items` [(PIL RGBA image, x, y, w, h)] fixed on the screen
+        under `key` (empty list = remove)."""
+        old = self._overlay_tex.pop(key, None)
+        if old and self.context_created:
+            try:
+                self.tkMakeCurrent()
+                GL.glDeleteTextures(old)
+            except Exception:
+                pass
+        if items:
+            self._screen_overlays[key] = items
+        else:
+            self._screen_overlays.pop(key, None)
+        self.repaint()
 
     def repaint(self):
         """Explicit "redraw with whatever's currently stored" trigger --
@@ -4775,6 +4809,9 @@ class App:
         # from its detail screen.
         self.hmi_poi_pins = []
         self.hmi_poi_selected = None
+        # Firmware map control bar: shown whenever the map is on screen with
+        # no menu open, unless minimised / hidden with the MAP key.
+        self._map_bar_hidden = False
         # Map options "Traffic": show the highlighted TMC location.
         self.show_traffic_var = tk.BooleanVar(value=True)
         self.hmi_fw = None
@@ -4786,6 +4823,8 @@ class App:
         self._build_menu()
         self._build_widgets()
         self.hmi_apply_day_night()
+        if FW_HMI_ENABLED:
+            self.root.after(700, self._map_bar_watch)
         self._set_status("No ISO loaded. Use File > Open Map ISO...")
         self._set_controls_enabled(False)
         # Real bug found and fixed (later session): MapData.__init__()
@@ -5289,7 +5328,7 @@ class App:
         # -- a plain .bind() call would silently REPLACE that binding
         # instead of adding to it, leaving the GL viewport stuck at its
         # creation size on every resize.
-        self.canvas.bind("<Configure>", lambda e: self._redraw(), add="+")
+        self.canvas.bind("<Configure>", lambda e: (self._redraw(), fwm.refresh_overlays(self)), add="+")
         self.canvas.bind("<ButtonPress-1>", self._on_drag_start)
         self.canvas.bind("<B1-Motion>", self._on_drag_move)
         self.canvas.bind("<ButtonRelease-1>", self._on_drag_end)
@@ -5315,8 +5354,13 @@ class App:
         # than claiming a 3D perspective capability the tool doesn't have.
         # Lives INSIDE the screen inset (it's on-screen software UI, not
         # part of the physical bezel).
+        # The viewer's own status strip: hidden when a firmware image is
+        # there, whose map control bar (rns510_fwmenus.MapBar) sits at the
+        # bottom instead (its variables still carry the status and scale).
         status_bar = tk.Frame(screen_frame, bg=STATUS_BAR_BG)
-        status_bar.pack(fill="x", side="bottom", padx=4, pady=4)
+        self.status_bar = status_bar
+        if not (FW_HMI_ENABLED and os.path.exists(fwm.DEFAULT_FIRMWARE)):
+            status_bar.pack(fill="x", side="bottom", padx=4, pady=4)
 
         tk.Label(status_bar, text="2D", bg=STATUS_BADGE_BG, fg="white", font=("Segoe UI", 9, "bold"),
                  padx=10, pady=3).pack(side="left", padx=(4, 0), pady=3)
@@ -5671,9 +5715,12 @@ class App:
             if others:
                 for w in others:
                     self._hmi_destroy(w)
+                self._map_bar_hidden = False
             elif fwm.map_bar_open(self):
+                self._map_bar_hidden = True
                 self.hmi_close_all()
             else:
+                self._map_bar_hidden = False
                 fwm.MapBar(self)
             return
         bars = [w for w in self.hmi_widgets if isinstance(w, hmi.MapControlBar)]
@@ -5874,6 +5921,20 @@ class App:
             self.palette_var.set(name)
             self._on_palette_changed()
 
+    def _map_bar_watch(self):
+        try:
+            if fwm.available(self) and self.firmware_resolution is None:
+                # The firmware screens are 800x480: letterbox the map canvas
+                # to that shape so they draw undistorted.
+                self.firmware_resolution = (800, 480)
+                self._apply_screen_aspect_ratio()
+            if (fwm.available(self) and self.center_lon is not None and not self._map_bar_hidden
+                    and not self.hmi_widgets and not self.busy):
+                fwm.MapBar(self)
+        except tk.TclError:
+            return
+        self.root.after(700, self._map_bar_watch)
+
     def hmi_skin_name(self):
         """Firmware menu skin for the current palette: the Night dropdown's
         choice with the Night palette, else the Day one."""
@@ -5890,7 +5951,10 @@ class App:
 
     def hmi_display_off(self):
         self.hmi_close_all()
-        hmi.DisplayOffOverlay(self)
+        if fwm.available(self):
+            fwm.blank_screen(self)
+        else:
+            hmi.DisplayOffOverlay(self)
 
     def hmi_about_text(self):
         return ("%s\n\nRead-only viewer for reverse-engineered VW RNS510 navigation map data. "
@@ -6995,11 +7059,12 @@ class App:
         tex = texs.get(name)
         if tex is None:
             tex = texs[name] = gl_texture_from_rgba_image(img)
+        k = getattr(self, "_icon_scale", 1.0)
         if centred:
-            x, y = x - img.width / 2.0, y - img.height / 2.0
+            x, y = x - img.width * k / 2.0, y - img.height * k / 2.0
         elif anchored:
-            x, y = x - ax, y - ay
-        return (tex, x, y, img.width, img.height)
+            x, y = x - ax * k, y - ay * k
+        return (tex, x, y, img.width * k, img.height * k)
 
     def _fw_marker_draws(self, w, h):
         """Shadow and icon quads for the firmware map markers: the car
@@ -7046,8 +7111,6 @@ class App:
                 put("DestMarker_UL", None, dest["lon"], dest["lat"])
             else:
                 put("Zielflagge", "ZIELFLAGGE_SCHATTEN_2D", dest["lon"], dest["lat"])
-        car = {"Touareg": "can_tch", "HighLine": "can_h"}.get(self.hmi_skin_name().split("/")[0], "can_sh_3")
-        put(car + "_UL", car + "_shadow_2D", self.center_lon, self.center_lat, centred=True)
         return shadows, icons
 
     def _redraw(self):
@@ -8112,6 +8175,23 @@ class App:
                 for (x0, y0), (x1, y1) in zip(xy, xy[1:]):
                     buf.extend((x0, y0, x1, y1))
 
+        # Current position (the point the map was last centred on): a red
+        # ring with a red arrow, as the head unit's map engine draws it (it
+        # is not one of the firmware's images).
+        if self.center_lon is not None and fwm.available(self):
+            k = min(w / 800.0, h / 480.0) if w > 1 and h > 1 else 1.0
+            cx, cy = self._to_canvas_nopan(self.center_lon, self.center_lat)
+            r = 19 * k
+            ring = lines.setdefault(_hex_to_rgb01(POSITION_COLOR) + (max(2, int(round(5 * k))),), [])
+            ring.extend(self._circle_line_verts(cx, cy, r, 28))
+            tri = lines.setdefault(_hex_to_rgb01(POSITION_COLOR) + (2,), [])
+            tip, base = cy - 11 * k, cy + 7 * k
+            for i in range(13):
+                f = i / 12.0
+                half = 8 * k * f
+                yy = tip + (base - tip) * f
+                tri.extend((cx - half, yy, cx + half, yy))
+
         # Destination flag (NAV menus): a pole with a red pennant.
         dest = self.hmi.destination
         if dest and not fwm.available(self):
@@ -8130,18 +8210,19 @@ class App:
         # purely for the visual silhouette match.
         mx, my = self._to_canvas_nopan(self.center_lon, self.center_lat)
         r = 7
-        lines.setdefault(_hex_to_rgb01(MARKER_FILL) + (1,), []).extend(
-            self._circle_line_verts(mx, my, r + 5))
-        lines.setdefault(_hex_to_rgb01(MARKER_OUTLINE) + (2,), []).extend(
-            self._circle_line_verts(mx, my, r))
-        dots.setdefault(_hex_to_rgb01(MARKER_FILL) + (r * 2,), []).extend((mx, my))
-        tri = 5
-        tri_key = _hex_to_rgb01(MARKER_OUTLINE) + (1,)
-        lines.setdefault(tri_key, []).extend((
-            mx, my - tri, mx - tri * 0.8, my + tri * 0.6,
-            mx - tri * 0.8, my + tri * 0.6, mx + tri * 0.8, my + tri * 0.6,
-            mx + tri * 0.8, my + tri * 0.6, mx, my - tri,
-        ))
+        if not fwm.available(self):  # with the firmware: the red ring above
+            lines.setdefault(_hex_to_rgb01(MARKER_FILL) + (1,), []).extend(
+                self._circle_line_verts(mx, my, r + 5))
+            lines.setdefault(_hex_to_rgb01(MARKER_OUTLINE) + (2,), []).extend(
+                self._circle_line_verts(mx, my, r))
+            dots.setdefault(_hex_to_rgb01(MARKER_FILL) + (r * 2,), []).extend((mx, my))
+            tri = 5
+            tri_key = _hex_to_rgb01(MARKER_OUTLINE) + (1,)
+            lines.setdefault(tri_key, []).extend((
+                mx, my - tri, mx - tri * 0.8, my + tri * 0.6,
+                mx - tri * 0.8, my + tri * 0.6, mx + tri * 0.8, my + tri * 0.6,
+                mx + tri * 0.8, my + tri * 0.6, mx, my - tri,
+            ))
 
         # Click-to-identify picks (README §10 "v6 -> v7", connecting line
         # added in "v7 -> v8") -- positioned from each pick's own stored
@@ -8199,12 +8280,15 @@ class App:
         # docstring already described.
         icons = []
         shadows = []
+        # The head unit draws map icons at their own pixel size on its
+        # 800x480 screen; scale them the same way the canvas stands for it.
+        isc = self._icon_scale = min(w / 800.0, h / 480.0) if w > 1 and h > 1 else 1.0
         rules = self._fw_poi_rules()
         partitions = self.data.poi_cache["partitions"] if self.data.poi_cache else {}
         for partition_id, px, py in icon_draws:
             img = self._get_poi_icon(partition_id)
             entry = self.data.poi_icons.get(partition_id)
-            x0, y0 = px - entry["hotspot_x"], py - entry["hotspot_y"]
+            x0, y0 = px - entry["hotspot_x"] * isc, py - entry["hotspot_y"] * isc
             if rules:
                 # Firmware map/mappoiicons.prop: a shadow under every POI
                 # (per-category shapes) and the firmware's own 2D icon for
@@ -8225,12 +8309,13 @@ class App:
                         icons.append(d)
                         continue
             tex_id = self._icon_gl_texture(partition_id, img, self._poi_icon_tex_cache)
-            icons.append((tex_id, x0, y0, entry["w"], entry["h"]))
+            icons.append((tex_id, x0, y0, entry["w"] * isc, entry["h"] * isc))
         for partition_id, px, py in sirius_icon_draws:
             img = self._get_sirius_poi_icon(partition_id)
             entry = self.data.sirius_icons.get(partition_id)
             tex_id = self._icon_gl_texture(partition_id, img, self._sirius_poi_icon_tex_cache)
-            icons.append((tex_id, px - entry["hotspot_x"], py - entry["hotspot_y"], entry["w"], entry["h"]))
+            icons.append((tex_id, px - entry["hotspot_x"] * isc, py - entry["hotspot_y"] * isc,
+                          entry["w"] * isc, entry["h"] * isc))
         marker_shadows, markers = self._fw_marker_draws(w, h)
         icons = shadows + marker_shadows + icons + markers
 
@@ -8273,6 +8358,15 @@ class App:
         self._redraw_state = None
 
     def _on_drag_start(self, event):
+        # Firmware screens and buttons drawn on the map get the click first,
+        # top-most first.
+        self._click_taken = False
+        for w in list(reversed(self.hmi_widgets)):
+            hit = getattr(w, "canvas_hit", None)
+            if hit is not None and hit(event.x, event.y):
+                self._drag_start = None
+                self._click_taken = True
+                return "break"
         self._drag_start = (event.x, event.y, self.pan_x, self.pan_y)
 
     def _on_drag_move(self, event):
@@ -8296,6 +8390,9 @@ class App:
         # positions are exact (not accumulated-move drift) and anything
         # newly revealed at the canvas edges gets drawn.
         self._drag_start = None
+        if getattr(self, "_click_taken", False):
+            self._click_taken = False
+            return
         if self.center_lon is not None:
             self._redraw()
 
@@ -9337,10 +9434,12 @@ class AddressEntryDialog(tk.Frame):
         # covering canvas_frame/status_bar exactly like a real head unit's
         # address-entry screen replaces its map screen (README §10
         # "v12 -> v13") -- never a second OS-level window.
-        self.place(relx=0, rely=0, relwidth=1, relheight=1)
-        self.lift()
-        # The firmware's own Address entry screen on top, when available.
+        # With the firmware, the dialog only holds the logic; its screen is
+        # the firmware's, drawn in OpenGL (fwm.address_panel).
         self.fw_panel = fwm.address_panel(self) if fwm.available(app) else None
+        if self.fw_panel is None:
+            self.place(relx=0, rely=0, relwidth=1, relheight=1)
+            self.lift()
 
     def destroy(self):
         """Dismiss this screen, returning to whatever was showing
@@ -9667,11 +9766,12 @@ class SpellerDialog(tk.Frame):
         # Show this keyboard screen on top of the Address Entry panel
         # (itself on top of the map), all still within the SAME simulated
         # screen area (README §10 "v12 -> v13") -- never a second window.
-        self.place(relx=0, rely=0, relwidth=1, relheight=1)
-        self.lift()
-        # The firmware's own speller on top, when available.
+        # With the firmware, its speller (OpenGL) replaces this Tk screen.
         if fwm.available(app):
             self.fw_panel = fwm.speller_panel(self)
+        else:
+            self.place(relx=0, rely=0, relwidth=1, relheight=1)
+            self.lift()
 
     def _decorative(self, label):
         def handler():
