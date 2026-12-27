@@ -416,13 +416,11 @@ def load_poi_cache_and_icons(db_path, icons=True, image_set_id=1):
     conn = _connect(db_path)
     try:
         cur = conn.cursor()
-        # Each column read by the native core straight into an array (NOT
-        # INDEXED: a plain table scan, every column in the same row order).
-        poi_id, coord, partition_id = conn.int_columns(
-            "SELECT Poi_ID, ifnull(Coordinate, 0), ifnull(PoiPartition_ID, -1) "
-            "FROM Poi_BaseAttributes NOT INDEXED")
-        names = conn.text_column("SELECT Name FROM Poi_BaseAttributes NOT INDEXED")
-        phone = conn.phone_column("SELECT PhoneNumber FROM Poi_BaseAttributes NOT INDEXED")
+        # One table scan in the native core: every column at once, the
+        # names also upper-cased on the way (for search_pois()).
+        poi_id, coord, partition_id, names, name_upper_blob, phone = conn.columns(
+            "SELECT Poi_ID, ifnull(Coordinate, 0), ifnull(PoiPartition_ID, -1), Name, Name, PhoneNumber "
+            "FROM Poi_BaseAttributes", "iiitUp")
         partitions = _load_poi_partitions_from_conn(conn)
         try:
             categories = _load_poi_categories_from_conn(conn)
@@ -431,7 +429,7 @@ def load_poi_cache_and_icons(db_path, icons=True, image_set_id=1):
         icon_map = _load_poi_icons_from_conn(conn, image_set_id) if icons else None
         # Poi_Relation: Related_Poi_ID (a link or entry point) -> Poi_ID
         # (the POI it belongs to); sorted by the point for searchsorted.
-        rel = np.stack(conn.int_columns("SELECT Related_Poi_ID, Poi_ID FROM Poi_Relation"), axis=1)
+        rel = np.stack(conn.columns("SELECT Related_Poi_ID, Poi_ID FROM Poi_Relation", "ii"), axis=1)
         # Partitions without a category hold such points: their POIs have
         # no name, only a Name_String_ID ("Link Point", "Entry Point").
         for pid, meta in partitions.items():
@@ -451,8 +449,6 @@ def load_poi_cache_and_icons(db_path, icons=True, image_set_id=1):
     if len(names) != n_rows or len(phone) != n_rows:
         raise ValueError("POI columns do not line up (%d names, %d phones, %d rows)" % (len(names), len(phone), n_rows))
     name = native_core.StringList(names)   # decoded on access, no 4.7M Python strings
-    # upper-cased names for search_pois() (a NULL name is empty: never matches)
-    name_upper_blob = native_core.fold(names, "upper")
     del names
     lon, lat = decode_coordinates_np(coord)
     # Precompute each POI's own partition zoom threshold, aligned 1:1 with

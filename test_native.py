@@ -77,14 +77,17 @@ def check_street_index():
 
 def check_cities():
     cache = cty.CtyCache(os.path.join(DB, "eeu.cty"))
-    names, t_names = timed(cache.names)
+    names, t_names = timed(lambda: cache.names().to_list())
     assert len(names) == 939351
     assert names[0] == "GUITGIA, LAMPEDUSA E LINOSA" and names[123456].startswith("SCHÖNBRUNN, SAALBURG-EBERSDORF")
     for q, total, first in (("tiran", 65, [5348, 5349, 6106]), ("SOFIA", 264, [56271, 56272, 56273]),
                             ("münchen", 246, [7857, 7858, 9371])):
         res, n = cache.search(q, limit=3)
         assert n == total and [r.index for r in res] == first, (q, n, [r.index for r in res])
-    log("cities: %d eeu.cty names in %.1f s; searches give the known hits -- OK" % (len(names), t_names))
+    places = cache.place_names().to_list()
+    assert len(places) == 939351 and places[0] == "GUITGIA" and places[123456] == "SCHÖNBRUNN"
+    log("cities: %d eeu.cty names in %.1f s, their place parts; searches give the known hits -- OK"
+        % (len(names), t_names))
 
 
 def check_road_search():

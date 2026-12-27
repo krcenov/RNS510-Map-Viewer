@@ -7,14 +7,23 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_library(rns510core SHARED src/rns510core.cpp src/rns510db.cpp src/rns510route.cpp third_party/sqlite/sqlite3.c)
+add_library(rns510core SHARED src/rns510core.cpp src/rns510db.cpp src/rns510route.cpp src/rns510inflate.cpp src/rns510tiles.cpp
+  third_party/sqlite/sqlite3.c
+  third_party/zlib/adler32.c third_party/zlib/crc32.c third_party/zlib/inffast.c
+  third_party/zlib/inflate.c third_party/zlib/inftrees.c third_party/zlib/zutil.c)
+# firmware menu drawing
+target_sources(rns510core PRIVATE src/rns510render.cpp)
 set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_DEFINITIONS
   "SQLITE_THREADSAFE=1;SQLITE_DEFAULT_MEMSTATUS=0;SQLITE_OMIT_LOAD_EXTENSION;SQLITE_OMIT_DEPRECATED;SQLITE_DQS=0")
-target_include_directories(rns510core PRIVATE src third_party/sqlite)
+# area road naming and map drawing loops
+target_sources(rns510core PRIVATE src/rns510draw.cpp)
+target_include_directories(rns510core PRIVATE src third_party/sqlite third_party/zlib)
 target_compile_definitions(rns510core PRIVATE RNS510CORE_BUILD)
 if(MSVC)
   target_compile_options(rns510core PRIVATE /O2 /utf-8 $<$<COMPILE_LANGUAGE:CXX>:/W3 /EHsc>)
-  set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_OPTIONS "/W0")
+  set_source_files_properties(third_party/sqlite/sqlite3.c third_party/zlib/adler32.c third_party/zlib/crc32.c
+    third_party/zlib/inffast.c third_party/zlib/inflate.c third_party/zlib/inftrees.c third_party/zlib/zutil.c
+    PROPERTIES COMPILE_OPTIONS "/W0")
 else()
   target_compile_options(rns510core PRIVATE -O2 -Wall)
   set_target_properties(rns510core PROPERTIES PREFIX "lib")

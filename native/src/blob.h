@@ -26,3 +26,6 @@ struct rc_ints {
     int64_t nrows = 0, ncols = 0;
     std::vector<int64_t> v;        // column after column
 };
+
+// Python's str.lower (mode 0) / str.upper (mode 1) of UTF-8 text (rns510core.cpp).
+void rc_fold_utf8(std::string_view s, int mode, std::string& out);

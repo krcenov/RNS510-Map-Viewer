@@ -448,23 +448,17 @@ class CtyCache:
 
     def names(self):
         """Every record's name (UTF-8, else Latin-1, like cty_record()), in
-        record order; decoded once in the native core."""
+        record order, as a native_core.Blob; decoded once in the native core."""
         if self._names is None:
             self._names = native_core.fixed_names(self.body, self.record_count, CTY_RECORD_SIZE,
-                                                  CTY_NAME_OFFSET, CTY_NAME_SIZE, 1).to_list()
+                                                  CTY_NAME_OFFSET, CTY_NAME_SIZE, 1)
         return self._names
 
     def place_names(self, idxs=None):
-        """The "<place>" part (before the first comma) of the records
-        `idxs` (all when None), non-empty ones only."""
-        names = self.names()
-        it = names if idxs is None else (names[int(i)] for i in idxs)
-        out = []
-        for n in it:
-            part = n.split(",", 1)[0].strip()
-            if part:
-                out.append(part)
-        return out
+        """The "<place>" part (before the first comma, stripped) of the
+        records `idxs` (all when None), non-empty ones only, as a Blob
+        (native core)."""
+        return native_core.place_parts(self.names(), idxs)
 
     def query(self, lon_min, lon_max, lat_min, lat_max, min_area=0.0, limit=200, max_area=None):
         """Cities whose bounding box intersects the given viewport AND
@@ -491,14 +485,8 @@ class CtyCache:
         (like the map viewer) should cap it, or these degenerate records
         win every low-zoom ranking by sheer (spurious) bbox size and crowd
         out the real, importantly-large cities actually in view."""
-        mask = (
-            (self.lon_min <= lon_max) & (self.lon_max >= lon_min) &
-            (self.lat_min <= lat_max) & (self.lat_max >= lat_min) &
-            (self.area >= min_area)
-        )
-        if max_area is not None:
-            mask &= (self.area <= max_area)
-        idxs = np.nonzero(mask)[0]
+        idxs = native_core.box_query(self.lon_min, self.lon_max, self.lat_min, self.lat_max, self.area,
+                                     lon_min, lon_max, lat_min, lat_max, min_area, max_area)
         if len(idxs) > limit:
             order = np.argsort(self.area[idxs])[::-1][:limit]
             idxs = idxs[order]
@@ -514,7 +502,7 @@ class CtyCache:
         if not q:
             return [], 0
         if self._names_lower is None:
-            self._names_lower = native_core.fold(native_core.blob_from_strings(self.names()), "lower")
+            self._names_lower = native_core.fold(self.names(), "lower")
         idx, total = native_core.find(self._names_lower, q, limit=limit)
         return [cty_record(self.body, int(i)) for i in idx], total
 

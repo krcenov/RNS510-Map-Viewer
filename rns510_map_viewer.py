@@ -1054,18 +1054,6 @@ def _name_at_point(named_ranges, point_index):
     return None
 
 
-def _ranges_to_index(bounds):
-    """`bounds` = [a0, b0, a1, b1, ...] (half-open ranges) -> one int64
-    array holding a0..b0-1, a1..b1-1, ... in order."""
-    ab = np.asarray(bounds, dtype=np.int64).reshape(-1, 2)
-    starts, lengths = ab[:, 0], ab[:, 1] - ab[:, 0]
-    total = int(lengths.sum())
-    if total == 0:
-        return np.zeros(0, dtype=np.int64)
-    first = np.cumsum(lengths) - lengths  # output position of each range
-    return np.arange(total, dtype=np.int64) + np.repeat(starts - first, lengths)
-
-
 def _bucket_arrays(buckets, parts):
     """Final float32 vertex array per bucket key: the numpy chunks the
     chunked road loop produced for that key (in order), followed by any
@@ -1552,7 +1540,7 @@ def _count_points_and_named_runs(features):
     n_named = 0
     for t in tiles:
         if t.naming is not None:
-            n_named += sum(1 for rr in t.naming[0] for (_, _, name) in rr if name)
+            n_named += int((t.naming[0].run_ids >= 0).sum())
         else:
             n_named += sum(1 for name in t.names.tolist() if name)
     return n_points, n_named
@@ -1802,38 +1790,6 @@ def _predict_seg_divided(raw, declen, feature, features):
     zero_rate = zero_either / n8 * 100.0
     prediction = "divided" if zero_rate < 3.0 else "non-divided"
     return {"n8": n8, "zero_rate": zero_rate, "prediction": prediction}
-
-
-def _route_like_mask(name_cols):
-    """Vectorized `iof_reader.is_route_like_name()` over a (rows x
-    RD_NAME_SIZE) uint8 array of raw eeu.rd name fields, each cut at its
-    first NUL byte. Same pattern as that function's regex,
-    `^[A-Za-z]{0,4}-?\\d{1,5}[A-Za-z]?$` (including `$` also matching
-    just before one trailing newline), checked as: a leading letter run
-    of at most 4, an optional hyphen, a digit run of 1-5, an optional
-    single letter, then the end of the name. Returns a bool array."""
-    rows = np.ascontiguousarray(name_cols)
-    n, width = rows.shape
-    if n == 0:
-        return np.zeros(0, dtype=bool)
-    cols = np.arange(width)[None, :]
-    r = np.arange(n)
-    is_letter = ((rows >= 65) & (rows <= 90)) | ((rows >= 97) & (rows <= 122))
-    is_digit = (rows >= 48) & (rows <= 57)
-
-    def first_true(mask):
-        return np.where(mask.any(axis=1), mask.argmax(axis=1), width)
-
-    def byte_at(pos):
-        return np.where(pos < width, rows[r, np.minimum(pos, width - 1)], 0)
-
-    name_len = first_true(rows == 0)
-    p = first_true(~is_letter)
-    q = p + (byte_at(p) == 45)
-    e = first_true(~is_digit & (cols >= q[:, None]))
-    after = e + np.isin(byte_at(e), np.r_[65:91, 97:123])
-    ends = (after == name_len) | ((byte_at(after) == 10) & (after + 1 == name_len))
-    return (p <= 4) & (e - q >= 1) & (e - q <= 5) & ends
 
 
 class _LazyRdNames:
@@ -2102,6 +2058,7 @@ class MapData:
         # road_naming.RdCache.distinct_names()) up front on every "NAV"
         # screen open would be pure waste for that common case.
         self._street_name_index_global = None
+        self._street_index_lock = threading.Lock()
 
         # Confirmed-highway road names (eeu.rd's cracked `roadInfo` bit 0,
         # see wiki eeu-rd-Road-Routing-Graph.md) -- built lazily on first
@@ -2487,33 +2444,23 @@ class MapData:
                 boxes[(layer, tid)] = (lo[0], hi[0], lo[1], hi[1])
         return boxes
 
-    def _road_name_lookup(self, road_id):
-        """`name_lookup` callback for `mcr.build_tile_features_from_parcel()`
-        -- resolves a segment's real address-list `road_id` directly into
-        its real `eeu.rd` name and `highway` bit, via the SAME whole-file
-        `self.rd_cache` the old nearest-coordinate road-naming path already
-        keeps resident (see `road_naming.RdCache`). `road_id` IS the literal
-        `eeu.rd` record index (parcel_reader's own §7) -- no spatial lookup,
-        no tolerance, no ambiguity: this is why the new parcel model can
-        name a segment exactly instead of guessing from geometry."""
-        if self.rd_cache is None or not (0 <= road_id < self.rd_cache.record_count):
-            return None, False
-        off = road_id * rdn.RD_RECORD_SIZE
-        name_bytes = self.rd_cache.body[off + rdn.RD_NAME_OFFSET:off + rdn.RD_NAME_OFFSET + rdn.RD_NAME_SIZE]
-        name = name_bytes.split(b"\x00", 1)[0].decode("latin-1") or None
-        is_highway = bool(self.rd_cache.highway[road_id])
-        return name, is_highway
-
     def _names_for_road_ids(self, road_ids):
-        """_road_name_lookup() over an int64 array of road ids (-1 = none),
-        one lookup per distinct id: (object array of names, bool array of
-        highway bits), aligned with `road_ids`."""
+        """Real eeu.rd name and `highway` bit of each segment's address-list
+        `road_id` (int64 array, -1 = none) -- `road_id` IS the literal eeu.rd
+        record index (parcel_reader's own §7): no spatial lookup, no
+        tolerance. One native lookup per distinct id (self.rd_cache, resident
+        already): (object array of names, None for none / empty, bool array
+        of highway bits), aligned with `road_ids`."""
         uniq, inv = np.unique(road_ids, return_inverse=True)
         lut_names = np.full(len(uniq), None, dtype=object)
         lut_hw = np.zeros(len(uniq), dtype=bool)
-        for k, rid in enumerate(uniq.tolist()):
-            if rid >= 0:
-                lut_names[k], lut_hw[k] = self._road_name_lookup(rid)
+        rc = self.rd_cache
+        if rc is not None and len(uniq):
+            names = native_core.record_names(rc.body, rc.record_count, rdn.RD_RECORD_SIZE, rdn.RD_NAME_OFFSET,
+                                             rdn.RD_NAME_SIZE, uniq)
+            lut_names[:] = [nm or None for nm in names]
+            ok = (uniq >= 0) & (uniq < rc.record_count)
+            lut_hw[ok] = rc.highway[uniq[ok]]
         return lut_names[inv.ravel()], lut_hw[inv.ravel()]
 
     def si_arrays(self):
@@ -3325,10 +3272,10 @@ class MapData:
         record lookup (nearest_route_code() below) resolves within 1km
         for 98.0% of a random highway-point sample, Bulgaria-wide.
 
-        One-time cost, kept small: `_route_like_mask()` (a numpy version
-        of `is_route_like_name()`'s regex) checks every `highway=True`
-        record at once, and names are decoded only when a shield actually
-        needs one (see `_LazyRdNames`). Name bytes are read straight from
+        The route-code test runs in RdCache's native pass over eeu.rd
+        (`RdCache.route_like`, the same pattern as `is_route_like_name()`),
+        and names are decoded only when a shield actually needs one (see
+        `_LazyRdNames`). Name bytes are read straight from
         rd_cache's already-resident `body` (same reshape `road_naming.
         RdCache.highway_names()` already uses). No-op if already built."""
         if self._route_code_name is not None:
@@ -3339,12 +3286,7 @@ class MapData:
         if self.rd_cache is None:
             return
         rc = self.rd_cache
-        n = rc.record_count
-        arr = np.frombuffer(rc.body, dtype=np.uint8, count=n * rdn.RD_RECORD_SIZE).reshape(n, rdn.RD_RECORD_SIZE)
-        idxs = np.nonzero(rc.highway)[0]
-        name_cols = arr[idxs, rdn.RD_NAME_OFFSET:rdn.RD_NAME_OFFSET + rdn.RD_NAME_SIZE]
-        keep = _route_like_mask(name_cols)
-        rd_idx = idxs[keep]
+        rd_idx = np.nonzero(rc.route_like)[0]     # from RdCache's native pass
         self._route_code_lon = np.asarray(rc.lon[rd_idx], dtype=np.float64)
         self._route_code_lat = np.asarray(rc.lat[rd_idx], dtype=np.float64)
         self._route_code_name = _LazyRdNames(rc.body, rd_idx)
@@ -3500,31 +3442,24 @@ class MapData:
                 if progress:
                     progress("Matching decoded features against real road names...")
                 highway_names = self.highway_names
-                # Every uncached tile is matched in ONE vectorized batch
-                # (road_naming.match_point_ids(): repeated junction points
-                # are looked up once), then split back per tile.
-                fresh = {}
+                # Every uncached tile is matched in ONE native batch
+                # (road_naming.match_point_ids()), then split back per tile
+                # into road_naming.SegRuns.
                 misses = [t for t in to_match
                           if (t.tile_id, name_tol_m) not in self.name_caches[t.layer]]
                 if misses:
                     rd_index = self.rd_index_for_bbox(*ebox)
                     all_ids, names = rdn.match_point_ids(
                         np.concatenate([t.xy for t in misses]), rd_index, tol_m=name_tol_m)
-                    hw_of_name = (np.array([nm in highway_names for nm in names] + [False], bool)
-                                  if highway_names else None)
+                    table = rdn.name_table(names)
                     off = 0
                     for t in misses:
                         ids = all_ids[off:off + len(t.xy)]
                         off += len(t.xy)
-                        ranges_list = rdn.runs_from_ids(ids, t.starts, names)
-                        self.name_caches[t.layer][(t.tile_id, name_tol_m)] = ranges_list
-                        first_hw = None
-                        if hw_of_name is not None and len(t.starts) > 1 and len(ids):
-                            st = t.starts
-                            nonempty = st[1:] > st[:-1]
-                            first_ids = np.where(nonempty, ids[np.minimum(st[:-1], len(ids) - 1)], -1)
-                            first_hw = hw_of_name[first_ids] & nonempty
-                        fresh[id(t)] = first_hw
+                        self.name_caches[t.layer][(t.tile_id, name_tol_m)] = rdn.runs_from_ids(
+                            ids, t.starts, table)
+                # Highway bit of each name table's names (+ False for -1).
+                hw_tables = {}
                 for tile in to_match:
                     ranges_list = self.name_caches[tile.layer][(tile.tile_id, name_tol_m)]
                     naming = tile.naming
@@ -3536,15 +3471,14 @@ class MapData:
                     # `highway` bit, just reached via name match instead of
                     # an exact road_id) so highway coloring still works.
                     hw = tile.highway.copy()
-                    if highway_names:
-                        first_hw = fresh.get(id(tile))
-                        if first_hw is not None:
-                            hw |= first_hw
-                        else:
-                            for i, named_ranges in enumerate(ranges_list):
-                                if not hw[i]:
-                                    name = _name_at_point(named_ranges, 0)
-                                    hw[i] = bool(name and name in highway_names)
+                    if highway_names and len(hw):
+                        table = ranges_list.table
+                        hw_of_name = hw_tables.get(id(table))
+                        if hw_of_name is None:
+                            hw_of_name = hw_tables[id(table)] = np.array(
+                                [nm in highway_names for nm in table[:-1].tolist()] + [False], bool)
+                        # the segment's first run's name (the name at point 0)
+                        hw |= hw_of_name[ranges_list.first_ids()]
                     # One assignment, so a redraw on the main thread never
                     # sees ranges and highway bits from different calls.
                     tile.naming = (ranges_list, hw, highway_names)
@@ -3748,7 +3682,7 @@ class MapData:
         lon_min, lat_min, lon_max, lat_max = city_rec.bbox
         idx = self.rd_cache.index_for_bbox(
             lon_min - pad_deg, lon_max + pad_deg, lat_min - pad_deg, lat_max + pad_deg)
-        return sorted(set(idx.exact.values()))
+        return idx.exact_names()
 
     def street_name_index_for_city(self, city_name, country_rec=None):
         """The Street field's live-narrowing PrefixNameIndex, SCOPED to only
@@ -3782,8 +3716,9 @@ class MapData:
         project's last documented Street-search coverage gap.
 
         Details: wiki Map Viewer Tool."""
-        if self._street_name_index_global is None and self.rd_cache is not None:
-            self._street_name_index_global = cty.PrefixNameIndex(self.rd_cache.distinct_names_blob())
+        with self._street_index_lock:      # built once, also when warmed up in the background
+            if self._street_name_index_global is None and self.rd_cache is not None:
+                self._street_name_index_global = cty.PrefixNameIndex(self.rd_cache.distinct_names_blob())
         return self._street_name_index_global
 
     @property
@@ -4102,8 +4037,10 @@ class MapGLFrame(OpenGLFrame):
             GL.glColor4f(1, 1, 1, 1)
             for key, items in list(self._screen_overlays.items()):
                 texs = self._overlay_tex.get(key)
-                if texs is None:
-                    texs = self._overlay_tex[key] = [gl_texture_from_rgba_image(it[0]) for it in items]
+                if texs is None or None in texs:
+                    texs = self._overlay_tex[key] = [
+                        t if t is not None else gl_texture_from_rgba_image(it[0])
+                        for t, it in zip(texs or [None] * len(items), items)]
                 for tex, (_img, x0, y0, ow, oh) in zip(texs, items):
                     GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
                     GL.glBegin(GL.GL_QUADS)
@@ -4296,18 +4233,30 @@ class MapGLFrame(OpenGLFrame):
 
     def set_screen_overlay(self, key, items):
         """Show `items` [(PIL RGBA image, x, y, w, h)] fixed on the screen
-        under `key` (empty list = remove)."""
-        old = self._overlay_tex.pop(key, None)
-        if old and self.context_created:
-            try:
-                self.tkMakeCurrent()
-                GL.glDeleteTextures(old)
-            except Exception:
-                pass
+        under `key` (empty list = remove). An image already shown under
+        `key` (the same object) keeps its texture; the same items again
+        change nothing and draw no new frame."""
+        prev = self._screen_overlays.get(key)
+        if prev is not None and len(prev) == len(items) and all(
+                a[0] is b[0] and a[1:] == b[1:] for a, b in zip(prev, items)):
+            return
+        old = {}                # id(image) -> [textures of it]
+        for it, tex in zip(prev or (), self._overlay_tex.pop(key, ())):
+            old.setdefault(id(it[0]), []).append(tex)
         if items:
             self._screen_overlays[key] = items
+            texs = [(old.get(id(it[0])) or [None]).pop() for it in items]
+            if any(t is not None for t in texs):
+                self._overlay_tex[key] = texs      # None: uploaded when drawn
         else:
             self._screen_overlays.pop(key, None)
+        unused = [t for ts in old.values() for t in ts if t is not None]
+        if unused and self.context_created:
+            try:
+                self.tkMakeCurrent()
+                GL.glDeleteTextures(unused)
+            except Exception:
+                pass
         self.repaint()
 
     def repaint(self):
@@ -5517,6 +5466,15 @@ class App:
         return screen
 
     def _hmi_load_address_data(self, then=None):
+        """The address-entry data on a worker thread; `then` runs once it is
+        in (also when it already is, or when a load is already running)."""
+        if self.data.address_data_ready:
+            if then:
+                then()
+            return
+        waiting = self.__dict__.setdefault("_address_then", [])
+        if then:
+            waiting.append(then)
         if getattr(self, "_address_loading", False):
             return
         self._address_loading = True
@@ -5527,12 +5485,13 @@ class App:
 
         def done(result, error):
             self._address_loading = False
+            calls, self._address_then = list(self._address_then), []
             if error:
                 self._set_status("NAV: failed to load address-entry data (%s)." % error)
                 return
             self._set_status("NAV: address-entry data ready.")
-            if then:
-                then()
+            for fn in calls:
+                fn()
 
         BackgroundTask(self.root, do_load, self._set_status, done).start()
 
@@ -7125,6 +7084,7 @@ class App:
             self._set_controls_enabled(True)
             self._start_heavy_layer_load()
             self._start_poi_load()
+            self._start_warmup()
             # "As soon as everything needed loads, show the map in the
             # centre of Sofia" (user's explicit request): "everything
             # needed" is the fast layers + road/city caches above --
@@ -7189,6 +7149,21 @@ class App:
         corners = [to_lonlat(0, 0), to_lonlat(img.width, 0), to_lonlat(img.width, img.height),
                    to_lonlat(0, img.height)]
         return old[1], [self._to_canvas_nopan(lo, la) for lo, la in corners]
+
+    def _start_warmup(self):
+        """Build, one after another in the background, what the NAV menus
+        need on first use: the address-entry data, the global street index
+        and the house numbers -- so the first NAV press, Street speller and
+        house number are instant. Built at run time as before, just earlier."""
+        data = self.data
+
+        def street_then_house():
+            def built(_r, _e):
+                if self.data is data:
+                    self._hmi_load_house_numbers()
+            BackgroundTask(self.root, lambda progress: data.street_name_index_global, lambda m: None,
+                           built).start()
+        self._hmi_load_address_data(then=lambda: self.data is data and street_then_house())
 
     def _start_poi_load(self):
         """Kick off POI.DB3 extraction + decode in its OWN background
@@ -7547,10 +7522,13 @@ class App:
         w = self._canvas_w or 1
         h = self._canvas_h or 1
         cos_lat = math.cos(math.radians(self.center_lat))
-        xs = (lons - self.center_lon) * cos_lat * self.scale
-        ys = -(lats - self.center_lat) * self.scale
-        xs, ys = self._rotate(xs, ys)
-        return w / 2 + xs, h / 2 + ys
+        a = getattr(self, "map_rotation", 0.0)
+        rotation = None
+        if a:
+            r = math.radians(a)
+            rotation = (math.cos(r), math.sin(r))
+        return native_core.project(lons, lats, self.center_lon, self.center_lat, cos_lat, self.scale, rotation,
+                                   w / 2, h / 2)
 
     def _poi_cell(self, lon, lat):
         """The POI declutter cell (POI_ICON_CELL_PX square) of a point, on a
@@ -7630,27 +7608,8 @@ class App:
             if not len(oneway):
                 continue
             xs, ys = self._to_canvas_nopan_vec(tile.xy[:, 0], tile.xy[:, 1])
-            for i in oneway.tolist():
-                a, b = int(tile.starts[i]), int(tile.starts[i + 1])
-                px, py = xs[a:b], ys[a:b]
-                if len(px) < 2 or px.max() < 0 or py.max() < 0 or px.min() > w or py.min() > h:
-                    continue
-                if not fwd[i]:
-                    px, py = px[::-1], py[::-1]
-                dx, dy = np.diff(px), np.diff(py)
-                seglen = np.hypot(dx, dy)
-                total = float(seglen.sum())
-                if total < step * 0.5:
-                    continue
-                cum = np.concatenate(([0.0], np.cumsum(seglen)))
-                for t in np.arange(step / 2, total, step):
-                    k = min(int(np.searchsorted(cum, t, side="right")) - 1, len(seglen) - 1)
-                    if seglen[k] == 0:
-                        continue
-                    f = (t - cum[k]) / seglen[k]
-                    x, y = px[k] + dx[k] * f, py[k] + dy[k] * f
-                    if 0 <= x <= w and 0 <= y <= h:
-                        out.append((x, y, dx[k] / seglen[k], dy[k] / seglen[k]))
+            # every `step` px along each on-screen one-way segment (native)
+            out += native_core.oneway_symbols(xs, ys, tile.starts, oneway, fwd[oneway], w, h, step)
         return out
 
     @staticmethod
@@ -8294,16 +8253,16 @@ class App:
             names = tile.names
             simple = np.ones(m, dtype=bool)
         else:
+            # road_naming.SegRuns: simple = no runs, or one run over the
+            # whole segment (that run's name).
+            runs = naming[0]
+            rb = runs.run_bounds
+            one = np.flatnonzero((rb[1:] - rb[:-1]) == 1)
+            whole = one[runs.run_end[rb[one]] == n[one] - 1]
+            simple = (rb[1:] - rb[:-1]) == 0
+            simple[whole] = True
             names = np.full(m, None, dtype=object)
-            simple = np.ones(m, dtype=bool)
-            n_list = n.tolist()
-            for i, rr in enumerate(naming[0]):
-                if not rr:
-                    continue
-                if len(rr) == 1 and rr[0][0] == 0 and rr[0][1] == n_list[i] - 1:
-                    names[i] = rr[0][2]
-                else:
-                    simple[i] = False
+            names[whole] = runs.table[runs.run_ids[rb[whole]]]
         # Names are str or None: truthy = not None and not "".
         not_none = np.not_equal(names, None).astype(bool)
         named = not_none & np.not_equal(names, "").astype(bool)
@@ -8635,23 +8594,11 @@ class App:
         xy_all = np.concatenate(xy_parts)
         cx, cy = self._to_canvas_nopan_vec(xy_all[:, 0], xy_all[:, 1])
 
+        # Vertex buffers (native): dots x, y per point; edges x0, y0, x1, y1;
+        # divided edges twice, offset to either side.
         off = DIVIDED_CARRIAGEWAY_OFFSET_PX
         for (kind, t, key), bounds_list in groups.items():
-            k = _ranges_to_index(np.concatenate(bounds_list))
-            if kind == _RK_DOTS:
-                arr = np.stack((cx[k], cy[k]), axis=1).ravel()
-            else:
-                x0, y0, x1, y1 = cx[k], cy[k], cx[k + 1], cy[k + 1]
-                if kind == _RK_EDGES:
-                    arr = np.stack((x0, y0, x1, y1), axis=1).ravel()
-                else:  # _RK_DIVIDED: each edge twice, offset to either side
-                    ex, ey = x1 - x0, y1 - y0
-                    elen = np.hypot(ex, ey)
-                    elen[elen == 0] = 1.0
-                    nx, ny = -ey / elen * off, ex / elen * off
-                    plus = np.stack((x0 + nx, y0 + ny, x1 + nx, y1 + ny), axis=1)
-                    minus = np.stack((x0 - nx, y0 - ny, x1 - nx, y1 - ny), axis=1)
-                    arr = np.stack((plus, minus), axis=1).ravel()
+            arr = native_core.range_vertices(cx, cy, np.concatenate(bounds_list), kind, off)
             road_parts[t].setdefault(key, []).append(arr)
 
         if label_names:

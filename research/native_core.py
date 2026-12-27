@@ -65,6 +65,8 @@ _sig("rc_fixed_names", _P, _P, _I64, _I64, _I64, _I64, _I32)
 _sig("rc_distinct", _P, _P)
 _sig("rc_upper_sorted_unique", _P, _P)
 _sig("rc_fold", _P, _P, _I32)
+_sig("rc_rd_scan", None, _P, _I64, _P, _P, _P)
+_sig("rc_place_parts", _P, _P, _P, _I64)
 _sig("rc_find", _I64, _P, _P, _I64, _P, _I64, ctypes.POINTER(_I64))
 _sig("rc_next_chars", _I64, _P, _I64, _I64, _I64, _P, _I64)
 _sig("rc_il_entries", _P, _P, _I64)
@@ -87,12 +89,15 @@ _sig("rc_rows_offsets", _P, _P)
 _sig("rc_rows_data", _P, _P)
 _sig("rc_rows_size", _I64, _P)
 _sig("rc_rows_free", None, _P)
-_sig("rc_db_int_columns", _P, _P, ctypes.c_char_p, _I64)
-_sig("rc_db_phone_column", _P, _P, ctypes.c_char_p)
 _sig("rc_ints_shape", None, _P, ctypes.POINTER(_I64), ctypes.POINTER(_I64))
 _sig("rc_ints_data", _P, _P)
 _sig("rc_ints_free", None, _P)
-_sig("rc_db_text_column", _P, _P, ctypes.c_char_p)
+_sig("rc_db_columns", _P, _P, ctypes.c_char_p, ctypes.c_char_p)
+_sig("rc_cols_nrows", _I64, _P)
+_sig("rc_cols_ints", _P, _P, _I32)
+_sig("rc_cols_take_blob", _P, _P, _I32)
+_sig("rc_cols_free", None, _P)
+_sig("rc_inflate_blocks", _I64, _P, _P, _I64, _I64, _I64, _I64, _P, _I32)
 _sig("rc_prd_stream_new", _P, _I64)
 _sig("rc_prd_stream_feed", None, _P, _P, _I64)
 _sig("rc_prd_stream_finish", _P, _P)
@@ -100,8 +105,6 @@ _sig("rc_router_new", _P)
 _sig("rc_router_free", None, _P)
 _sig("rc_router_clear", None, _P)
 _sig("rc_router_has_tile", _I32, _P, _I32, _I64)
-_sig("rc_router_add_tile", None, _P, _I32, _I64, _I64, _P, _P, _P, _P, _P, _P, _P, _P, _P, _P, _P, _P, _I64, _P, _P)
-_sig("rc_router_set_cell", None, _P, _I32, _I64, _I64, _P, _I64)
 _sig("rc_router_begin", None, _P, _I32, _I32, _I32, _I32, _I32, _P, _I64, _I64, _I64, _I64, ctypes.c_double,
      _I64, ctypes.c_double, _P, _I64, _P, _I64)
 _sig("rc_router_add_start", None, _P, _I64, _I64, ctypes.c_double, _I32, _I64, _I32, _I32)
@@ -241,6 +244,25 @@ def upper_sorted_unique(blob):
     return Blob(_lib.rc_upper_sorted_unique(blob.handle))
 
 
+def rd_scan(body, n):
+    """eeu.rd's n records in one pass: lon, lat (int32, 1e-5 degrees) and
+    flags (uint8: bit 0 highway, bit 1 route-code shaped name)."""
+    buf = _u8(body)
+    lon, lat = np.empty(n, np.int32), np.empty(n, np.int32)
+    flags = np.empty(n, np.uint8)
+    _lib.rc_rd_scan(_ptr(buf), n, lon.ctypes.data, lat.ctypes.data, flags.ctypes.data)
+    return lon, lat, flags
+
+
+def place_parts(blob, idxs=None):
+    """[s.split(",", 1)[0].strip() for s in blob] without the empty ones, over
+    all items or those at `idxs`, as a Blob."""
+    if idxs is None:
+        return Blob(_lib.rc_place_parts(blob.handle, None, 0))
+    ix = np.ascontiguousarray(idxs, np.int64)
+    return Blob(_lib.rc_place_parts(blob.handle, ix.ctypes.data if len(ix) else None, len(ix)))
+
+
 def fold(blob, mode):
     """Every item through str.lower ("lower") or str.upper ("upper")."""
     return Blob(_lib.rc_fold(blob.handle, 1 if mode == "upper" else 0))
@@ -307,6 +329,22 @@ def parcel_decode(b, pos_off, pos_size, pos_cnt, exc_off, exc_size, exc_cnt, seg
     return tuple(np.split(flat[:total], np.cumsum(sizes)[:-1]))
 
 
+def inflate_blocks(comp, offsets, first, last, block_size, total_size, out=None, threads=None):
+    """Blocks [first, last) of a FLAT_COMPRESSED file inflated on all cores
+    (native zlib): `comp` the whole file, `offsets` its block offsets (a
+    uint32 array). Into `out` (a writable buffer) when given; returns the
+    bytes (or the count written into `out`)."""
+    n = min(last * block_size, total_size) - first * block_size
+    buf = out if out is not None else bytearray(max(n, 0))
+    view = np.frombuffer(buf, dtype=np.uint8)
+    c = _u8(comp)
+    got = _lib.rc_inflate_blocks(_ptr(c), offsets.ctypes.data, first, last, block_size, total_size,
+                                 view.ctypes.data, threads or (os.cpu_count() or 1))
+    if got < 0:
+        raise ValueError("a compressed block failed to inflate")
+    return got if out is not None else bytes(buf)
+
+
 class PrdStream:
     """eeuz.prd's house-number ranges walked piece by piece (see
     rns510core.h): feed() the decompressed file in order, then finish() ->
@@ -366,8 +404,7 @@ class NativeDb:
     from byte `offset`, `length` bytes (0: to the end) -- POI.DB3 straight
     out of the ISO, only the pages a query needs. Small queries go through
     execute() / cursor() like a sqlite3 connection (integer parameters);
-    big columns come back as arrays (int_columns(), phone_column(),
-    text_column())."""
+    big columns come back as arrays in one pass (columns())."""
 
     def __init__(self, path, offset=0, length=0):
         self._h = _lib.rc_db_open(os.fsencode(path), int(offset), int(length))
@@ -418,29 +455,22 @@ class NativeDb:
     def cursor(self):
         return _Cursor(self)
 
-    def int_columns(self, sql, missing=0):
-        """Every column of `sql`'s result as an int64 array (NULL -> missing)."""
-        r = self._check(_lib.rc_db_int_columns(self._h, sql.encode("utf-8"), int(missing)))
+    def columns(self, sql, kinds):
+        """`sql`'s columns read in one pass, one kind letter per column:
+        'i' integer (NULL -> -1) and 'p' phone number -> int64 arrays, 't'
+        text and 'U' upper-cased text -> Blobs (aux 1 where NULL)."""
+        r = self._check(_lib.rc_db_columns(self._h, sql.encode("utf-8"), kinds.encode("ascii")))
         try:
-            nr, nc = _I64(0), _I64(0)
-            _lib.rc_ints_shape(r, ctypes.byref(nr), ctypes.byref(nc))
-            flat = _arr(_lib.rc_ints_data(r), _I64, nr.value * nc.value, np.int64)
+            n = _lib.rc_cols_nrows(r)
+            out = []
+            for k, kind in enumerate(kinds):
+                if kind in "ip":
+                    out.append(_arr(_lib.rc_cols_ints(r, k), _I64, n, np.int64))
+                else:
+                    out.append(Blob(_lib.rc_cols_take_blob(r, k)))
+            return out
         finally:
-            _lib.rc_ints_free(r)
-        return [flat[k * nr.value:(k + 1) * nr.value] for k in range(nc.value)]
-
-    def phone_column(self, sql):
-        r = self._check(_lib.rc_db_phone_column(self._h, sql.encode("utf-8")))
-        try:
-            nr, nc = _I64(0), _I64(0)
-            _lib.rc_ints_shape(r, ctypes.byref(nr), ctypes.byref(nc))
-            return _arr(_lib.rc_ints_data(r), _I64, nr.value, np.int64)
-        finally:
-            _lib.rc_ints_free(r)
-
-    def text_column(self, sql):
-        """One text column as a Blob (aux 1 where NULL)."""
-        return Blob(self._check(_lib.rc_db_text_column(self._h, sql.encode("utf-8"))))
+            _lib.rc_cols_free(r)
 
     def close(self):
         h, self._h = self._h, None
@@ -493,8 +523,8 @@ class StringList:
 
 class NativeRouter:
     """The route search's graph and A* in the native core (see rns510core.h
-    rc_router_*): tiles are added as edge arrays, the search is resumed
-    after handing over the cells / tiles it asks for."""
+    rc_router_*): tiles are added from their parcel bytes (RouteTiles),
+    the search is resumed after handing over the tiles it asks for."""
 
     def __init__(self):
         self._h = _lib.rc_router_new()
@@ -509,26 +539,6 @@ class NativeRouter:
 
     def has_tile(self, layer, tile_id):
         return bool(_lib.rc_router_has_tile(self._h, layer, tile_id))
-
-    def add_tile(self, layer, tile_id, ax, ay, bx, by, length, l2r, r2l, klass, toll, speed_lr, speed_rl,
-                 along, ban_from, ban_to):
-        a = [np.ascontiguousarray(v, np.int64) for v in (ax, ay, bx, by, speed_lr, speed_rl)]
-        ln = np.ascontiguousarray(length, np.float64)
-        u8 = [np.ascontiguousarray(v, np.uint8) for v in (l2r, r2l, toll)]
-        kl = np.ascontiguousarray(klass, np.int32)
-        al = np.ascontiguousarray(along, np.uint8) if along is not None else None
-        bf = np.ascontiguousarray(ban_from, np.int64)
-        bt = np.ascontiguousarray(ban_to, np.int64)
-        m = len(ln)
-        _lib.rc_router_add_tile(self._h, layer, tile_id, m, a[0].ctypes.data, a[1].ctypes.data, a[2].ctypes.data,
-                                a[3].ctypes.data, ln.ctypes.data, u8[0].ctypes.data, u8[1].ctypes.data,
-                                kl.ctypes.data, u8[2].ctypes.data, a[4].ctypes.data, a[5].ctypes.data,
-                                al.ctypes.data if al is not None else None, len(bf),
-                                bf.ctypes.data if len(bf) else None, bt.ctypes.data if len(bt) else None)
-
-    def set_cell(self, layer, cx, cy, tile_ids):
-        ids = np.ascontiguousarray(tile_ids, np.int64)
-        _lib.rc_router_set_cell(self._h, layer, cx, cy, ids.ctypes.data if len(ids) else None, len(ids))
 
     def begin(self, variant, mode, avoid_motorways, avoid_ferries, avoid_tolls, radii, src, dst, limit_m,
               max_expanded, block_penalty, blocked_keys, avoid_rects):
@@ -551,12 +561,6 @@ class NativeRouter:
     def run(self):
         return _lib.rc_router_run(self._h)
 
-    def need(self):
-        n = _lib.rc_router_need(self._h, None, 0)
-        out = np.empty(max(n, 1), np.int64)
-        _lib.rc_router_need(self._h, out.ctypes.data, n)
-        return out[:n].reshape(-1, 3).tolist()
-
     def path(self):
         end = np.zeros(2, np.int64)
         exp = _I64(0)
@@ -564,3 +568,289 @@ class NativeRouter:
         out = np.empty(max(n, 1), np.int64)
         _lib.rc_router_path(self._h, out.ctypes.data, n, end.ctypes.data, ctypes.byref(exp))
         return out[:n].reshape(-1, 4).tolist(), (int(end[0]), int(end[1])), exp.value
+
+
+# ------------------------------------------- the router's tiles (rns510tiles.cpp)
+
+_sig("rc_rtiles_new", _P, _I64, _P, _P, _P, _P)
+_sig("rc_rtiles_free", None, _P)
+_sig("rc_rtiles_set_boxes", None, _P, _I32, _I64, _P, _P, _P, _P, _P)
+_sig("rc_rtiles_set_blocked", None, _P, _P, _I64)
+_sig("rc_rtiles_cell", _I64, _P, _I32, _I64, _I64, _P, _I64)
+_sig("rc_router_set_rtiles", None, _P, _P)
+_sig("rc_rtiles_fill", _I64, _P, _P)
+_sig("rc_rtiles_pending", None, _P, _P)
+_sig("rc_router_add_parcel", _I32, _P, _P, _I32, _I64, _P, _I64)
+_sig("rc_rgraph_decode", _P, _P, _I32, _P, _I64)
+_sig("rc_rgraph_status", _I32, _P)
+_sig("rc_rgraph_ints", _P, _P, _I32, ctypes.POINTER(_I64))
+_sig("rc_rgraph_length", _P, _P, ctypes.POINTER(_I64))
+_sig("rc_rgraph_along", _P, _P, ctypes.POINTER(_I64))
+_sig("rc_rgraph_free", None, _P)
+
+RGRAPH_INTS = ("ax", "ay", "bx", "by", "l2r", "r2l", "klass", "toll", "speed_lr", "speed_rl", "ban_from", "ban_to")
+
+
+class RouteTiles:
+    """The router's tiles straight from the parcel bytes (see rns510core.h
+    rc_rtiles_*): eeu.si lookups by seginfo index, the layers' tile boxes
+    for the map cells, and the blocked stretch's points."""
+
+    def __init__(self, l2r, r2l, klass, toll):
+        a = [np.ascontiguousarray(v, np.uint8) for v in (l2r, r2l, toll)]
+        k = np.ascontiguousarray(klass, np.int32)
+        self._h = _lib.rc_rtiles_new(len(k), a[0].ctypes.data, a[1].ctypes.data, k.ctypes.data, a[2].ctypes.data)
+
+    def __del__(self):
+        h, self._h = getattr(self, "_h", None), None
+        if h:
+            _lib.rc_rtiles_free(h)
+
+    def set_boxes(self, layer, tile_ids, lon_min, lon_max, lat_min, lat_max):
+        ids = np.ascontiguousarray(tile_ids, np.int64)
+        b = [np.ascontiguousarray(v, np.float64) for v in (lon_min, lon_max, lat_min, lat_max)]
+        _lib.rc_rtiles_set_boxes(self._h, layer, len(ids), ids.ctypes.data, *[v.ctypes.data for v in b])
+
+    def set_blocked(self, points):
+        """The blocked stretch's points [(lon, lat), ...] (or an empty list)."""
+        p = np.ascontiguousarray(points, np.float64).reshape(-1)
+        _lib.rc_rtiles_set_blocked(self._h, p.ctypes.data if len(p) else None, len(p) // 2)
+
+    def cell(self, layer, cx, cy):
+        """The sorted tile ids of map cell (cx, cy), as a list."""
+        n = _lib.rc_rtiles_cell(self._h, layer, cx, cy, None, 0)
+        out = np.empty(max(n, 1), np.int64)
+        _lib.rc_rtiles_cell(self._h, layer, cx, cy, out.ctypes.data, n)
+        return out[:n].tolist()
+
+    def serve(self, router):
+        """NativeRouter `router`'s search looks its map cells up here (keep
+        this object alive as long as `router`)."""
+        _lib.rc_router_set_rtiles(router._h, self._h)
+
+    def fill(self, router):
+        """After NativeRouter.run() returned 2: [(layer, tile id)] of the
+        tiles it asked for, to add (add_parcel())."""
+        n = _lib.rc_rtiles_fill(self._h, router._h)
+        if not n:
+            return []
+        out = np.empty(2 * n, np.int64)
+        _lib.rc_rtiles_pending(self._h, out.ctypes.data)
+        return out.reshape(-1, 2).tolist()
+
+    def add_parcel(self, router, layer, tile_id, blob):
+        """Adds one tile to NativeRouter `router` from its decompressed
+        parcel bytes; returns the graph status (rns510core.h)."""
+        buf = blob if isinstance(blob, bytes) else bytes(blob)
+        return _lib.rc_router_add_parcel(router._h, self._h, layer, tile_id, _ptr(buf), len(buf))
+
+    def graph(self, layer, blob):
+        """The tile's route graph as numpy arrays: {RGRAPH_INTS name: int64,
+        "length": float64, "along": uint8, "status": int}."""
+        buf = blob if isinstance(blob, bytes) else bytes(blob)
+        g = _lib.rc_rgraph_decode(self._h, layer, _ptr(buf), len(buf))
+        try:
+            n = _I64(0)
+            out = {"status": _lib.rc_rgraph_status(g)}
+            for k, name in enumerate(RGRAPH_INTS):
+                p = _lib.rc_rgraph_ints(g, k, ctypes.byref(n))
+                out[name] = _arr(p, _I64, n.value, np.int64)
+            out["length"] = _arr(_lib.rc_rgraph_length(g, ctypes.byref(n)), ctypes.c_double, n.value, np.float64)
+            out["along"] = _arr(_lib.rc_rgraph_along(g, ctypes.byref(n)), ctypes.c_uint8, n.value, np.uint8)
+        finally:
+            _lib.rc_rgraph_free(g)
+        return out
+
+# ------------------------------------------------------- firmware menu drawing
+
+_sig("rc_alpha_over", None, _P, _I32, _I32, _P, _I32, _I32, _I32, _I32)
+
+
+class _ArrowArray(ctypes.Structure):
+    pass
+
+
+_ArrowArray._fields_ = [("length", _I64), ("null_count", _I64), ("offset", _I64), ("n_buffers", _I64),
+                        ("n_children", _I64), ("buffers", ctypes.POINTER(_P)),
+                        ("children", ctypes.POINTER(ctypes.POINTER(_ArrowArray))),
+                        ("dictionary", ctypes.POINTER(_ArrowArray)), ("release", _P), ("private_data", _P)]
+_capsule_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+_capsule_pointer.restype = _P
+_capsule_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+
+
+class Pixels:
+    """The pixels of an RGBA PIL image in place (Pillow's zero-copy Arrow
+    export: one block, rows back to back): .addr, .w, .h. The object keeps
+    the image; keep it while the address is used."""
+
+    __slots__ = ("_im", "_cap", "addr", "w", "h")
+
+    def __init__(self, im):
+        if im.mode != "RGBA":
+            raise ValueError("Pixels needs an RGBA image, not %s" % im.mode)
+        if im.readonly:
+            # Pillow cannot export the memory of an image that shares a
+            # buffer (Image.fromarray / frombuffer); its .copy() owns its pixels
+            raise ValueError("Pixels needs an image owning its pixels (use .copy())")
+        self._im = im
+        _schema, self._cap = im.__arrow_c_array__()
+        a = _ArrowArray.from_address(_capsule_pointer(self._cap, b"arrow_array"))
+        # fixed-size list of 4 uint8 per pixel: the bytes are the child's data buffer
+        c = a.children[0].contents
+        self.w, self.h = im.size
+        if a.n_children != 1 or c.offset or c.length != 4 * self.w * self.h:
+            raise ValueError("unexpected Arrow layout of an RGBA image")
+        self.addr = c.buffers[1]
+
+
+def alpha_over(dst, src, x, y):
+    """PIL's dst.alpha_composite(src, (x, y)) done in place on Pixels."""
+    _lib.rc_alpha_over(dst.addr, dst.w, dst.h, src.addr, src.w, src.h, int(x), int(y))
+
+
+# ------------------------------------------- area naming / drawing (rns510draw)
+
+_D = ctypes.c_double
+_sig("rc_rdidx_build", _P, _P, _P, _I64, _P, _I64, _I64, _I64, _D, _D, _D, _D, _D)
+_sig("rc_rdidx_free", None, _P)
+_sig("rc_rdidx_records", _I64, _P)
+_sig("rc_rdidx_names", _P, _P)
+_sig("rc_rdidx_match", None, _P, _P, _I64, _D, _P)
+_sig("rc_rdidx_exact_ids", _I64, _P, _P)
+_sig("rc_record_names", _P, _P, _I64, _I64, _I64, _I64, _P, _I64)
+_sig("rc_masked_distinct_names", _P, _P, _I64, _I64, _I64, _I64, _P)
+_sig("rc_project", None, _P, _I64, _P, _I64, _I64, _D, _D, _D, _D, _I32, _D, _D, _D, _D, _P, _P)
+_sig("rc_range_vertices", _I64, _P, _P, _P, _I64, _I32, _D, _P)
+_sig("rc_oneway_symbols", _I64, _P, _P, _P, _P, _P, _I64, _D, _D, _D, _P, _I64)
+_sig("rc_box_query", _I64, _P, _P, _P, _P, _P, _I64, _D, _D, _D, _D, _D, _I32, _D, _P)
+
+
+class RdAreaIndex:
+    """The eeu.rd records inside a lon/lat box as a road-name index (see
+    rns510core.h rc_rdidx_*): `names` (distinct, byte order), `match()`
+    names points (exact record, else nearest within the tolerance)."""
+
+    def __init__(self, lon_i, lat_i, body, rec_size, name_off, name_size, bbox, cell_deg):
+        lo = np.ascontiguousarray(lon_i, np.int32)
+        la = np.ascontiguousarray(lat_i, np.int32)
+        buf = _u8(body)
+        self._h = _lib.rc_rdidx_build(lo.ctypes.data, la.ctypes.data, len(lo), _ptr(buf), rec_size, name_off,
+                                      name_size, *[float(v) for v in bbox], float(cell_deg))
+        if not self._h:
+            raise MemoryError("native core returned no index")
+        self.bbox = tuple(bbox)
+        self.cell_deg = cell_deg
+        self.record_count = _lib.rc_rdidx_records(self._h)
+        self.names = Blob(_lib.rc_rdidx_names(self._h)).to_list()
+
+    def __del__(self):
+        h, self._h = getattr(self, "_h", None), None
+        if h:
+            _lib.rc_rdidx_free(h)
+
+    def match(self, xy, tol_deg):
+        """Name id (int32, -1 = none) of each point of an (n, 2) lon/lat array."""
+        pts = np.ascontiguousarray(xy, np.float64).reshape(-1, 2)
+        out = np.empty(len(pts), np.int32)
+        if len(pts):
+            _lib.rc_rdidx_match(self._h, pts.ctypes.data, len(pts), float(tol_deg), out.ctypes.data)
+        return out
+
+    def exact_names(self):
+        """Distinct names of the exact (lon_i, lat_i) entries (one per
+        coordinate, the last record's), sorted."""
+        n = _lib.rc_rdidx_exact_ids(self._h, None)
+        ids = np.empty(max(n, 1), np.int32)
+        _lib.rc_rdidx_exact_ids(self._h, ids.ctypes.data)
+        return sorted(self.names[i] for i in ids[:n].tolist())
+
+
+def record_names(body, nrec, rec_size, name_off, name_size, ids):
+    """Name fields (Latin-1, cut at the first NUL) of records `ids`: a list,
+    None where an id is outside [0, nrec)."""
+    ids = np.ascontiguousarray(ids, np.int64)
+    if not len(ids):
+        return []
+    buf = _u8(body)
+    blob = Blob(_lib.rc_record_names(_ptr(buf), nrec, rec_size, name_off, name_size, ids.ctypes.data, len(ids)))
+    names = blob.to_list()
+    for i in np.flatnonzero(blob.aux()).tolist():
+        names[i] = None
+    return names
+
+
+def masked_distinct_names(body, nrec, rec_size, name_off, name_size, mask):
+    """Distinct name fields (Latin-1, cut at the first NUL; empty included)
+    of the records where the bool array `mask` is set, sorted, as a Blob."""
+    m = np.ascontiguousarray(mask, np.bool_)
+    if len(m) < nrec:
+        raise ValueError("mask shorter than the record count")
+    buf = _u8(body)
+    return Blob(_lib.rc_masked_distinct_names(_ptr(buf), nrec, rec_size, name_off, name_size, m.ctypes.data))
+
+
+def project(lons, lats, clon, clat, cos_lat, scale, rotation, w2, h2):
+    """No-pan canvas coordinates (xs, ys) of float64 lon/lat arrays;
+    `rotation` None or (cos, sin) of the map turn."""
+    lons = np.asarray(lons, np.float64)
+    lats = np.asarray(lats, np.float64)
+    if lons.ndim != 1 or lons.strides[0] % 8:
+        lons = np.ascontiguousarray(lons).reshape(-1)
+    if lats.ndim != 1 or lats.strides[0] % 8:
+        lats = np.ascontiguousarray(lats).reshape(-1)
+    n = len(lons)
+    xs = np.empty(n, np.float64)
+    ys = np.empty(n, np.float64)
+    if n:
+        rc, rs = rotation if rotation is not None else (1.0, 0.0)
+        _lib.rc_project(lons.ctypes.data, lons.strides[0] // 8, lats.ctypes.data, lats.strides[0] // 8, n,
+                        float(clon), float(clat), float(cos_lat), float(scale), int(rotation is not None),
+                        float(rc), float(rs), float(w2), float(h2), xs.ctypes.data, ys.ctypes.data)
+    return xs, ys
+
+
+def range_vertices(cx, cy, bounds, kind, off):
+    """GL vertex buffer (float64) of half-open point ranges `bounds` (int64
+    a0, b0, a1, b1 ...) of the projected points cx / cy: kind 0 edges,
+    1 divided edges (offset `off` px to both sides), 2 dots."""
+    b = np.ascontiguousarray(bounds, np.int64)
+    nr = len(b) // 2
+    n = _lib.rc_range_vertices(cx.ctypes.data, cy.ctypes.data, b.ctypes.data, nr, kind, float(off), None)
+    out = np.empty(n, np.float64)
+    if n:
+        _lib.rc_range_vertices(cx.ctypes.data, cy.ctypes.data, b.ctypes.data, nr, kind, float(off), out.ctypes.data)
+    return out
+
+
+def oneway_symbols(xs, ys, starts, segs, fwd, w, h, step):
+    """One-way symbol positions [(x, y, ux, uy)] along segments `segs` (see
+    rns510core.h rc_oneway_symbols)."""
+    xs = np.ascontiguousarray(xs, np.float64)
+    ys = np.ascontiguousarray(ys, np.float64)
+    st = np.ascontiguousarray(starts, np.int64)
+    sg = np.ascontiguousarray(segs, np.int64)
+    fw = np.ascontiguousarray(fwd, np.uint8)
+    if not len(sg):
+        return []
+    cap = 256
+    while True:
+        out = np.empty(4 * cap, np.float64)
+        n = _lib.rc_oneway_symbols(xs.ctypes.data, ys.ctypes.data, st.ctypes.data, sg.ctypes.data, fw.ctypes.data,
+                                   len(sg), float(w), float(h), float(step), out.ctypes.data, cap)
+        if n <= cap:
+            return [tuple(r) for r in out[:4 * n].reshape(-1, 4).tolist()]
+        cap = n
+
+
+def box_query(lon_min, lon_max, lat_min, lat_max, area, q_lon_min, q_lon_max, q_lat_min, q_lat_max, min_area,
+              max_area=None):
+    """Indices (int64, ascending) of the boxes (float64 arrays) meeting the
+    query box with min_area <= area (<= max_area when given)."""
+    cols = [np.ascontiguousarray(a, np.float64) for a in (lon_min, lon_max, lat_min, lat_max, area)]
+    n = len(cols[0])
+    out = np.empty(max(n, 1), np.int64)
+    c = _lib.rc_box_query(*[a.ctypes.data for a in cols], n, float(q_lon_min), float(q_lon_max), float(q_lat_min),
+                          float(q_lat_max), float(min_area), int(max_area is not None),
+                          float(max_area) if max_area is not None else 0.0, out.ctypes.data)
+    return out[:c]

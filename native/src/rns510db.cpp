@@ -238,52 +238,6 @@ const char* rc_rows_data(const rc_rows* r) { return r->data.data(); }
 int64_t rc_rows_size(const rc_rows* r) { return static_cast<int64_t>(r->data.size()); }
 void rc_rows_free(rc_rows* r) { delete r; }
 
-rc_ints* rc_db_int_columns(rc_db* d, const char* sql, int64_t missing) {
-    sqlite3_stmt* st = prepare(d, sql, nullptr, 0);
-    if (!st) return nullptr;
-    auto* r = new rc_ints();
-    r->ncols = sqlite3_column_count(st);
-    std::vector<std::vector<int64_t>> cols(static_cast<size_t>(r->ncols));
-    int rc;
-    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-        for (int c = 0; c < r->ncols; ++c)
-            cols[c].push_back(sqlite3_column_type(st, c) == SQLITE_NULL ? missing : sqlite3_column_int64(st, c));
-        ++r->nrows;
-    }
-    if (!step_done(d, st, rc)) { delete r; return nullptr; }
-    sqlite3_finalize(st);
-    r->v.reserve(static_cast<size_t>(r->nrows * r->ncols));
-    for (auto& col : cols) r->v.insert(r->v.end(), col.begin(), col.end());
-    return r;
-}
-
-rc_ints* rc_db_phone_column(rc_db* d, const char* sql) {
-    sqlite3_stmt* st = prepare(d, sql, nullptr, 0);
-    if (!st) return nullptr;
-    auto* r = new rc_ints();
-    r->ncols = 1;
-    int rc;
-    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-        int64_t v = 0;
-        if (sqlite3_column_type(st, 0) == SQLITE_TEXT) {
-            const unsigned char* p = sqlite3_column_text(st, 0);
-            int n = sqlite3_column_bytes(st, 0);
-            bool digits = n >= 1 && n <= 18;
-            int64_t x = 0;
-            for (int i = 0; i < n && digits; ++i) {
-                if (p[i] < '0' || p[i] > '9') digits = false;
-                else x = x * 10 + (p[i] - '0');
-            }
-            v = digits ? x : 0;
-        }
-        r->v.push_back(v);
-        ++r->nrows;
-    }
-    if (!step_done(d, st, rc)) { delete r; return nullptr; }
-    sqlite3_finalize(st);
-    return r;
-}
-
 void rc_ints_shape(const rc_ints* r, int64_t* nrows, int64_t* ncols) {
     *nrows = r->nrows;
     *ncols = r->ncols;
@@ -291,24 +245,90 @@ void rc_ints_shape(const rc_ints* r, int64_t* nrows, int64_t* ncols) {
 const int64_t* rc_ints_data(const rc_ints* r) { return r->v.data(); }
 void rc_ints_free(rc_ints* r) { delete r; }
 
-rc_blob* rc_db_text_column(rc_db* d, const char* sql) {
+struct rc_cols {
+    int64_t nrows = 0;
+    std::string kinds;
+    std::vector<std::vector<int64_t>> ints;   // per column ('i', 'p')
+    std::vector<rc_blob*> blobs;              // per column ('t', 'U'), owned until taken
+    ~rc_cols() { for (auto* b : blobs) delete b; }
+};
+
+rc_cols* rc_db_columns(rc_db* d, const char* sql, const char* kinds) {
     sqlite3_stmt* st = prepare(d, sql, nullptr, 0);
     if (!st) return nullptr;
-    auto* b = new rc_blob();
+    auto* r = new rc_cols();
+    r->kinds = kinds;
+    size_t nc = r->kinds.size();
+    if (static_cast<int>(nc) != sqlite3_column_count(st)) {
+        d->error = "column kinds do not match the query";
+        sqlite3_finalize(st);
+        delete r;
+        return nullptr;
+    }
+    r->ints.resize(nc);
+    r->blobs.assign(nc, nullptr);
+    for (size_t c = 0; c < nc; ++c)
+        if (r->kinds[c] == 't' || r->kinds[c] == 'U') r->blobs[c] = new rc_blob();
+    std::string tmp;
     int rc;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-        if (sqlite3_column_type(st, 0) == SQLITE_NULL) {
-            b->add("", 0);
-            b->aux.push_back(1);
-        } else {
-            const char* p = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
-            b->add(p, static_cast<size_t>(sqlite3_column_bytes(st, 0)));
-            b->aux.push_back(0);
+        for (size_t c = 0; c < nc; ++c) {
+            int ci = static_cast<int>(c);
+            int t = sqlite3_column_type(st, ci);
+            switch (r->kinds[c]) {
+            case 'i':
+                r->ints[c].push_back(t == SQLITE_NULL ? -1 : sqlite3_column_int64(st, ci));
+                break;
+            case 'p': {   // phone: the number when 1..18 ASCII digits, else 0
+                int64_t v = 0;
+                if (t == SQLITE_TEXT) {
+                    const unsigned char* p = sqlite3_column_text(st, ci);
+                    int n = sqlite3_column_bytes(st, ci);
+                    bool digits = n >= 1 && n <= 18;
+                    int64_t x = 0;
+                    for (int i = 0; i < n && digits; ++i) {
+                        if (p[i] < '0' || p[i] > '9') digits = false;
+                        else x = x * 10 + (p[i] - '0');
+                    }
+                    v = digits ? x : 0;
+                }
+                r->ints[c].push_back(v);
+                break;
+            }
+            default: {    // 't' text, 'U' text upper-cased (Python's str.upper)
+                rc_blob* b = r->blobs[c];
+                if (t == SQLITE_NULL) {
+                    b->add("", 0);
+                    b->aux.push_back(1);
+                } else {
+                    const char* p = reinterpret_cast<const char*>(sqlite3_column_text(st, ci));
+                    std::string_view sv(p, static_cast<size_t>(sqlite3_column_bytes(st, ci)));
+                    if (r->kinds[c] == 'U') {
+                        tmp.clear();
+                        rc_fold_utf8(sv, 1, tmp);
+                        b->add(tmp);
+                    } else {
+                        b->add(sv);
+                    }
+                    b->aux.push_back(0);
+                }
+            }
+            }
         }
+        ++r->nrows;
     }
-    if (!step_done(d, st, rc)) { delete b; return nullptr; }
+    if (!step_done(d, st, rc)) { delete r; return nullptr; }
     sqlite3_finalize(st);
+    return r;
+}
+
+int64_t rc_cols_nrows(const rc_cols* r) { return r->nrows; }
+const int64_t* rc_cols_ints(const rc_cols* r, int32_t col) { return r->ints[col].data(); }
+rc_blob* rc_cols_take_blob(rc_cols* r, int32_t col) {
+    rc_blob* b = r->blobs[col];
+    r->blobs[col] = nullptr;
     return b;
 }
+void rc_cols_free(rc_cols* r) { delete r; }
 
 }  // extern "C"

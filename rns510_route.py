@@ -1,6 +1,6 @@
 """Route calculation and guidance for the map viewer: an A* search (in the
 native core, rns510core rc_router_*) over the road segments of the map tiles
-(MapData.decode_tile()), turn-by-turn
+(decoded there from the parcel bytes, rc_rtiles_*), turn-by-turn
 manoeuvres along the result, and the car's progress along it.
 
 The search is layered. Segment ends are junction coordinates in 1/100000
@@ -14,6 +14,7 @@ Details: wiki Map Viewer Tool."""
 import collections
 import math
 import threading
+import zlib
 
 import numpy as np
 
@@ -86,50 +87,36 @@ def cut_polyline(pts, d0, d1):
 
 
 class TileGraph:
-    """The segments of one tile as graph edges: end keys, length, allowed
-    directions, speed, class, toll and the tile's simple turn bans."""
+    """The segments of one tile as graph edges, for building Steps,
+    snapping and the manoeuvres: end keys, length, allowed directions,
+    speed, class and toll from the native route graph (rns510core
+    rc_rgraph_decode, the same edges the search uses), points / names /
+    lanes from the decoded tile `ts` (MapData.decode_tile())."""
 
-    def __init__(self, ts, si):
+    def __init__(self, ts, g):
         self.layer, self.tile_id, self.ts = ts.layer, ts.tile_id, ts
-        st, xy = ts.starts, ts.xy
-        m = len(st) - 1
-        self.m = m
-        a_lon, a_lat = xy[st[:-1], 0], xy[st[:-1], 1]
-        b_lon, b_lat = xy[st[1:] - 1, 0], xy[st[1:] - 1, 1]
-        self.a = list(zip(np.rint(a_lon * 1e5).astype(np.int64).tolist(),
-                          np.rint(a_lat * 1e5).astype(np.int64).tolist()))
-        self.b = list(zip(np.rint(b_lon * 1e5).astype(np.int64).tolist(),
-                          np.rint(b_lat * 1e5).astype(np.int64).tolist()))
-        # segment lengths (equirectangular, per point pair)
-        k = np.cos(np.radians(xy[:, 1]))
-        d = np.hypot(np.diff(xy[:, 0]) * k[:-1], np.diff(xy[:, 1])) * 111320.0
-        cum = np.concatenate(([0.0], np.cumsum(d)))
-        self.length = (cum[st[1:] - 1] - cum[st[:-1]]).tolist()
-        sic = ts.seginfo
-        n_si = len(si["l2r"])
-        ok = (sic >= 0) & (sic < n_si)
-        idx = np.where(ok, sic, 0)
-        self.l2r = (si["l2r"][idx] & ok).tolist()
-        self.r2l = (si["r2l"][idx] & ok).tolist()
-        self.klass = np.where(ok, si["klass"][idx], 7).tolist()
-        self.toll = (si["toll"][idx] & ok).tolist()
-        lim = np.asarray(ts.speed, dtype=np.int64)
-        lr = np.where(np.asarray(ts.speed_lr) > 0, ts.speed_lr, lim)
-        rl = np.where(np.asarray(ts.speed_rl) > 0, ts.speed_rl, lim)
-        self.speed_lr = lr.tolist() if len(lr) == m else [0] * m
-        self.speed_rl = rl.tolist() if len(rl) == m else [0] * m
-        adj = collections.defaultdict(list)
-        for i in range(m):
-            adj[self.a[i]].append(i)
-            adj[self.b[i]].append(i)
-        self.adj = adj
-        bans = set()
-        multi = getattr(ts, "ban_multi", ())
-        for j, (f, t) in enumerate(zip(np.asarray(ts.ban_from).tolist(), np.asarray(ts.ban_to).tolist())):
-            if len(multi) > j and multi[j]:
-                continue
-            bans.add((f, t))
-        self.bans = bans
+        self.m = len(g["length"])
+        self.a = list(zip(g["ax"].tolist(), g["ay"].tolist()))
+        self.b = list(zip(g["bx"].tolist(), g["by"].tolist()))
+        self.length = g["length"].tolist()
+        self.l2r = g["l2r"].astype(bool).tolist()
+        self.r2l = g["r2l"].astype(bool).tolist()
+        self.klass = g["klass"].tolist()
+        self.toll = g["toll"].astype(bool).tolist()
+        self.speed_lr = g["speed_lr"].tolist()
+        self.speed_rl = g["speed_rl"].tolist()
+        self._adj = None
+
+    @property
+    def adj(self):
+        """{end key: [segment, ...]} (built on first use: the manoeuvres)."""
+        if self._adj is None:
+            adj = collections.defaultdict(list)
+            for i, (a, b) in enumerate(zip(self.a, self.b)):
+                adj[a].append(i)
+                adj[b].append(i)
+            self._adj = adj
+        return self._adj
 
     def points(self, i, forward=True):
         st = self.ts.starts
@@ -155,28 +142,43 @@ class Router:
         self.data = data
         self._tiles = collections.OrderedDict()
         self._max = max_tiles
-        self._cells = {}
         self.lock = threading.Lock()
         # Blocked stretches (congestion ahead): junction keys; a segment with
         # both ends in the set is not used (crossing the stretch still is).
         self.blocked_keys = set()
-        self.blocked_pts = None      # their points (lon, lat array), for the generalized layers
-        self._blocked_cache = {}
+        self._blocked_pts = None
         # Avoided areas: (x0, y0, x1, y1) in key units; a segment with an end
         # inside one costs BLOCK_PENALTY times as much.
         self.avoid_rects = []
         recs = data.si_records
         l2r, r2l = data.si_drivable_arrays()
         toll = np.fromiter((bool(r.toll_road or r.toll_vignette) for r in recs), dtype=bool, count=len(recs))
-        self.si = {"l2r": l2r, "r2l": r2l, "klass": data.si_class_array(), "toll": toll}
-        self.native = native_core.NativeRouter()   # the search's graph, in the native core
+        # The search's graph and its tiles, in the native core: tiles are
+        # decoded there straight from the parcel bytes (rns510tiles.cpp).
+        self.tiles = native_core.RouteTiles(l2r, r2l, data.si_class_array(), toll)
+        self.native = native_core.NativeRouter()
+        self.tiles.serve(self.native)
+        self._boxes = {}         # layer -> the MapData._bbox_arrays entry handed to self.tiles
+        self._files = {}         # open map layer files: path -> file
+        self._files_lock = threading.Lock()
+
+    @property
+    def blocked_pts(self):
+        """The blocked stretches' points (lon, lat array) or None: a
+        generalized-layer segment running along them (two or more of its
+        points within 25 m) costs BLOCK_PENALTY times as much."""
+        return self._blocked_pts
+
+    @blocked_pts.setter
+    def blocked_pts(self, pts):
+        self._blocked_pts = pts
+        self.tiles.set_blocked(pts if pts is not None else [])
+        self.native.clear()      # its tiles carry the "runs along a block" flags
 
     def set_blocks(self, keys, points):
         """Blocked stretches: junction keys and their points."""
         self.blocked_keys = set(keys)
         self.blocked_pts = np.asarray(points, dtype=float) if len(points) else None
-        self._blocked_cache = {}
-        self.native.clear()      # its tiles carry the "runs along a block" flags
 
     def set_avoid_areas(self, areas):
         """Avoided areas: [(lon0, lat0, lon1, lat1)] in degrees."""
@@ -186,51 +188,49 @@ class Router:
     def _in_avoided(self, k):
         return any(x0 <= k[0] <= x1 and y0 <= k[1] <= y1 for x0, y0, x1, y1 in self.avoid_rects)
 
-    def _runs_along_block(self, tg, i):
-        """A generalized-layer segment running along a blocked stretch (two
-        or more of its points within 25 m of it; a road crossing it touches
-        it at one point)."""
-        bp = self.blocked_pts
-        if bp is None or tg.layer == "mp0":
-            return False
-        key = (tg.layer, tg.tile_id, i)
-        hit = self._blocked_cache.get(key)
-        if hit is None:
-            st = tg.ts.starts
-            pts = tg.ts.xy[st[i]:st[i + 1]]
-            lo, hi = pts.min(axis=0) - 0.0005, pts.max(axis=0) + 0.0005
-            near = bp[(bp[:, 0] >= lo[0]) & (bp[:, 0] <= hi[0]) & (bp[:, 1] >= lo[1]) & (bp[:, 1] <= hi[1])]
-            hit = False
-            if len(near):
-                k = math.cos(math.radians(float(pts[0, 1])))
-                d = np.hypot((pts[:, None, 0] - near[None, :, 0]) * k, pts[:, None, 1] - near[None, :, 1]) * 111320.0
-                hit = int((d.min(axis=1) < 25.0).sum()) >= 2
-            self._blocked_cache[key] = hit
-        return hit
-
     # tiles -------------------------------------------------------------------
+    def _parcel(self, layer, tid):
+        """Tile `tid` of `layer` decompressed (its parcel bytes)."""
+        offset, _declen, complen = self.data.directories[layer]["entries"][tid]
+        ref = self.data.layer_paths[layer]
+        path, base = (ref.image_path, ref.offset) if hasattr(ref, "image_path") else (ref, 0)
+        with self._files_lock:
+            f = self._files.get(path)
+            if f is None:
+                f = self._files[path] = open(path, "rb")
+            f.seek(base + offset)
+            comp = f.read(complen)
+        return zlib.decompress(comp)
+
+    def _sync_boxes(self):
+        """Hand the layers' tile boxes to the native tiles (again when
+        MapData has read a layer's boxes since)."""
+        changed = False
+        for k, layer in enumerate(LAYERS):
+            boxes = self.data._bbox_arrays.get(layer)
+            if boxes is not None and self._boxes.get(layer) is not boxes:
+                self.tiles.set_boxes(k, *boxes)
+                self._boxes[layer] = boxes
+                changed = True
+        if changed:
+            self.native.clear()  # its cells were looked up in the old boxes
+
     def tile(self, layer, tid):
         k = (layer, tid)
         tg = self._tiles.get(k)
         if tg is not None:
             self._tiles.move_to_end(k)
             return tg
-        tg = TileGraph(self.data.decode_tile(layer, tid), self.si)
+        tg = TileGraph(self.data.decode_tile(layer, tid), self.tiles.graph(LAYER_INDEX[layer], self._parcel(layer, tid)))
         self._tiles[k] = tg
         if len(self._tiles) > self._max:
             self._tiles.popitem(last=False)
         return tg
 
     def tiles_at(self, layer, key):
-        cell = (layer, key[0] // CELL, key[1] // CELL)
-        ids = self._cells.get(cell)
-        if ids is None:
-            x0, y0 = cell[1] * CELL * 1e-5, cell[2] * CELL * 1e-5
-            pad = 0.0005
-            ids = sorted(self.data.tile_ids_in_bbox(layer, x0 - pad, x0 + CELL * 1e-5 + pad,
-                                                    y0 - pad, y0 + CELL * 1e-5 + pad))
-            self._cells[cell] = ids
-        return ids
+        """The sorted tile ids of the map cell holding junction `key`."""
+        self._sync_boxes()
+        return self.tiles.cell(LAYER_INDEX[layer], key[0] // CELL, key[1] // CELL)
 
     def edges_at(self, layer, key):
         for tid in self.tiles_at(layer, key):
@@ -355,8 +355,8 @@ class Router:
                 step = Step(stg, si, fwd, part, abs(galong - salong))
                 return Leg([step], s[3], g[3])
         radii = {lay: r * 1000.0 * radius_scale for lay, r in LAYER_RADIUS_KM.items()}
-        self._native_tile(stg)
         self._native_begin(0, opts, src_key, dst_key, radii=radii)
+        self._native_tile(stg.layer, stg.tile_id)
         # start: to each end of the start segment it may be driven to
         for fwd, end_key, part_len in ((True, stg.b[si], L - salong), (False, stg.a[si], salong)):
             if (stg.l2r[si] if fwd else stg.r2l[si]):
@@ -409,37 +409,25 @@ class Router:
         return steps
 
     # native search -----------------------------------------------------------
-    def _native_tile(self, tg):
-        """Hand tile graph `tg` to the native search (once)."""
-        lay = LAYER_INDEX[tg.layer]
-        if self.native.has_tile(lay, tg.tile_id):
-            return
-        along = None
-        if self.blocked_pts is not None and tg.layer != "mp0":
-            along = [self._runs_along_block(tg, i) for i in range(tg.m)]
-        bans = sorted(tg.bans)
-        a = np.asarray(tg.a, np.int64).reshape(-1, 2)
-        b = np.asarray(tg.b, np.int64).reshape(-1, 2)
-        self.native.add_tile(lay, tg.tile_id, a[:, 0], a[:, 1], b[:, 0], b[:, 1], tg.length, tg.l2r, tg.r2l,
-                             tg.klass, tg.toll, tg.speed_lr, tg.speed_rl, along,
-                             [f for f, _t in bans], [t for _f, t in bans])
+    def _native_tile(self, layer, tid):
+        """Hand tile `tid` of `layer` to the native search (once): decoded
+        there from its parcel bytes."""
+        lay = LAYER_INDEX[layer]
+        if not self.native.has_tile(lay, tid):
+            self.tiles.add_parcel(self.native, lay, tid, self._parcel(layer, tid))
 
     def _native_run(self):
-        """Run the native search, handing over the cells and tiles it asks
-        for, until it finishes; True if it found a path."""
+        """Run the native search, handing over the tiles it asks for, until
+        it finishes; True if it found a path."""
         while True:
             st = self.native.run()
             if st != 2:
                 return st == 0
-            for lay, a, b in self.native.need():
-                layer = LAYERS[lay]
-                if a == -1:
-                    self._native_tile(self.tile(layer, b))
-                else:
-                    ids = self.tiles_at(layer, (a * CELL, b * CELL))
-                    self.native.set_cell(lay, a, b, ids)
+            for lay, tid in self.tiles.fill(self.native):
+                self.tiles.add_parcel(self.native, lay, tid, self._parcel(LAYERS[lay], tid))
 
     def _native_begin(self, variant, opts, src, dst, radii=None, limit_m=float("inf"), max_expanded=400000):
+        self._sync_boxes()
         mode = {"shortest": 1, "economic": 2}.get(opts.get("mode", "fastest"), 0)
         self.native.begin(variant, mode, opts.get("avoid_motorways"), opts.get("avoid_ferries"),
                           opts.get("avoid_tolls"), [radii[l] if radii else float("inf") for l in LAYERS],

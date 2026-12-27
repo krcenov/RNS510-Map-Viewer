@@ -8,6 +8,7 @@ Details: wiki Map Viewer Tool."""
 
 import math
 import os
+import pickle
 import re
 import sys
 import threading
@@ -130,11 +131,6 @@ class _Dispatch:
         self.on_back = on_back
         self.hotspots = []
 
-    def render_image(self, base=None):
-        img, self.hotspots = self.fwh.skin.render(self.tree, self.texts, self.states, self.hidden, self.lists,
-                                                  img=base, shown=self.shown)
-        return img
-
     def hit(self, x, y):
         for name, ev, X, Y, W, H, state in self.hotspots:
             if X <= x < X + W and Y <= y < Y + H:
@@ -249,20 +245,34 @@ class FwOverlay(_Dispatch):
                                                   img=base, origin=self.origin, shown=self.shown)
         return img
 
+    def _inputs(self):
+        """Everything the screen's picture is drawn from, as bytes: equal
+        bytes, equal picture (pickle writes the values, nested lists and
+        row pictures included; sets are sorted first)."""
+        return pickle.dumps((self.tree, self.texts, self.states, sorted(self.hidden, key=str),
+                             sorted(self.shown, key=str), self.lists, self.origin, self.opaque,
+                             self.regions, id(self.fwh.skin)), pickle.HIGHEST_PROTOCOL)
+
     def refresh(self):
         if not (self._alive and self._shown):
             return
-        img = self.render_image()
+        # The regions' pictures are drawn again only when what they are drawn
+        # from changed (the map bar's clock, a typed letter ...); else the
+        # same images go back to OpenGL, which keeps their textures.
+        key = self._inputs()
+        if key != getattr(self, "_drawn", None):
+            img = self.render_image()
+            # the unit's 800x480 pixels; OpenGL stretches each to its quad
+            self._parts = [img if r == (0, 0, 800, 480) else img.crop((r[0], r[1], r[0] + r[2], r[1] + r[3]))
+                           for r in map(tuple, self.regions)]
+            self._drawn = key
         cv = self.app.canvas
         cw, ch = max(cv.winfo_width(), 1), max(cv.winfo_height(), 1)
         sx, sy = cw / 800.0, ch / 480.0
         self._geom = (sx, sy, 0, 0)
-        items = []
-        for (x, y, w, h) in self.regions:
-            sw, sh = max(1, int(round(w * sx))), max(1, int(round(h * sy)))
-            # the unit's 800x480 pixels; OpenGL stretches the texture to sw x sh
-            part = img if (x, y, w, h) == (0, 0, 800, 480) else img.crop((x, y, x + w, y + h))
-            items.append((part, int(round(x * sx)), int(round(y * sy)), sw, sh))
+        items = [(part, int(round(x * sx)), int(round(y * sy)),
+                  max(1, int(round(w * sx))), max(1, int(round(h * sy))))
+                 for part, (x, y, w, h) in zip(self._parts, self.regions)]
         self._region_items = items
         cv.set_screen_overlay(id(self), items + (self.extra(cw, ch) if self.extra else []))
 

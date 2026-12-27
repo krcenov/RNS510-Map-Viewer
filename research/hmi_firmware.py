@@ -14,6 +14,8 @@ import zlib
 
 import numpy as np
 
+import native_core
+
 SCREEN_W, SCREEN_H = 800, 480
 _PS_CLASS = "vdo/rns/ui/PresSpaceManager.class"
 _APPEAR_CLASS = "vdo/rns/uig/gen/op/std/AppearancePlugin.class"
@@ -797,6 +799,16 @@ class HmiSkin:
         self.texts = fw.texts()
         self._img, self._fonts, self._io = {}, {}, io
         self._sized = {}    # (img_id, w, h) -> image drawn into exactly w x h (built once per run)
+        self._pixels = {}   # id(image) -> (image, native_core.Pixels) of the kept images
+
+    def put(self, screen, im, xy):
+        """One of this skin's kept images (image(), scaled(), fitted()) laid
+        over the screen picture (native_core.Pixels) at xy, in place: the
+        pixels of PIL's alpha_composite (native_core.alpha_over)."""
+        p = self._pixels.get(id(im))
+        if p is None or p[0] is not im:
+            p = self._pixels[id(im)] = (im, native_core.Pixels(im))
+        native_core.alpha_over(screen, p[1], xy[0], xy[1])
 
     def color(self, i):
         if not isinstance(i, int) or not 0 <= i < len(self.colors):
@@ -829,7 +841,7 @@ class HmiSkin:
             _w, _h, _a, off, cnt = recs[k]
             try:
                 w, h, rgba = decode_ddb(self.fw.data[base + off:base + off + cnt])
-                im = Image.fromarray(rgba, "RGBA")
+                im = Image.fromarray(rgba, "RGBA").copy()   # owning its pixels (native_core.Pixels)
             except (zlib.error, ValueError, struct.error):
                 im = None
         self._img[img_id] = im
@@ -931,6 +943,8 @@ class HmiSkin:
         texts, states, lists = texts or {}, states or {}, lists or {}
         hotspots = []
         draw = ImageDraw.Draw(img)
+        screen = native_core.Pixels(img)    # skin images go on in place (put)
+        put = self.put
 
         def text_of(node):
             name = node.get("name")
@@ -987,10 +1001,10 @@ class HmiSkin:
                 thumb_h, pos, look = th, Y0, sl.get("ThumbAppearanceDisabledUp")
             im = self.fitted(look, tw, thumb_h)
             if im is not None:
-                img.alpha_composite(im, (X0, pos))
+                put(screen, im, (X0, pos))
             grip = self.scaled(sl.get("RippleImage"), tw, thumb_h)
             if grip is not None and nrows > page:
-                img.alpha_composite(grip, (X0 + (tw - grip.width) // 2, pos + (thumb_h - grip.height) // 2))
+                put(screen, grip, (X0 + (tw - grip.width) // 2, pos + (thumb_h - grip.height) // 2))
             if pos > Y0:
                 hotspots.append(("ScrollTrack_up", "ScrollBar_Up", X0, Y0, tw, pos - Y0, "normal"))
             if pos + thumb_h < Y0 + th:
@@ -1070,7 +1084,7 @@ class HmiSkin:
                     seq = self.appear[ap]
                     im = self.fitted(seq[slot] if seq[slot] != -1 else seq[0], w, h)
                     if im is not None:
-                        img.alpha_composite(im, (X, Y))
+                        put(screen, im, (X, Y))
                 tc = node.get("TextColors")
                 slot_color = None
                 if isinstance(tc, int) and 0 <= tc < len(self.textcolors) and slot < len(self.textcolors[tc]):
@@ -1092,7 +1106,8 @@ class HmiSkin:
                 p_ = pic if pic.width <= w and pic.height <= h else pic.copy()
                 if p_ is not pic:
                     p_.thumbnail((w, h))
-                img.alpha_composite(p_.convert("RGBA"), (X + (w - p_.width) // 2, Y + (h - p_.height) // 2))
+                native_core.alpha_over(screen, native_core.Pixels(p_.convert("RGBA")),   # convert: a copy
+                                       X + (w - p_.width) // 2, Y + (h - p_.height) // 2)
             elif isinstance(img_id, int) and img_id != -1:
                 im = self.scaled(img_id, w, h) if img_id >= 0 else self.fitted(img_id, w, h)
                 if im is not None:
@@ -1106,9 +1121,9 @@ class HmiSkin:
                         part = self._sized.get(key)
                         if part is None:
                             part = self._sized[key] = im.crop((0, 0, min(w, im.width), min(h, im.height)))
-                        img.alpha_composite(part, (X, Y))
+                        put(screen, part, (X, Y))
                     else:
-                        img.alpha_composite(im, (X, Y))
+                        put(screen, im, (X, Y))
             if cls in ("WLabel",) or cls.startswith("VWGUITextfield") or "LabelIdx" in node:
                 bg = self.color(node.get("Background"))
                 if bg and bg[3]:

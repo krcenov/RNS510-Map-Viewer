@@ -38,7 +38,6 @@ Usage:
 
 import os
 import struct
-import zlib
 from dataclasses import dataclass
 
 
@@ -111,73 +110,39 @@ def open_flat(path):
     return FlatDoc(data, version, block_size, total_size, val3, offsets)
 
 
-def decompress_block(doc: FlatDoc, i: int) -> bytes:
-    chunk = doc.data[doc.offsets[i]:doc.offsets[i + 1]]
-    return zlib.decompress(chunk)
-
-
 def decompress_range(doc: FlatDoc, start_block: int, end_block: int) -> bytes:
-    return b"".join(decompress_block(doc, i) for i in range(start_block, end_block))
+    """Blocks [start_block, end_block) of the logical file (native zlib, all
+    cores)."""
+    import native_core
+    import numpy as np
+    offs = np.asarray(doc.offsets, dtype=np.uint32)
+    return native_core.inflate_blocks(doc.data, offs, start_block, end_block, doc.block_size, doc.total_size)
 
 
 def decompress_all(doc: FlatDoc, threads: int | None = None) -> bytes:
-    """The whole logical file. Blocks are inflated on several threads
-    (zlib releases the interpreter lock), in chunks of consecutive blocks."""
+    """The whole logical file, inflated on all cores in the native core."""
+    import native_core
+    import numpy as np
+    offs = np.asarray(doc.offsets, dtype=np.uint32)
     n_blocks = len(doc.offsets) - 1
-    workers = threads or min(8, os.cpu_count() or 1)
-    if workers <= 1 or n_blocks < 64:
-        return decompress_range(doc, 0, n_blocks)[:doc.total_size]
-    import gc
-    from concurrent.futures import ThreadPoolExecutor
-    step = -(-n_blocks // (workers * 4))
-    chunks = [(a, min(a + step, n_blocks)) for a in range(0, n_blocks, step)]
-    # No garbage collection on the worker threads: it could free objects
-    # that may only be freed on the main thread (Tk variables of a GUI).
-    gc_was_on = gc.isenabled()
-    gc.disable()
-    try:
-        with ThreadPoolExecutor(workers) as pool:
-            parts = list(pool.map(lambda r: decompress_range(doc, r[0], r[1]), chunks))
-    finally:
-        if gc_was_on:
-            gc.enable()
-    return b"".join(parts)[:doc.total_size]
+    return native_core.inflate_blocks(doc.data, offs, 0, n_blocks, doc.block_size, doc.total_size,
+                                      threads=threads)
 
 
-def iter_decompressed(doc: FlatDoc, piece_blocks: int = 2048, threads: int | None = None):
-    """The logical file in order, as pieces of `piece_blocks` blocks each,
-    inflated on several threads with only a few pieces in flight -- for
-    walking a big file without holding all of it (garbage collection is
-    paused meanwhile, as in decompress_all())."""
-    import gc
-    from collections import deque
-    from concurrent.futures import ThreadPoolExecutor
+def iter_decompressed(doc: FlatDoc, piece_blocks: int = 8192, threads: int | None = None):
+    """The logical file in order, as pieces of `piece_blocks` blocks each
+    (each piece inflated on all cores in the native core) -- for walking a
+    big file without holding all of it."""
+    import native_core
+    import numpy as np
+    offs = np.asarray(doc.offsets, dtype=np.uint32)
     n_blocks = len(doc.offsets) - 1
-    workers = threads or min(8, os.cpu_count() or 1)
-    ranges = [(a, min(a + piece_blocks, n_blocks)) for a in range(0, n_blocks, piece_blocks)]
-    remaining = doc.total_size
-    gc_was_on = gc.isenabled()
-    gc.disable()
-    try:
-        with ThreadPoolExecutor(workers) as pool:
-            pending = deque()
-            it = iter(ranges)
-            for r in it:
-                pending.append(pool.submit(decompress_range, doc, r[0], r[1]))
-                if len(pending) >= 2 * workers:
-                    break
-            while pending:
-                piece = pending.popleft().result()
-                nxt = next(it, None)
-                if nxt is not None:
-                    pending.append(pool.submit(decompress_range, doc, nxt[0], nxt[1]))
-                if len(piece) > remaining:
-                    piece = piece[:remaining]
-                remaining -= len(piece)
-                yield piece
-    finally:
-        if gc_was_on:
-            gc.enable()
+    buf = bytearray(piece_blocks * doc.block_size)
+    for a in range(0, n_blocks, piece_blocks):
+        b = min(a + piece_blocks, n_blocks)
+        n = native_core.inflate_blocks(doc.data, offs, a, b, doc.block_size, doc.total_size, out=buf,
+                                       threads=threads)
+        yield memoryview(buf)[:n]
 
 
 def byte_offset_to_block(doc: FlatDoc, logical_offset: int):

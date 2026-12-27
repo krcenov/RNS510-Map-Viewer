@@ -169,6 +169,8 @@ inline uint32_t rd_u32(const uint8_t* p) {
 
 }  // namespace
 
+void rc_fold_utf8(std::string_view s, int mode, std::string& out) { fold_into(s, mode, out); }
+
 extern "C" {
 
 int32_t rc_version(void) { return 1; }
@@ -271,6 +273,47 @@ rc_blob* rc_upper_sorted_unique(const rc_blob* in) {
     items.erase(std::unique(items.begin(), items.end()), items.end());
     auto* b = new rc_blob();
     for (auto& s : items) b->add(s);
+    return b;
+}
+
+void rc_rd_scan(const uint8_t* body, int64_t n, int32_t* lon, int32_t* lat, uint8_t* flags) {
+    constexpr int W = 43;   // name field width
+    auto letter = [](uint8_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
+    auto digit = [](uint8_t c) { return c >= '0' && c <= '9'; };
+    for (int64_t i = 0; i < n; ++i) {
+        const uint8_t* r = body + i * 67;
+        lon[i] = static_cast<int32_t>(rd_u32(r + 8));
+        lat[i] = static_cast<int32_t>(rd_u32(r + 12));
+        uint8_t f = r[7] & 1;
+        if (f) {
+            const uint8_t* nm = r + 24;
+            auto at = [&](int pos) -> uint8_t { return pos < W ? nm[pos] : 0; };
+            int len = 0;
+            while (len < W && nm[len]) ++len;
+            int p = 0;
+            while (p < W && letter(nm[p])) ++p;
+            int q = p + (at(p) == '-');
+            int e = q;
+            while (e < W && digit(nm[e])) ++e;
+            int after = e + (letter(at(e)) ? 1 : 0);
+            bool ends = after == len || (at(after) == 10 && after + 1 == len);
+            if (p <= 4 && e - q >= 1 && e - q <= 5 && ends) f |= 2;
+        }
+        flags[i] = f;
+    }
+}
+
+rc_blob* rc_place_parts(const rc_blob* in, const int64_t* idx, int64_t n) {
+    auto* b = new rc_blob();
+    int64_t count = idx ? n : in->count();
+    for (int64_t k = 0; k < count; ++k) {
+        int64_t i = idx ? idx[k] : k;
+        if (i < 0 || i >= in->count()) continue;
+        std::string_view s = in->item(i);
+        size_t comma = s.find(',');
+        std::string_view part = strip(comma == std::string_view::npos ? s : s.substr(0, comma));
+        if (!part.empty()) b->add(part);
+    }
     return b;
 }
 

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <queue>
 #include <unordered_map>
@@ -48,8 +49,19 @@ struct Tile {
     std::vector<double> length;
     std::vector<uint8_t> l2r, r2l, toll, along;
     std::vector<int32_t> klass;
-    std::unordered_set<uint64_t> bans;                       // from << 32 | to
-    std::unordered_map<uint64_t, std::vector<int32_t>> adj;  // end key -> edges, ascending
+    std::vector<uint64_t> bans;                // from << 32 | to, sorted
+    // end key -> edges (ascending): adj_key[k]'s edges are adj_edge[adj_off[k] .. adj_off[k + 1])
+    std::vector<uint64_t> adj_key;             // sorted, distinct
+    std::vector<int32_t> adj_off, adj_edge;
+
+    bool banned(uint64_t from_to) const { return std::binary_search(bans.begin(), bans.end(), from_to); }
+    // The edges ending at key u: [first, last), or first == last when none.
+    std::pair<const int32_t*, const int32_t*> edges_at(uint64_t u) const {
+        auto it = std::lower_bound(adj_key.begin(), adj_key.end(), u);
+        if (it == adj_key.end() || *it != u) return {nullptr, nullptr};
+        size_t k = static_cast<size_t>(it - adj_key.begin());
+        return {adj_edge.data() + adj_off[k], adj_edge.data() + adj_off[k + 1]};
+    }
 };
 
 struct Item {
@@ -69,9 +81,10 @@ struct Prev {
 }  // namespace
 
 struct rc_router {
-    std::vector<Tile> tiles;
+    std::deque<Tile> tiles;    // never moved once added
     std::unordered_map<uint64_t, int32_t> slot_of;                 // layer << 40 | tile id
     std::unordered_map<uint64_t, std::vector<int64_t>> cells[kLayers];  // cell -> tile ids (sorted)
+    rc_rtiles* rtiles = nullptr;  // looks cells up itself when set (rc_router_set_rtiles)
 
     // search parameters
     int variant = 0;              // 0: leg (all layers), 1: mp0 path
@@ -137,15 +150,18 @@ bool in_avoided(const rc_router* r, int64_t x, int64_t y) {
     return false;
 }
 
-// The tiles of `layer` around key (x, y), or nullptr after noting what is
-// missing in r->need.
+// The tiles of `layer` around key (x, y) (the cell looked up in r->rtiles
+// the first time), or nullptr after noting the missing tiles in r->need.
 const std::vector<int64_t>* cell_tiles(rc_router* r, int layer, int64_t x, int64_t y, bool& missing) {
     int64_t cx = floordiv(x, kCell), cy = floordiv(y, kCell);
     auto it = r->cells[layer].find(pack(cx, cy));
     if (it == r->cells[layer].end()) {
-        r->need.insert(r->need.end(), {layer, cx, cy});
-        missing = true;
-        return nullptr;
+        std::vector<int64_t> ids;
+        if (r->rtiles) {
+            ids.resize(static_cast<size_t>(rc_rtiles_cell(r->rtiles, layer, cx, cy, nullptr, 0)));
+            rc_rtiles_cell(r->rtiles, layer, cx, cy, ids.data(), static_cast<int64_t>(ids.size()));
+        }
+        it = r->cells[layer].emplace(pack(cx, cy), std::move(ids)).first;
     }
     for (int64_t tid : it->second) {
         if (!r->slot_of.count(tile_key(layer, tid))) {
@@ -218,9 +234,9 @@ int run(rc_router* r) {
             for (int64_t tid : *lists[layer]) {
                 int32_t slot = r->slot_of[tile_key(layer, tid)];
                 const Tile& t = r->tiles[slot];
-                auto ai = t.adj.find(u);
-                if (ai == t.adj.end()) continue;
-                for (int32_t i : ai->second) {
+                auto ai = t.edges_at(u);
+                for (const int32_t* e = ai.first; e != ai.second; ++e) {
+                    const int32_t i = *e;
                     if (!usable(r, t, i)) continue;
                     bool fwd = t.ax[i] == it.x && t.ay[i] == it.y;
                     if (!(fwd ? t.l2r[i] : t.r2l[i])) continue;
@@ -237,8 +253,8 @@ int run(rc_router* r) {
                         if (sg.first == v && sg.second == rl) { dup = true; break; }
                     if (dup) continue;
                     seen.emplace_back(v, rl);
-                    if (pin && pin->slot == slot && t.bans.count((static_cast<uint64_t>(pin->edge) << 32) |
-                                                                 static_cast<uint32_t>(i)))
+                    if (pin && pin->slot == slot && t.banned((static_cast<uint64_t>(pin->edge) << 32) |
+                                                             static_cast<uint32_t>(i)))
                         continue;   // banned turn
                     double c = it.g + cost(r, t.length[i], speed_kmh(t, i, fwd)) * (blocked ? r->block_penalty : 1.0);
                     auto bv = r->best.find(v);
@@ -291,6 +307,8 @@ void rc_router_clear(rc_router* r) {
     for (auto& c : r->cells) c.clear();
 }
 
+void rc_router_set_rtiles(rc_router* r, rc_rtiles* rt) { r->rtiles = rt; }
+
 int32_t rc_router_has_tile(const rc_router* r, int32_t layer, int64_t tile_id) {
     return r->slot_of.count(tile_key(layer, tile_id)) ? 1 : 0;
 }
@@ -313,20 +331,30 @@ void rc_router_add_tile(rc_router* r, int32_t layer, int64_t tile_id, int64_t m,
     t.speed_lr.assign(speed_lr, speed_lr + m); t.speed_rl.assign(speed_rl, speed_rl + m);
     if (along) t.along.assign(along, along + m);
     else t.along.assign(static_cast<size_t>(m), 0);
+    t.bans.reserve(static_cast<size_t>(n_bans));
     for (int64_t k = 0; k < n_bans; ++k)
-        t.bans.insert((static_cast<uint64_t>(ban_from[k]) << 32) | static_cast<uint32_t>(ban_to[k]));
+        t.bans.push_back((static_cast<uint64_t>(ban_from[k]) << 32) | static_cast<uint32_t>(ban_to[k]));
+    std::sort(t.bans.begin(), t.bans.end());
+    t.bans.erase(std::unique(t.bans.begin(), t.bans.end()), t.bans.end());
+    // (end key, edge) for both ends of every edge, by key then edge
+    std::vector<std::pair<uint64_t, int32_t>> ends;
+    ends.reserve(2 * static_cast<size_t>(t.m));
     for (int32_t i = 0; i < t.m; ++i) {
-        t.adj[pack(t.ax[i], t.ay[i])].push_back(i);
-        t.adj[pack(t.bx[i], t.by[i])].push_back(i);
+        ends.emplace_back(pack(t.ax[i], t.ay[i]), i);
+        ends.emplace_back(pack(t.bx[i], t.by[i]), i);
     }
+    std::sort(ends.begin(), ends.end());
+    t.adj_edge.reserve(ends.size());
+    for (size_t k = 0; k < ends.size(); ++k) {
+        if (k == 0 || ends[k].first != ends[k - 1].first) {
+            t.adj_key.push_back(ends[k].first);
+            t.adj_off.push_back(static_cast<int32_t>(k));
+        }
+        t.adj_edge.push_back(ends[k].second);
+    }
+    t.adj_off.push_back(static_cast<int32_t>(ends.size()));
     r->slot_of[key] = static_cast<int32_t>(r->tiles.size());
     r->tiles.push_back(std::move(t));
-}
-
-void rc_router_set_cell(rc_router* r, int32_t layer, int64_t cx, int64_t cy, const int64_t* tile_ids, int64_t n) {
-    std::vector<int64_t> ids(tile_ids, tile_ids + n);
-    std::sort(ids.begin(), ids.end());
-    r->cells[layer][pack(cx, cy)] = std::move(ids);
 }
 
 void rc_router_begin(rc_router* r, int32_t variant, int32_t mode, int32_t avoid_motorways, int32_t avoid_ferries,

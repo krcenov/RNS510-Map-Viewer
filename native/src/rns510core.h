@@ -49,6 +49,17 @@ RC_API rc_blob* rc_upper_sorted_unique(const rc_blob* in);
 // Every item through Python's str.lower (mode 0) or str.upper (mode 1).
 RC_API rc_blob* rc_fold(const rc_blob* in, int32_t mode);
 
+// Python's [s.split(",", 1)[0].strip() for s in items] keeping the non-empty
+// ones, over all items or the n listed in `idx` (in that order).
+RC_API rc_blob* rc_place_parts(const rc_blob* in, const int64_t* idx, int64_t n);
+
+// --- eeu.rd ------------------------------------------------------------------
+// One pass over n 67-byte records: lon / lat (i32 at 8 / 12) and flags: bit 0
+// the highway bit (roadInfo byte 7, bit 0), bit 1 (highway records only) the
+// name is route-code shaped, ^[A-Za-z]{0,4}-?\d{1,5}[A-Za-z]?$ (as
+// iof_reader.is_route_like_name(), "$" also before one trailing newline).
+RC_API void rc_rd_scan(const uint8_t* body, int64_t n, int32_t* lon, int32_t* lat, uint8_t* flags);
+
 // --- search ------------------------------------------------------------------
 // Items containing `needle` (bytes): writes the first `cap` indices to `out`,
 // returns how many were written; *total = all matches.
@@ -65,6 +76,14 @@ RC_API int64_t rc_next_chars(const rc_blob* sorted, int64_t lo, int64_t hi, int6
 // u32 = eeu.rd record index, in aux) and a NUL-terminated Latin-1 name.
 RC_API rc_blob* rc_il_entries(const uint8_t* body, int64_t size);
 
+// --- FLAT_COMPRESSED (zlib, rns510inflate.cpp) ---------------------------------
+// Blocks [first, last) of a flat file inflated on `threads` threads into
+// `out`, block k at (k - first) * block_size (each block block_size bytes,
+// the file's last block shorter): comp = the whole file, offsets = its
+// n + 1 block offsets (u32). Returns the bytes written, -1 if a block fails.
+RC_API int64_t rc_inflate_blocks(const uint8_t* comp, const uint32_t* offsets, int64_t first, int64_t last,
+                                 int64_t block_size, int64_t total_size, uint8_t* out, int32_t threads);
+
 // --- eeuz.prd (house-number ranges) ------------------------------------------
 // Records after `header` bytes: u8 len + name, u8 len + phonetic text,
 // u32 road id, u32 min, u32 max.
@@ -77,6 +96,9 @@ typedef struct rc_ints rc_ints;
 RC_API rc_prd_stream* rc_prd_stream_new(int64_t header);
 RC_API void rc_prd_stream_feed(rc_prd_stream* s, const uint8_t* data, int64_t size);
 RC_API rc_ints* rc_prd_stream_finish(rc_prd_stream* s);
+RC_API void rc_ints_shape(const rc_ints* r, int64_t* nrows, int64_t* ncols);
+RC_API const int64_t* rc_ints_data(const rc_ints* r);   // column after column
+RC_API void rc_ints_free(rc_ints* r);
 
 // --- map tiles (MAP_COMPRESSED k-d tree) ------------------------------------------
 // The tile boxes from a layer's k-d tree: `nodes` = kd_cnt records of 13
@@ -129,21 +151,23 @@ RC_API const int64_t* rc_rows_offsets(const rc_rows* r);
 RC_API const char* rc_rows_data(const rc_rows* r);
 RC_API int64_t rc_rows_size(const rc_rows* r);
 RC_API void rc_rows_free(rc_rows* r);
-// Every column of the result as int64 (NULL -> missing), column after column.
-RC_API rc_ints* rc_db_int_columns(rc_db* d, const char* sql, int64_t missing);
-// One text column as phone numbers: the number when 1..18 ASCII digits, else 0.
-RC_API rc_ints* rc_db_phone_column(rc_db* d, const char* sql);
-RC_API void rc_ints_shape(const rc_ints* r, int64_t* nrows, int64_t* ncols);
-RC_API const int64_t* rc_ints_data(const rc_ints* r);
-RC_API void rc_ints_free(rc_ints* r);
-// One text column as a blob; aux 1 where the value is NULL.
-RC_API rc_blob* rc_db_text_column(rc_db* d, const char* sql);
+// One query's columns in one pass; kinds, one letter per column: 'i' integer
+// (NULL -> -1), 'p' phone (the number when 1..18 ASCII digits, else 0), 't'
+// text, 'U' text upper-cased like Python's str.upper (text blobs: aux 1 where
+// NULL). Take each text column's blob with rc_cols_take_blob (then yours).
+typedef struct rc_cols rc_cols;
+RC_API rc_cols* rc_db_columns(rc_db* d, const char* sql, const char* kinds);
+RC_API int64_t rc_cols_nrows(const rc_cols* r);
+RC_API const int64_t* rc_cols_ints(const rc_cols* r, int32_t col);
+RC_API rc_blob* rc_cols_take_blob(rc_cols* r, int32_t col);
+RC_API void rc_cols_free(rc_cols* r);
 
 // --- route search (rns510route.cpp) --------------------------------------------
 // rns510_route.Router's A* over tile graphs handed over by Python (layers 0-4:
 // mp0, mg1..mg4; keys in 1e-5 degrees). Resumable: rc_router_run() returns 0
-// (found), 1 (no route) or 2 (needs data: rc_router_need() gives (layer, cx, cy)
-// cells or (layer, -1, tile id) tiles; add them and run again).
+// (found), 1 (no route) or 2 (needs data: rc_router_need() gives (layer, -1,
+// tile id) tiles; add them and run again). Its map cells are looked up in the
+// rc_rtiles set with rc_router_set_rtiles() (below).
 typedef struct rc_router rc_router;
 RC_API rc_router* rc_router_new(void);
 RC_API void rc_router_free(rc_router* r);
@@ -154,8 +178,6 @@ RC_API void rc_router_add_tile(rc_router* r, int32_t layer, int64_t tile_id, int
                                const uint8_t* l2r, const uint8_t* r2l, const int32_t* klass, const uint8_t* toll,
                                const int64_t* speed_lr, const int64_t* speed_rl, const uint8_t* along,
                                int64_t n_bans, const int64_t* ban_from, const int64_t* ban_to);
-RC_API void rc_router_set_cell(rc_router* r, int32_t layer, int64_t cx, int64_t cy, const int64_t* tile_ids,
-                               int64_t n);
 // variant 0: a leg (all layers within radii, then rc_router_add_start /
 // rc_router_add_goal); 1: an mp0 path from src to dst inside the ellipse
 // limit_m. mode 0 fastest, 1 shortest, 2 economic. avoid: x0, y0, x1, y1 per area.
@@ -172,6 +194,87 @@ RC_API int64_t rc_router_need(const rc_router* r, int64_t* out, int64_t cap);
 // The path: (layer, tile id, edge, fwd) per step, start to end; end junction
 // and the number of expanded junctions.
 RC_API int64_t rc_router_path(const rc_router* r, int64_t* out, int64_t cap, int64_t* end_xy, int64_t* expanded);
+
+// --- the router's tiles from parcel bytes (rns510tiles.cpp) ---------------------
+// rc_rtiles: the eeu.si lookups (by seginfo index), the layers' k-d tree tile
+// boxes (MapData._bbox_arrays) and the blocked stretch's points. A
+// decompressed parcel becomes the route graph rns510_route.TileGraph holds:
+// end keys, lengths, directions, class, toll, ADAS speeds, simple turn bans,
+// "runs along a block" flags (generalized layers). Graph status: 0 decoded,
+// 1 not a readable parcel (no roads), 2 the segment decoder refused it (no roads).
+typedef struct rc_rtiles rc_rtiles;
+typedef struct rc_rgraph rc_rgraph;
+RC_API rc_rtiles* rc_rtiles_new(int64_t n_si, const uint8_t* l2r, const uint8_t* r2l, const int32_t* klass,
+                                const uint8_t* toll);
+RC_API void rc_rtiles_free(rc_rtiles* rt);
+RC_API void rc_rtiles_set_boxes(rc_rtiles* rt, int32_t layer, int64_t n, const int64_t* ids, const double* lon_min,
+                                const double* lon_max, const double* lat_min, const double* lat_max);
+RC_API void rc_rtiles_set_blocked(rc_rtiles* rt, const double* lonlat, int64_t n);
+// The sorted tile ids of map cell (cx, cy) (Router.tiles_at): call with out
+// NULL to look them up and get the count, then again to copy them.
+RC_API int64_t rc_rtiles_cell(rc_rtiles* rt, int32_t layer, int64_t cx, int64_t cy, int64_t* out, int64_t cap);
+// The search's map cells come from `rt` (kept alive by the caller).
+RC_API void rc_router_set_rtiles(rc_router* r, rc_rtiles* rt);
+// After rc_router_run() returned 2: how many tiles the search asked for
+// (distinct, not added yet); rc_rtiles_pending() copies them as (layer, tile
+// id) pairs, for rc_router_add_parcel().
+RC_API int64_t rc_rtiles_fill(rc_rtiles* rt, rc_router* r);
+RC_API void rc_rtiles_pending(const rc_rtiles* rt, int64_t* out);
+// Adds the tile from its decompressed parcel bytes; returns the graph status.
+RC_API int32_t rc_router_add_parcel(rc_router* r, const rc_rtiles* rt, int32_t layer, int64_t tile_id,
+                                    const uint8_t* blob, int64_t blen);
+// The same graph for Python (TileGraph): ints 0 ax, 1 ay, 2 bx, 3 by, 4 l2r,
+// 5 r2l, 6 klass, 7 toll, 8 speed_lr, 9 speed_rl, 10 ban_from, 11 ban_to.
+RC_API rc_rgraph* rc_rgraph_decode(const rc_rtiles* rt, int32_t layer, const uint8_t* blob, int64_t blen);
+RC_API int32_t rc_rgraph_status(const rc_rgraph* g);
+RC_API const int64_t* rc_rgraph_ints(const rc_rgraph* g, int32_t which, int64_t* len);
+RC_API const double* rc_rgraph_length(const rc_rgraph* g, int64_t* len);
+RC_API const uint8_t* rc_rgraph_along(const rc_rgraph* g, int64_t* len);
+RC_API void rc_rgraph_free(rc_rgraph* g);
+
+// --- firmware menu drawing (rns510render.cpp) ----------------------------------
+// The RGBA image src (sw x sh) laid over dst (dw x dh, rows back to back) at
+// (x, y), in place and clipped: PIL.Image.alpha_composite's exact pixels.
+RC_API void rc_alpha_over(uint8_t* dst, int32_t dw, int32_t dh, const uint8_t* src, int32_t sw, int32_t sh,
+                          int32_t x, int32_t y);
+
+// --- area naming / drawing (rns510draw.cpp) -------------------------------------
+// eeu.rd records inside a lon/lat box (lon_i/lat_i: every record's 1e-5 degree
+// coordinates; body: the records) as a name index: rc_rdidx_match() names
+// points by their exact record, else the nearest one within tol_deg
+// (cell_deg grid, 3 x 3 cells). Name ids index rc_rdidx_names() (distinct
+// non-empty names in byte order).
+typedef struct rc_rdidx rc_rdidx;
+RC_API rc_rdidx* rc_rdidx_build(const int32_t* lon_i, const int32_t* lat_i, int64_t n, const uint8_t* body,
+                                int64_t rec_size, int64_t name_off, int64_t name_size, double lon_min,
+                                double lon_max, double lat_min, double lat_max, double cell_deg);
+RC_API void rc_rdidx_free(rc_rdidx* ix);
+RC_API int64_t rc_rdidx_records(const rc_rdidx* ix);
+RC_API rc_blob* rc_rdidx_names(const rc_rdidx* ix);
+RC_API void rc_rdidx_match(const rc_rdidx* ix, const double* xy, int64_t n, double tol_deg, int32_t* out);
+RC_API int64_t rc_rdidx_exact_ids(const rc_rdidx* ix, int32_t* out);
+// Name fields of records ids[0..n) (aux 1: id out of range).
+RC_API rc_blob* rc_record_names(const uint8_t* body, int64_t nrec, int64_t rec_size, int64_t name_off,
+                                int64_t name_size, const int64_t* ids, int64_t n);
+// Distinct name fields of the records with mask[i] != 0, in byte order.
+RC_API rc_blob* rc_masked_distinct_names(const uint8_t* body, int64_t nrec, int64_t rec_size, int64_t name_off,
+                                         int64_t name_size, const uint8_t* mask);
+// No-pan canvas projection (strides in elements; rotate: turn by cos rc, sin rs).
+RC_API void rc_project(const double* lon, int64_t lon_stride, const double* lat, int64_t lat_stride, int64_t n,
+                       double clon, double clat, double cos_lat, double scale, int32_t rotate, double rc,
+                       double rs, double w2, double h2, double* xs, double* ys);
+// GL vertices of half-open point ranges; kind 0 edges, 1 divided edges, 2 dots.
+RC_API int64_t rc_range_vertices(const double* cx, const double* cy, const int64_t* bounds, int64_t nranges,
+                                 int32_t kind, double off, double* out);
+// One-way symbol positions (x, y, ux, uy) along segments; returns the count.
+RC_API int64_t rc_oneway_symbols(const double* xs, const double* ys, const int64_t* starts, const int64_t* segs,
+                                 const uint8_t* fwd, int64_t n, double w, double h, double step, double* out,
+                                 int64_t cap);
+// Boxes meeting a query box, by area limits; returns the count.
+RC_API int64_t rc_box_query(const double* lon_min, const double* lon_max, const double* lat_min,
+                            const double* lat_max, const double* area, int64_t n, double q_lon_min, double q_lon_max,
+                            double q_lat_min, double q_lat_max, double min_area, int32_t use_max, double max_area,
+                            int64_t* out);
 
 #ifdef __cplusplus
 }
