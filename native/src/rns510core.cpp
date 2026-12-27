@@ -1,5 +1,6 @@
 // rns510core -- see rns510core.h.
 #include "rns510core.h"
+#include "blob.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,22 +21,6 @@ struct CaseEntry {
 #include "casemap.inc"
 
 }  // namespace
-
-struct rc_blob {
-    std::string data;                 // items, each followed by a NUL
-    std::vector<int64_t> offs{0};     // item starts, plus the end
-    std::vector<int64_t> aux;         // optional, one per item
-
-    void add(std::string_view s) {
-        data.append(s.data(), s.size());
-        data.push_back('\0');
-        offs.push_back(static_cast<int64_t>(data.size()));
-    }
-    int64_t count() const { return static_cast<int64_t>(offs.size()) - 1; }
-    std::string_view item(int64_t i) const {
-        return std::string_view(data.data() + offs[i], static_cast<size_t>(offs[i + 1] - offs[i] - 1));
-    }
-};
 
 namespace {
 
@@ -381,35 +366,83 @@ rc_blob* rc_il_entries(const uint8_t* body, int64_t size) {
     return b;
 }
 
-static int64_t prd_walk(const uint8_t* data, int64_t size, int64_t header, uint32_t* ids, uint32_t* lo,
-                        uint32_t* hi, int64_t cap) {
-    int64_t pos = header, n = 0;
+}  // extern "C"
+
+struct rc_prd_stream {
+    int64_t skip;                 // header bytes still to skip
+    std::vector<uint8_t> tail;    // an unfinished record from the last piece
+    std::vector<int64_t> ids, lo, hi;
+};
+
+namespace {
+// Walks the complete records of data[0, size); returns where the first
+// unfinished one starts.
+int64_t prd_records(rc_prd_stream* s, const uint8_t* d, int64_t size) {
+    int64_t pos = 0;
     while (pos < size) {
-        pos += 1 + data[pos];
-        if (pos >= size) break;
-        pos += 1 + data[pos];
-        if (pos + 12 > size) break;
-        uint32_t r = rd_u32(data + pos), a = rd_u32(data + pos + 4), c = rd_u32(data + pos + 8);
-        pos += 12;
+        int64_t p = pos;
+        p += 1 + d[p];
+        if (p >= size) break;
+        p += 1 + d[p];
+        if (p + 12 > size) break;
+        uint32_t r = rd_u32(d + p), a = rd_u32(d + p + 4), c = rd_u32(d + p + 8);
         if (c) {
-            if (ids && n < cap) {
-                ids[n] = r;
-                lo[n] = a;
-                hi[n] = c;
-            }
-            ++n;
+            s->ids.push_back(r);
+            s->lo.push_back(a);
+            s->hi.push_back(c);
         }
+        pos = p + 12;
     }
-    return n;
+    return pos;
+}
+}  // namespace
+
+extern "C" {
+
+rc_prd_stream* rc_prd_stream_new(int64_t header) {
+    auto* s = new rc_prd_stream();
+    s->skip = header;
+    return s;
 }
 
-int64_t rc_prd_count(const uint8_t* data, int64_t size, int64_t header) {
-    return prd_walk(data, size, header, nullptr, nullptr, nullptr, 0);
+void rc_prd_stream_feed(rc_prd_stream* s, const uint8_t* data, int64_t size) {
+    if (s->skip > 0) {
+        int64_t k = std::min(s->skip, size);
+        data += k;
+        size -= k;
+        s->skip -= k;
+    }
+    if (size <= 0) return;
+    if (!s->tail.empty()) {
+        // finish the carried record with the start of this piece (a record
+        // is at most 1 + 255 + 1 + 255 + 12 bytes)
+        size_t need = std::min<int64_t>(size, 600);
+        std::vector<uint8_t> joined(s->tail);
+        joined.insert(joined.end(), data, data + need);
+        int64_t used = prd_records(s, joined.data(), static_cast<int64_t>(joined.size()));
+        if (used < static_cast<int64_t>(s->tail.size())) {   // still unfinished: keep collecting
+            s->tail.assign(joined.begin(), joined.end());
+            return;
+        }
+        int64_t from_piece = used - static_cast<int64_t>(s->tail.size());
+        s->tail.clear();
+        data += from_piece;
+        size -= from_piece;
+    }
+    int64_t used = prd_records(s, data, size);
+    s->tail.assign(data + used, data + size);
 }
 
-int64_t rc_prd_fill(const uint8_t* data, int64_t size, int64_t header, uint32_t* ids, uint32_t* lo, uint32_t* hi,
-                    int64_t cap) {
-    return std::min(prd_walk(data, size, header, ids, lo, hi, cap), cap);
+rc_ints* rc_prd_stream_finish(rc_prd_stream* s) {
+    auto* r = new rc_ints();
+    r->ncols = 3;
+    r->nrows = static_cast<int64_t>(s->ids.size());
+    r->v.reserve(static_cast<size_t>(3 * r->nrows));
+    r->v.insert(r->v.end(), s->ids.begin(), s->ids.end());
+    r->v.insert(r->v.end(), s->lo.begin(), s->lo.end());
+    r->v.insert(r->v.end(), s->hi.begin(), s->hi.end());
+    delete s;
+    return r;
 }
 
 int64_t rc_kd_tile_boxes(const uint8_t* nodes, int64_t kd_cnt, int32_t min_long, int32_t min_lat, int32_t max_long,
@@ -714,47 +747,5 @@ int64_t rc_parcel_pack(const rc_parcel* p, int64_t* sizes, int64_t* out) {
 }
 
 void rc_parcel_free(rc_parcel* p) { delete p; }
-
-int64_t rc_parse_ints(const char* text, int64_t size, char sep, int64_t missing, int64_t* out, int64_t cap) {
-    int64_t n = 0;
-    int64_t i = 0;
-    while (true) {
-        int64_t v = 0;
-        bool neg = false, any = false;
-        if (i < size && text[i] == '-') { neg = true; ++i; }
-        while (i < size && text[i] != sep) {
-            v = v * 10 + (text[i] - '0');
-            any = true;
-            ++i;
-        }
-        if (n < cap) out[n] = any ? (neg ? -v : v) : missing;
-        ++n;
-        if (i >= size) break;
-        ++i;   // separator
-    }
-    return n;
-}
-
-int64_t rc_parse_phones(const char* text, int64_t size, char sep, int64_t* out, int64_t cap) {
-    int64_t n = 0;
-    int64_t i = 0;
-    while (true) {
-        int64_t start = i;
-        bool digits = true;
-        int64_t v = 0;
-        while (i < size && text[i] != sep) {
-            char c = text[i];
-            if (c < '0' || c > '9') digits = false;
-            else v = v * 10 + (c - '0');
-            ++i;
-        }
-        int64_t len = i - start;
-        if (n < cap) out[n] = (digits && len >= 1 && len <= 18) ? v : 0;
-        ++n;
-        if (i >= size) break;
-        ++i;
-    }
-    return n;
-}
 
 }  // extern "C"

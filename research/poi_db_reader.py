@@ -244,32 +244,18 @@ import native_core
 
 
 def _connect(db_path):
-    """Open a sqlite3 connection to `db_path` -- a plain filesystem path
-    (str/os.PathLike, unchanged behavior: `sqlite3.connect(db_path)`), or
-    an rns510_iso.IsoFileRef (duck-typed here, no import, to keep this
-    module dependency-free -- same pattern as research/
-    map_compressed_reader.py's own `_open()`). SQLite can't seek/read a
-    byte-window inside a bigger unrelated file the way the project's
-    other readers do (no custom VFS here), so an IsoFileRef instead reads
-    its whole byte range directly out of the underlying ISO into memory
-    and loads it via `sqlite3.Connection.deserialize()` (stdlib, Python
-    3.11+) -- a real, fully-functional SQLite connection with NO
-    intermediate file on disk at all. Trade-off, stated plainly: this
-    holds POI.DB3's ~1.1GB raw bytes resident in process memory for as
-    long as the connection stays open (on top of whatever load_poi_cache()
-    etc. already keep in memory from querying it), instead of living on
-    disk where the OS can page it in/out under memory pressure -- verified
-    directly against a real extracted copy (identical table list, row
-    counts, and query results either way; see README §4 "direct-from-ISO
-    reading")."""
+    """Open `db_path` -- a plain filesystem path or an rns510_iso.IsoFileRef
+    (duck-typed: image_path / offset / length) -- read-only through the
+    native core's SQLite, which reads the database in place: straight out
+    of the ISO, only the pages each query needs, nothing copied into
+    memory. (Earlier the whole ~1.1 GB file was read and handed to
+    sqlite3.Connection.deserialize(), which took ~20 s and held two copies
+    in memory.) The connection works like a sqlite3 one for small queries
+    (execute / cursor / fetchall / fetchone) and reads big columns as
+    arrays (native_core.NativeDb)."""
     if hasattr(db_path, "image_path") and hasattr(db_path, "offset"):
-        with open(db_path.image_path, "rb") as f:
-            f.seek(db_path.offset)
-            data = f.read(db_path.length)
-        conn = sqlite3.connect(":memory:")
-        conn.deserialize(data)
-        return conn
-    return sqlite3.connect(db_path)
+        return native_core.NativeDb(db_path.image_path, db_path.offset, db_path.length)
+    return native_core.NativeDb(db_path)
 
 
 def _compact_even_bits_np(v):
@@ -392,11 +378,6 @@ def load_poi_partitions(db_path):
         conn.close()
 
 
-# group_concat columns: fields separated by \x01, a NULL name is \x02.
-_SEP = "\x01"
-_NULL = "\x02"
-
-
 def load_poi_cache(db_path):
     """See load_poi_cache_and_icons() (the cache alone)."""
     return load_poi_cache_and_icons(db_path, icons=False)[0]
@@ -435,24 +416,22 @@ def load_poi_cache_and_icons(db_path, icons=True, image_set_id=1):
     conn = _connect(db_path)
     try:
         cur = conn.cursor()
-        # One table scan (NOT INDEXED: every column in row order), each
-        # column as one group_concat string parsed in the native core --
-        # instead of 4.7M Python row tuples.
-        cur.execute(
-            "SELECT count(*), group_concat(Poi_ID, char(1)), group_concat(ifnull(Coordinate, ''), char(1)), "
-            "group_concat(ifnull(PoiPartition_ID, -1), char(1)), group_concat(ifnull(Name, char(2)), char(1)), "
-            "group_concat(ifnull(PhoneNumber, ''), char(1)) FROM Poi_BaseAttributes NOT INDEXED")
-        n_rows, ids_t, coord_t, part_t, name_t, phone_t = cur.fetchone()
+        # Each column read by the native core straight into an array (NOT
+        # INDEXED: a plain table scan, every column in the same row order).
+        poi_id, coord, partition_id = conn.int_columns(
+            "SELECT Poi_ID, ifnull(Coordinate, 0), ifnull(PoiPartition_ID, -1) "
+            "FROM Poi_BaseAttributes NOT INDEXED")
+        names = conn.text_column("SELECT Name FROM Poi_BaseAttributes NOT INDEXED")
+        phone = conn.phone_column("SELECT PhoneNumber FROM Poi_BaseAttributes NOT INDEXED")
         partitions = _load_poi_partitions_from_conn(conn)
         try:
             categories = _load_poi_categories_from_conn(conn)
-        except sqlite3.Error:
+        except (sqlite3.Error, RuntimeError):
             categories = {}
         icon_map = _load_poi_icons_from_conn(conn, image_set_id) if icons else None
         # Poi_Relation: Related_Poi_ID (a link or entry point) -> Poi_ID
         # (the POI it belongs to); sorted by the point for searchsorted.
-        cur.execute("SELECT Related_Poi_ID, Poi_ID FROM Poi_Relation")
-        rel = np.array(cur.fetchall(), dtype=np.int64).reshape(-1, 2)
+        rel = np.stack(conn.int_columns("SELECT Related_Poi_ID, Poi_ID FROM Poi_Relation"), axis=1)
         # Partitions without a category hold such points: their POIs have
         # no name, only a Name_String_ID ("Link Point", "Entry Point").
         for pid, meta in partitions.items():
@@ -467,18 +446,14 @@ def load_poi_cache_and_icons(db_path, icons=True, image_set_id=1):
         conn.close()
     order = np.argsort(rel[:, 0], kind="stable")
     rel_point, rel_parent = rel[order, 0], rel[order, 1]
-    n_rows = n_rows or 0
-    poi_id = native_core.parse_ints(ids_t or "", _SEP, count=n_rows)
-    coord = native_core.parse_ints(coord_t or "", _SEP, count=n_rows)
-    partition_id = native_core.parse_ints(part_t or "", _SEP, missing=-1, count=n_rows).astype(np.int32)
-    phone = native_core.parse_phones(phone_t or "", _SEP, count=n_rows)
-    name_t = name_t or ""
-    name = [None if x == _NULL else x for x in name_t.split(_SEP)] if n_rows else []
-    if len(name) != n_rows or len(poi_id) != n_rows:
-        raise ValueError("POI columns do not line up (%d names, %d ids, %d rows)" % (len(name), len(poi_id), n_rows))
-    # upper-cased names for search_pois() (a NULL name stays \x02: never matches)
-    name_upper_blob = native_core.fold(native_core.blob_from_text(name_t, _SEP), "upper") if n_rows else \
-        native_core.blob_from_strings([])
+    n_rows = len(poi_id)
+    partition_id = partition_id.astype(np.int32)
+    if len(names) != n_rows or len(phone) != n_rows:
+        raise ValueError("POI columns do not line up (%d names, %d phones, %d rows)" % (len(names), len(phone), n_rows))
+    name = native_core.StringList(names)   # decoded on access, no 4.7M Python strings
+    # upper-cased names for search_pois() (a NULL name is empty: never matches)
+    name_upper_blob = native_core.fold(names, "upper")
+    del names
     lon, lat = decode_coordinates_np(coord)
     # Precompute each POI's own partition zoom threshold, aligned 1:1 with
     # the POI arrays above -- avoids a per-partition dict lookup on every

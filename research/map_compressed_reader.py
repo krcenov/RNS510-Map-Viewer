@@ -989,7 +989,7 @@ KD_SCALE = 100000  # same raw-to-degree convention as every other coordinate on 
 def kd_tile_boxes(path, directory=None):
     """Every tile's box from the layer's own k-d tree, as numpy arrays:
     (lon_min, lon_max, lat_min, lat_max), float64, indexed by tile id (NaN
-    for a tile without one) -- the same boxes as build_kdtree_bbox_index(),
+    for a tile without one), from the tree's real partition boundaries,
     the tree walked in the native core. `directory`: read_directory(path),
     when the caller already has it. None when the tree can't be found."""
     import native_core
@@ -1080,62 +1080,6 @@ def find_tile_for_coord_kdtree(path, lon, lat, kd=None):
             if n["hi_is_subtree"]:
                 return None
             idx = n["hi_index"]
-
-
-def build_kdtree_bbox_index(path):
-    """Fast alternative to build_bbox_index(): derives every tile's real
-    bounding box (in degrees) directly from the k-d tree structure --
-    a single O(kd_cnt) traversal, NO tile decompression at all -- instead
-    of decompressing and content-scanning every tile. Returns
-    {tile_id: (lon_min, lon_max, lat_min, lat_max)}, tile_id matching
-    build_geo_index()'s own numbering.
-
-    Unlike build_bbox_index()'s content-derived boxes (a proxy -- real
-    road geometry doesn't always reach a tile's true edge), these boxes
-    are the tile's actual stored partition boundary from the index
-    itself -- confirmed accurate (median ~0.003-0.013 degree agreement,
-    90.2% full containment at 0.02 degree tolerance against
-    build_bbox_index()'s own independently-decompressed boxes on `mg4`;
-    see read_kd_geo_index()'s docstring). Falls back to returning
-    whatever was reached if the tree contains subtree references this
-    function can't page in (not observed on `mg4`). Returns {} (rather
-    than raising) if this file doesn't use the expected directory/table
-    format at all (read_directory()'s own RuntimeError case, e.g.
-    `eeuz.fea`) or if the mapHeader scan simply doesn't find a match."""
-    try:
-        kd = read_kd_geo_index(path)
-    except RuntimeError:
-        return {}
-    if kd is None:
-        return {}
-    nodes = kd["nodes"]
-    kd_cnt = kd["kd_cnt"]
-    root_box = (kd["min_long"], kd["min_lat"], kd["max_long"], kd["max_lat"])
-    result = {}
-    visited = set()
-    stack = [(0, root_box)]
-    while stack:
-        idx, box = stack.pop()
-        if idx in visited or idx >= kd_cnt:
-            continue
-        visited.add(idx)
-        n = nodes[idx]
-        axis = n["cut"]
-        lo_box = list(box)
-        lo_box[axis + 2] = n["edge"]
-        hi_box = list(box)
-        hi_box[axis] = n["edge"] + 1
-        if n["lo_leaf"]:
-            b = lo_box
-            result[n["lo_index"]] = (b[0] / KD_SCALE, b[2] / KD_SCALE, b[1] / KD_SCALE, b[3] / KD_SCALE)
-        elif not (n["lo_empty"] or n["lo_is_subtree"]):
-            stack.append((n["lo_index"], tuple(lo_box)))
-        if n["hi_leaf"]:
-            b = hi_box
-            result[n["hi_index"]] = (b[0] / KD_SCALE, b[2] / KD_SCALE, b[1] / KD_SCALE, b[3] / KD_SCALE)
-        elif not (n["hi_empty"] or n["hi_is_subtree"]):
-            stack.append((n["hi_index"], tuple(hi_box)))
-    return result
 
 
 def build_geo_index(path):

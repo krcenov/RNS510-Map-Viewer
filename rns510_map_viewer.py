@@ -67,7 +67,8 @@ class BackgroundTask:
     While any task runs, automatic garbage collection is paused and the
     last task to finish collects on the main thread: a collection started
     on a worker thread could free Tk objects (variables of closed screens),
-    which only the main thread may touch."""
+    which only the main thread may touch. Then the surviving objects (the
+    loaded data) are frozen, so later collections never rescan them."""
 
     _running = 0
     _gc_was_enabled = True
@@ -99,8 +100,13 @@ class BackgroundTask:
     def _finished():
         BackgroundTask._running -= 1
         if BackgroundTask._running == 0 and BackgroundTask._gc_was_enabled:
+            # Only the young generations: Tk objects of closed screens are
+            # young, and a full collection over the millions of loaded objects
+            # took 1-2 s on the main thread. What a load leaves behind is moved
+            # out of the collector's way for good (gc.freeze()).
+            gc.collect(1)
+            gc.freeze()
             gc.enable()
-            gc.collect()
 
     def _poll(self):
         try:
@@ -3812,9 +3818,9 @@ class MapData:
     def load_house_numbers(self, progress=None):
         """House-number ranges per eeu.rd record from eeuz.prd (phRoad
         minNumber / maxNumber; research/prd_reader.py): sorted unique road
-        ids with their (min, max). 572 MB decompressed (on several threads),
-        12 M records walked in the native core; loaded on first use.
-        Idempotent."""
+        ids with their (min, max). The 572 MB file is decompressed on
+        several threads and walked piece by piece in the native core (never
+        all of it in memory); loaded on first use. Idempotent."""
         if self.house_numbers_ready:
             return
         if progress:
@@ -3825,12 +3831,13 @@ class MapData:
         finally:
             iso.close()
         if progress:
-            progress("Decompressing house numbers (eeuz.prd)...")
-        body = fcr.decompress_all(fcr.open_flat(ref))
-        if progress:
-            progress("Reading house-number ranges...")
-        ids, lo, hi = native_core.prd_ranges(body)       # the record walk, in the native core
-        del body
+            progress("Reading house numbers (eeuz.prd)...")
+        # decompressed and walked piece by piece (native core): never the
+        # whole 572 MB in memory
+        stream = native_core.PrdStream()
+        for piece in fcr.iter_decompressed(fcr.open_flat(ref)):
+            stream.feed(piece)
+        ids, lo, hi = stream.finish()
         # a road's entries (name variants) all carry the same range
         ids, first = np.unique(ids, return_index=True)
         lo, hi = lo[first], hi[first]

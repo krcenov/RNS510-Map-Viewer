@@ -260,8 +260,9 @@ class FwOverlay(_Dispatch):
         items = []
         for (x, y, w, h) in self.regions:
             sw, sh = max(1, int(round(w * sx))), max(1, int(round(h * sy)))
-            items.append((img.crop((x, y, x + w, y + h)).resize((sw, sh), Image.LANCZOS),
-                          int(round(x * sx)), int(round(y * sy)), sw, sh))
+            # the unit's 800x480 pixels; OpenGL stretches the texture to sw x sh
+            part = img if (x, y, w, h) == (0, 0, 800, 480) else img.crop((x, y, x + w, y + h))
+            items.append((part, int(round(x * sx)), int(round(y * sy)), sw, sh))
         self._region_items = items
         cv.set_screen_overlay(id(self), items + (self.extra(cw, ch) if self.extra else []))
 

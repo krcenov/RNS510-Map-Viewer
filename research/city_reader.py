@@ -78,7 +78,7 @@ Record layout (79 bytes, all multi-byte fields little-endian):
 
 Practical use: `cty_record(body, i)` decodes record i (0-based, body =
 the file's bytes AFTER the 94-byte header); `cty_record_count(body)`;
-`iter_cty_records(body)` for a full linear scan; `search_cty(body, query)`
+`iter_cty_records(body)` for a full linear scan; `CtyCache.search(query)`
 for a simple case-insensitive substring search over names (see
 "Performance" below -- 74MB fits comfortably in memory, no separate index
 file is needed the way `eeu.rd` needed `.il`).
@@ -112,7 +112,7 @@ Decoding Albania's capital's name bytes as Latin-1 produces mojibake
 ("TIRANÃ\x8b"); decoding the SAME bytes as UTF-8 produces the correct
 "TIRANË" (0xC3 0x8B is the 2-byte UTF-8 encoding of U+00CB, which Latin-1
 would read as two separate garbage characters). `cty_record()`/
-`search_cty()` below decode with UTF-8 and fall back to Latin-1 only if
+`CtyCache.names()` below decode with UTF-8 and fall back to Latin-1 only if
 UTF-8 decoding raises (belt-and-suspenders for any as-yet-unseen byte
 sequence).
 
@@ -227,7 +227,7 @@ Practical relevance for a viewer
 ============================================================================
 `eeu.cty` alone is enough for direct substring search AND zoom-dependent
 display, without needing `.cl`/`.ct` at all:
-  - Search: the whole file is 74MB: `search_cty()` below reads it fully
+  - Search: the whole file is 74MB: `CtyCache.search()` below scans it
     into memory once and does a plain substring scan over all 939,351
     35-byte name slots. Measured on the reference disc: ~0.3s for a
     full-file case-insensitive substring scan (comparable to `eeu.rd`'s
@@ -370,29 +370,6 @@ def iter_cty_records(body):
         yield cty_record(body, i)
 
 
-def search_cty(body, query, limit=300):
-    """Case-insensitive substring search over eeu.cty names. Returns
-    (results, total_matches) -- same shape/contract as
-    rns510_core.MapProject.search(). `body` is the file's bytes AFTER the
-    94-byte header. Whole-file scan, ~0.3s on the 74MB reference disc."""
-    query = query.strip().lower()
-    if not query:
-        return [], 0
-    n = cty_record_count(body)
-    results = []
-    total = 0
-    for i in range(n):
-        off = i * CTY_RECORD_SIZE + CTY_NAME_OFFSET
-        name_bytes = body[off:off + CTY_NAME_SIZE].split(b"\x00", 1)[0]
-        name = _decode_name(name_bytes)
-        if query not in name.lower():
-            continue
-        total += 1
-        if len(results) < limit:
-            results.append(cty_record(body, i))
-    return results, total
-
-
 # ---------------------------------------------------------------------------
 # eeuz.cl ("city list") -- see module docstring for the validation numbers.
 # ---------------------------------------------------------------------------
@@ -420,7 +397,7 @@ def cl_record_count(cl_body):
 # ---------------------------------------------------------------------------
 # CtyCache -- whole-session in-memory index, added for rns510_map_viewer.py
 # (see README §10). A linear Python scan of 939,351 records (what
-# search_cty()/iter_cty_records() do) is fine for a one-shot ~0.3s text
+# iter_cty_records() does) is fine for a one-shot ~0.3s text
 # search, but is NOT something you want to repeat every pan/zoom tick just
 # to answer "which cities intersect the current viewport, at the current
 # zoom's importance threshold". CtyCache reads the 74MB file once and
@@ -530,9 +507,9 @@ class CtyCache:
         return [cty_record(self.body, int(i)) for i in idxs]
 
     def search(self, query_str, limit=300):
-        """Same contract as the module-level search_cty(), over the
-        already-resident body (no re-read): a native search over the
-        lower-cased names (built once)."""
+        """Case-insensitive substring search over the names: (records, total
+        matches), first `limit` records in file order; a native search over
+        the lower-cased names (built once)."""
         q = query_str.strip().lower()
         if not q:
             return [], 0

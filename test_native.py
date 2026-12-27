@@ -53,8 +53,6 @@ def check_text_rules():
     assert nc.fold(b, "upper").to_list() == [w.upper() for w in words]
     idx, total = nc.find(nc.fold(b, "lower"), "so")
     assert idx.tolist() == [i for i, w in enumerate(words) if "so" in w.lower()] and total == len(idx)
-    assert nc.parse_ints("1,-5,,42", ",", missing=-1).tolist() == [1, -5, -1, 42]
-    assert nc.parse_phones("359888,,12a,0123456789012345678,0042", ",").tolist() == [359888, 0, 0, 0, 42]
     assert len(nc.blob_from_strings([])) == 0
     log("text rules: upper / lower / strip / search equal Python's (ß, İ, ǅ, ﬁ, Σ, Cyrillic, NBSP) -- OK")
 
@@ -103,14 +101,18 @@ def check_road_search():
 
 def check_house_numbers():
     doc = fcr.open_flat(os.path.join(DB, "eeuz.prd"))
-    body, t_dec = timed(lambda: fcr.decompress_all(doc))
-    assert len(body) == doc.total_size
-    (ids, lo, hi), t_walk = timed(lambda: nc.prd_ranges(body))
+
+    def walk():
+        stream = nc.PrdStream()
+        for piece in fcr.iter_decompressed(doc):
+            stream.feed(piece)
+        return stream.finish()
+    (ids, lo, hi), t_walk = timed(walk)
     assert len(ids) == 8789272
     assert ids[:3].tolist() == [3, 6, 7] and lo[:3].tolist() == [1, 47, 1] and hi[:3].tolist() == [9, 49, 3]
     assert int(hi.max()) == 55308 and int(ids.sum() % 1000003) == 428970
-    log("house numbers: eeuz.prd decompressed on threads in %.1f s, %d ranges walked in %.2f s -- OK"
-        % (t_dec, len(ids), t_walk))
+    log("house numbers: eeuz.prd decompressed on threads and walked piece by piece: %d ranges in %.1f s -- OK"
+        % (len(ids), t_walk))
 
 
 def check_tile_boxes():

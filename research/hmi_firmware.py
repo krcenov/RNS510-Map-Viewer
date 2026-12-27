@@ -7,6 +7,7 @@ and the English texts.
 Details: wiki HMI Menus and Texts."""
 
 import os
+import collections.abc
 import re
 import struct
 import zlib
@@ -250,6 +251,30 @@ def interpret(cp, code, this=None, fields=None):
 
 # --------------------------------------------------------------- firmware
 
+class _LazyScreens(collections.abc.Mapping):
+    """Screen name -> widget tree, each built on first access (see
+    HmiFirmware.screens())."""
+
+    def __init__(self, cp, codes):
+        self._cp, self._codes, self._built = cp, codes, {}
+
+    def __getitem__(self, name):
+        tree = self._built.get(name)
+        if tree is None:
+            code = self._codes[name]          # KeyError for an unknown name
+            created = interpret(self._cp, code)
+            if not created:
+                raise KeyError(name)
+            tree = self._built[name] = created[0].to_dict()
+        return tree
+
+    def __iter__(self):
+        return iter(self._codes)
+
+    def __len__(self):
+        return len(self._codes)
+
+
 class HmiFirmware:
     """Reads the HMI pieces out of firmware 1500's A_HDD.frg."""
 
@@ -448,15 +473,13 @@ class HmiFirmware:
 
     # screens -------------------------------------------------------------
     def screens(self):
-        """{screen name: widget tree dict} for every presentation space."""
+        """{screen name: widget tree dict} for every presentation space, as a
+        read-only mapping that builds a screen's tree (by interpreting its
+        PresSpaceManager method) the first time it is asked for -- loading
+        the firmware no longer interprets all of them up front."""
         cp, methods = parse_class(self.zip_entry(_PS_CLASS))
-        out = {}
-        for key, code in methods.items():
-            if key.endswith(_PS_DESC):
-                created = interpret(cp, code)
-                if created:
-                    out[key[:-len(_PS_DESC)]] = created[0].to_dict()
-        return out
+        codes = {key[:-len(_PS_DESC)]: code for key, code in methods.items() if key.endswith(_PS_DESC)}
+        return _LazyScreens(cp, codes)
 
     def keyboards(self, language="English"):
         """Speller keyboards from resources/VWModelTarget/Alphabet/<language>.alf:
@@ -773,6 +796,7 @@ class HmiSkin:
         self.textcolors = fw.text_colors()
         self.texts = fw.texts()
         self._img, self._fonts, self._io = {}, {}, io
+        self._sized = {}    # (img_id, w, h) -> image drawn into exactly w x h (built once per run)
 
     def color(self, i):
         if not isinstance(i, int) or not 0 <= i < len(self.colors):
@@ -827,6 +851,18 @@ class HmiSkin:
             out.alpha_composite(im, (x, y)) if 0 <= x < size[0] and 0 <= y < size[1] else None
         return out
 
+    def fitted(self, img_id, w, h):
+        """scaled(img_id, w, h) resized to exactly w x h, kept for the rest of
+        the run: the menus draw the same button looks again on every refresh."""
+        key = (img_id, w, h)
+        im = self._sized.get(key)
+        if im is None and key not in self._sized:
+            im = self.scaled(img_id, w, h)
+            if im is not None and im.size != (w, h):
+                im = im.resize((w, h))
+            self._sized[key] = im
+        return im
+
     def scaled(self, img_id, w, h):
         """An image or image definition (id with bit 31 set) drawn into w x h."""
         from PIL import Image
@@ -834,6 +870,14 @@ class HmiSkin:
             return None
         if img_id >= 0:
             return self.image(img_id)
+        key = ("def", img_id, w, h)
+        if key in self._sized:
+            return self._sized[key]
+        self._sized[key] = out = self._compose(img_id, w, h)
+        return out
+
+    def _compose(self, img_id, w, h):
+        from PIL import Image
         k = img_id & 0x7fffffff
         if k >= len(self.defs):
             return None
@@ -941,9 +985,9 @@ class HmiSkin:
                 look = sl.get("ThumbAppearanceUp")
             else:
                 thumb_h, pos, look = th, Y0, sl.get("ThumbAppearanceDisabledUp")
-            im = self.scaled(look, tw, thumb_h)
+            im = self.fitted(look, tw, thumb_h)
             if im is not None:
-                img.alpha_composite(im if im.size == (tw, thumb_h) else im.resize((tw, thumb_h)), (X0, pos))
+                img.alpha_composite(im, (X0, pos))
             grip = self.scaled(sl.get("RippleImage"), tw, thumb_h)
             if grip is not None and nrows > page:
                 img.alpha_composite(grip, (X0 + (tw - grip.width) // 2, pos + (thumb_h - grip.height) // 2))
@@ -1024,9 +1068,9 @@ class HmiSkin:
                 ap = node.get("Appearances")
                 if isinstance(ap, int) and 0 <= ap < len(self.appear):
                     seq = self.appear[ap]
-                    im = self.scaled(seq[slot] if seq[slot] != -1 else seq[0], w, h)
+                    im = self.fitted(seq[slot] if seq[slot] != -1 else seq[0], w, h)
                     if im is not None:
-                        img.alpha_composite(im if im.size == (w, h) else im.resize((w, h)), (X, Y))
+                        img.alpha_composite(im, (X, Y))
                 tc = node.get("TextColors")
                 slot_color = None
                 if isinstance(tc, int) and 0 <= tc < len(self.textcolors) and slot < len(self.textcolors[tc]):
@@ -1050,7 +1094,7 @@ class HmiSkin:
                     p_.thumbnail((w, h))
                 img.alpha_composite(p_.convert("RGBA"), (X + (w - p_.width) // 2, Y + (h - p_.height) // 2))
             elif isinstance(img_id, int) and img_id != -1:
-                im = self.scaled(img_id, w, h)
+                im = self.scaled(img_id, w, h) if img_id >= 0 else self.fitted(img_id, w, h)
                 if im is not None:
                     if im.size != (w, h) and img_id >= 0:
                         # A plain image keeps its size, drawn from the box's
@@ -1058,9 +1102,13 @@ class HmiSkin:
                         # drawNoTexture at the image's real offset, which is 0
                         # for every image: ImageInfoTable builds them with the
                         # 6-argument ImageInfo constructor).
-                        img.alpha_composite(im.crop((0, 0, min(w, im.width), min(h, im.height))), (X, Y))
+                        key = ("crop", img_id, w, h)
+                        part = self._sized.get(key)
+                        if part is None:
+                            part = self._sized[key] = im.crop((0, 0, min(w, im.width), min(h, im.height)))
+                        img.alpha_composite(part, (X, Y))
                     else:
-                        img.alpha_composite(im if im.size == (w, h) else im.resize((w, h)), (X, Y))
+                        img.alpha_composite(im, (X, Y))
             if cls in ("WLabel",) or cls.startswith("VWGUITextfield") or "LabelIdx" in node:
                 bg = self.color(node.get("Background"))
                 if bg and bg[3]:

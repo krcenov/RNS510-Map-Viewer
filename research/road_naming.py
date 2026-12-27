@@ -467,9 +467,8 @@ class RdCache:
     __slots__ = ("body", "lon_i", "lat_i", "lon", "lat", "record_count", "highway")
 
     def __init__(self, rd_path):
-        with _open(rd_path) as f:
-            f.seek(RD_HEADER_SIZE)
-            self.body = f.read()
+        # mapped, not read: the 590 MB stay file-backed (native_core.MappedBytes)
+        self.body = native_core.MappedBytes(rd_path, skip=RD_HEADER_SIZE)
         n = len(self.body) // RD_RECORD_SIZE
         arr = np.frombuffer(self.body, dtype=np.uint8, count=n * RD_RECORD_SIZE).reshape(n, RD_RECORD_SIZE)
         self.lon_i = arr[:, RD_LON_OFFSET:RD_LON_OFFSET + 4].copy().view("<i4").reshape(-1)
@@ -487,9 +486,8 @@ class RdCache:
         the native core over the highway records only."""
         n = self.record_count
         arr = np.frombuffer(self.body, dtype=np.uint8, count=n * RD_RECORD_SIZE).reshape(n, RD_RECORD_SIZE)
-        rows = np.ascontiguousarray(arr[self.highway])
-        names = native_core.distinct(native_core.fixed_names(
-            rows, len(rows), RD_RECORD_SIZE, RD_NAME_OFFSET, RD_NAME_SIZE, 0))
+        cols = np.ascontiguousarray(arr[self.highway, RD_NAME_OFFSET:RD_NAME_OFFSET + RD_NAME_SIZE])
+        names = native_core.distinct(native_core.fixed_names(cols, len(cols), RD_NAME_SIZE, 0, RD_NAME_SIZE, 0))
         return set(names.to_list())
 
     def distinct_names_blob(self):

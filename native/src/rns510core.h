@@ -65,13 +65,18 @@ RC_API int64_t rc_next_chars(const rc_blob* sorted, int64_t lo, int64_t hi, int6
 // u32 = eeu.rd record index, in aux) and a NUL-terminated Latin-1 name.
 RC_API rc_blob* rc_il_entries(const uint8_t* body, int64_t size);
 
-// --- eeuz.prd --------------------------------------------------------------
+// --- eeuz.prd (house-number ranges) ------------------------------------------
 // Records after `header` bytes: u8 len + name, u8 len + phonetic text,
-// u32 road id, u32 min, u32 max. rc_prd_count: records with max != 0;
-// rc_prd_fill writes their road id / min / max (at most cap), returns count.
-RC_API int64_t rc_prd_count(const uint8_t* data, int64_t size, int64_t header);
-RC_API int64_t rc_prd_fill(const uint8_t* data, int64_t size, int64_t header, uint32_t* ids,
-                           uint32_t* lo, uint32_t* hi, int64_t cap);
+// u32 road id, u32 min, u32 max.
+// Streaming walk: feed the decompressed file in order, piece by piece (a
+// record may span pieces); the first `header` bytes are skipped. Then
+// rc_prd_stream_finish(): road id / min / max of the records with max != 0,
+// as an rc_ints (3 columns); the stream is freed.
+typedef struct rc_prd_stream rc_prd_stream;
+typedef struct rc_ints rc_ints;
+RC_API rc_prd_stream* rc_prd_stream_new(int64_t header);
+RC_API void rc_prd_stream_feed(rc_prd_stream* s, const uint8_t* data, int64_t size);
+RC_API rc_ints* rc_prd_stream_finish(rc_prd_stream* s);
 
 // --- map tiles (MAP_COMPRESSED k-d tree) ------------------------------------------
 // The tile boxes from a layer's k-d tree: `nodes` = kd_cnt records of 13
@@ -102,13 +107,71 @@ RC_API const int64_t* rc_parcel_array(const rc_parcel* p, int32_t which, int64_t
 RC_API int64_t rc_parcel_pack(const rc_parcel* p, int64_t* sizes, int64_t* out);
 RC_API void rc_parcel_free(rc_parcel* p);
 
-// --- text columns (sqlite group_concat) ----------------------------------------
-// Fields of `text` split at `sep`: integers (empty -> `missing`); returns the
-// number of fields (at most cap written).
-RC_API int64_t rc_parse_ints(const char* text, int64_t size, char sep, int64_t missing,
-                             int64_t* out, int64_t cap);
-// Phone fields: the number when the field is 1..18 ASCII digits, else 0.
-RC_API int64_t rc_parse_phones(const char* text, int64_t size, char sep, int64_t* out, int64_t cap);
+// --- SQLite databases read in place (rns510db.cpp) ------------------------------
+// A read-only database in `path` at byte `offset`, `length` bytes long (<= 0:
+// to the end of the file) -- e.g. POI.DB3 inside the ISO; only the pages a
+// query needs are read. Check rc_db_ok(); rc_db_error() after a failure.
+typedef struct rc_db rc_db;
+typedef struct rc_rows rc_rows;
+RC_API rc_db* rc_db_open(const char* path, int64_t offset, int64_t length);
+RC_API int32_t rc_db_ok(const rc_db* d);
+RC_API const char* rc_db_error(const rc_db* d);
+RC_API void rc_db_close(rc_db* d);
+// Any query, integer parameters bound in order; NULL on error. Cells row by
+// row: types (0 null, 1 integer, 2 float, 3 text, 4 blob), ints, floats, and
+// each cell's bytes data[offsets[k] .. offsets[k+1]).
+RC_API rc_rows* rc_db_query(rc_db* d, const char* sql, const int64_t* params, int32_t n_params);
+RC_API void rc_rows_shape(const rc_rows* r, int64_t* nrows, int64_t* ncols);
+RC_API const int8_t* rc_rows_types(const rc_rows* r);
+RC_API const int64_t* rc_rows_ints(const rc_rows* r);
+RC_API const double* rc_rows_floats(const rc_rows* r);
+RC_API const int64_t* rc_rows_offsets(const rc_rows* r);
+RC_API const char* rc_rows_data(const rc_rows* r);
+RC_API int64_t rc_rows_size(const rc_rows* r);
+RC_API void rc_rows_free(rc_rows* r);
+// Every column of the result as int64 (NULL -> missing), column after column.
+RC_API rc_ints* rc_db_int_columns(rc_db* d, const char* sql, int64_t missing);
+// One text column as phone numbers: the number when 1..18 ASCII digits, else 0.
+RC_API rc_ints* rc_db_phone_column(rc_db* d, const char* sql);
+RC_API void rc_ints_shape(const rc_ints* r, int64_t* nrows, int64_t* ncols);
+RC_API const int64_t* rc_ints_data(const rc_ints* r);
+RC_API void rc_ints_free(rc_ints* r);
+// One text column as a blob; aux 1 where the value is NULL.
+RC_API rc_blob* rc_db_text_column(rc_db* d, const char* sql);
+
+// --- route search (rns510route.cpp) --------------------------------------------
+// rns510_route.Router's A* over tile graphs handed over by Python (layers 0-4:
+// mp0, mg1..mg4; keys in 1e-5 degrees). Resumable: rc_router_run() returns 0
+// (found), 1 (no route) or 2 (needs data: rc_router_need() gives (layer, cx, cy)
+// cells or (layer, -1, tile id) tiles; add them and run again).
+typedef struct rc_router rc_router;
+RC_API rc_router* rc_router_new(void);
+RC_API void rc_router_free(rc_router* r);
+RC_API void rc_router_clear(rc_router* r);
+RC_API int32_t rc_router_has_tile(const rc_router* r, int32_t layer, int64_t tile_id);
+RC_API void rc_router_add_tile(rc_router* r, int32_t layer, int64_t tile_id, int64_t m, const int64_t* ax,
+                               const int64_t* ay, const int64_t* bx, const int64_t* by, const double* length,
+                               const uint8_t* l2r, const uint8_t* r2l, const int32_t* klass, const uint8_t* toll,
+                               const int64_t* speed_lr, const int64_t* speed_rl, const uint8_t* along,
+                               int64_t n_bans, const int64_t* ban_from, const int64_t* ban_to);
+RC_API void rc_router_set_cell(rc_router* r, int32_t layer, int64_t cx, int64_t cy, const int64_t* tile_ids,
+                               int64_t n);
+// variant 0: a leg (all layers within radii, then rc_router_add_start /
+// rc_router_add_goal); 1: an mp0 path from src to dst inside the ellipse
+// limit_m. mode 0 fastest, 1 shortest, 2 economic. avoid: x0, y0, x1, y1 per area.
+RC_API void rc_router_begin(rc_router* r, int32_t variant, int32_t mode, int32_t avoid_motorways,
+                            int32_t avoid_ferries, int32_t avoid_tolls, const double* radii, int64_t src_x,
+                            int64_t src_y, int64_t dst_x, int64_t dst_y, double limit_m, int64_t max_expanded,
+                            double block_penalty, const int64_t* blocked_xy, int64_t n_blocked,
+                            const double* avoid, int64_t n_avoid);
+RC_API void rc_router_add_start(rc_router* r, int64_t x, int64_t y, double cost, int32_t layer, int64_t tile_id,
+                                int32_t edge, int32_t fwd);
+RC_API void rc_router_add_goal(rc_router* r, int64_t x, int64_t y, double cost, int32_t fwd);
+RC_API int32_t rc_router_run(rc_router* r);
+RC_API int64_t rc_router_need(const rc_router* r, int64_t* out, int64_t cap);
+// The path: (layer, tile id, edge, fwd) per step, start to end; end junction
+// and the number of expanded junctions.
+RC_API int64_t rc_router_path(const rc_router* r, int64_t* out, int64_t cap, int64_t* end_xy, int64_t* expanded);
 
 #ifdef __cplusplus
 }

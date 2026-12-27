@@ -144,6 +144,42 @@ def decompress_all(doc: FlatDoc, threads: int | None = None) -> bytes:
     return b"".join(parts)[:doc.total_size]
 
 
+def iter_decompressed(doc: FlatDoc, piece_blocks: int = 2048, threads: int | None = None):
+    """The logical file in order, as pieces of `piece_blocks` blocks each,
+    inflated on several threads with only a few pieces in flight -- for
+    walking a big file without holding all of it (garbage collection is
+    paused meanwhile, as in decompress_all())."""
+    import gc
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    n_blocks = len(doc.offsets) - 1
+    workers = threads or min(8, os.cpu_count() or 1)
+    ranges = [(a, min(a + piece_blocks, n_blocks)) for a in range(0, n_blocks, piece_blocks)]
+    remaining = doc.total_size
+    gc_was_on = gc.isenabled()
+    gc.disable()
+    try:
+        with ThreadPoolExecutor(workers) as pool:
+            pending = deque()
+            it = iter(ranges)
+            for r in it:
+                pending.append(pool.submit(decompress_range, doc, r[0], r[1]))
+                if len(pending) >= 2 * workers:
+                    break
+            while pending:
+                piece = pending.popleft().result()
+                nxt = next(it, None)
+                if nxt is not None:
+                    pending.append(pool.submit(decompress_range, doc, nxt[0], nxt[1]))
+                if len(piece) > remaining:
+                    piece = piece[:remaining]
+                remaining -= len(piece)
+                yield piece
+    finally:
+        if gc_was_on:
+            gc.enable()
+
+
 def byte_offset_to_block(doc: FlatDoc, logical_offset: int):
     """Given a byte offset into the logical uncompressed file, return
     (block_index, offset_within_decompressed_block)."""

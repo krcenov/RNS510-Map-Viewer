@@ -1,5 +1,6 @@
-"""Route calculation and guidance for the map viewer: an A* search over the
-road segments of the map tiles (MapData.decode_tile()), turn-by-turn
+"""Route calculation and guidance for the map viewer: an A* search (in the
+native core, rns510core rc_router_*) over the road segments of the map tiles
+(MapData.decode_tile()), turn-by-turn
 manoeuvres along the result, and the car's progress along it.
 
 The search is layered. Segment ends are junction coordinates in 1/100000
@@ -11,13 +12,15 @@ searched, further away only the coarser ones (LAYER_RADIUS_KM).
 Details: wiki Map Viewer Tool."""
 
 import collections
-import heapq
 import math
 import threading
 
 import numpy as np
 
+import native_core
+
 LAYERS = ("mp0", "mg1", "mg2", "mg3", "mg4")
+LAYER_INDEX = {name: k for k, name in enumerate(LAYERS)}   # the native search's layer numbers
 # How far (km) from the start or the destination each layer's roads are
 # searched.
 LAYER_RADIUS_KM = {"mp0": 2.5, "mg1": 10.0, "mg2": 30.0, "mg3": 90.0, "mg4": float("inf")}
@@ -166,12 +169,14 @@ class Router:
         l2r, r2l = data.si_drivable_arrays()
         toll = np.fromiter((bool(r.toll_road or r.toll_vignette) for r in recs), dtype=bool, count=len(recs))
         self.si = {"l2r": l2r, "r2l": r2l, "klass": data.si_class_array(), "toll": toll}
+        self.native = native_core.NativeRouter()   # the search's graph, in the native core
 
     def set_blocks(self, keys, points):
         """Blocked stretches: junction keys and their points."""
         self.blocked_keys = set(keys)
         self.blocked_pts = np.asarray(points, dtype=float) if len(points) else None
         self._blocked_cache = {}
+        self.native.clear()      # its tiles carry the "runs along a block" flags
 
     def set_avoid_areas(self, areas):
         """Avoided areas: [(lon0, lat0, lon1, lat1)] in degrees."""
@@ -311,10 +316,6 @@ class Router:
             return 0.5 * t + 0.5 * length / (60 / 3.6)
         return t
 
-    def _h(self, key, goal_key, mode):
-        d = key_dist_m(key, goal_key)
-        return d if mode == "shortest" else d / (MAX_SPEED_KMH / 3.6)
-
     # search ------------------------------------------------------------------
     def route(self, points, opts=None, radius_scale=1.0):
         """A route through `points` [(lon, lat), ...] (start, stopovers,
@@ -331,7 +332,9 @@ class Router:
             return Route(legs, self)
 
     def _leg(self, src, dst, opts, radius_scale):
-        mode = opts.get("mode", "fastest")
+        """One leg: snap both ends to roads, then the A* search in the
+        native core (rns510core rc_router_*) over the layers within their
+        radii; None if no road or no route."""
         s = self.nearest(src[0], src[1], opts)
         g = self.nearest(dst[0], dst[1], opts)
         if s is None or g is None:
@@ -340,6 +343,7 @@ class Router:
         gtg, gi, galong = g[0], g[1], g[2]
         src_key, dst_key = key_of(*s[3]), key_of(*g[3])
         L = stg.length[si]
+        mode = opts.get("mode", "fastest")
         # Same segment, the right way along it: no search.
         if stg is gtg and si == gi:
             fwd = galong >= salong
@@ -350,17 +354,14 @@ class Router:
                     part = part[::-1]
                 step = Step(stg, si, fwd, part, abs(galong - salong))
                 return Leg([step], s[3], g[3])
-        heap, best, prev = [], {}, {}
-        counter = 0
+        radii = {lay: r * 1000.0 * radius_scale for lay, r in LAYER_RADIUS_KM.items()}
+        self._native_tile(stg)
+        self._native_begin(0, opts, src_key, dst_key, radii=radii)
         # start: to each end of the start segment it may be driven to
         for fwd, end_key, part_len in ((True, stg.b[si], L - salong), (False, stg.a[si], salong)):
             if (stg.l2r[si] if fwd else stg.r2l[si]):
                 c = self._cost(part_len, self.speed_kmh(stg, si, fwd), mode)
-                if c < best.get(end_key, float("inf")):
-                    best[end_key] = c
-                    prev[end_key] = ("start", stg, si, fwd)
-                    counter += 1
-                    heapq.heappush(heap, (c + self._h(end_key, dst_key, mode), counter, c, end_key))
+                self.native.add_start(end_key, c, LAYER_INDEX[stg.layer], stg.tile_id, si, fwd)
         # goal: reached from either end of the destination segment
         GL = gtg.length[gi]
         goal_extra = {}
@@ -370,77 +371,80 @@ class Router:
             c = self._cost(GL - galong, self.speed_kmh(gtg, gi, False), mode)
             if gtg.b[gi] not in goal_extra or c < goal_extra[gtg.b[gi]][0]:
                 goal_extra[gtg.b[gi]] = (c, False)
-        best_total, best_end = float("inf"), None
-        radii = {lay: r * 1000.0 * radius_scale for lay, r in LAYER_RADIUS_KM.items()}
-        settled = set()
-        expanded = 0
-        while heap:
-            f, _, gcost, u = heapq.heappop(heap)
-            if f >= best_total:
-                break
-            if u in settled or gcost > best.get(u, float("inf")):
-                continue
-            settled.add(u)
-            expanded += 1
-            if expanded > 400000:
-                break
-            if u in goal_extra:
-                tot = gcost + goal_extra[u][0]
-                if tot < best_total:
-                    best_total, best_end = tot, u
-            dmin = min(key_dist_m(u, src_key), key_dist_m(u, dst_key))
-            pin = prev.get(u)
-            seen = set()
-            for layer in LAYERS:
-                if dmin > radii[layer]:
-                    continue
-                for tg, i in self.edges_at(layer, u):
-                    if not self._usable(tg, i, opts):
-                        continue
-                    fwd = tg.a[i] == u
-                    if not (tg.l2r[i] if fwd else tg.r2l[i]):
-                        continue
-                    v = tg.b[i] if fwd else tg.a[i]
-                    if v == u:
-                        continue
-                    blocked = ((u in self.blocked_keys and v in self.blocked_keys)
-                               or (self.blocked_pts is not None and self._runs_along_block(tg, i))
-                               or (self.avoid_rects and (self._in_avoided(u) or self._in_avoided(v))))
-                    sig = (v, round(tg.length[i]))
-                    if sig in seen:
-                        continue          # the same segment stored in two tiles
-                    seen.add(sig)
-                    if pin is not None and pin[1] is tg and (pin[2], i) in tg.bans:
-                        continue          # banned turn
-                    c = gcost + self._cost(tg.length[i], self.speed_kmh(tg, i, fwd), mode) * \
-                        (BLOCK_PENALTY if blocked else 1.0)
-                    if c < best.get(v, float("inf")):
-                        best[v] = c
-                        prev[v] = (u, tg, i, fwd)
-                        counter += 1
-                        heapq.heappush(heap, (c + self._h(v, dst_key, mode), counter, c, v))
-        if best_end is None:
+        for key, (c, fwd) in goal_extra.items():
+            self.native.add_goal(key, c, fwd)
+        if not self._native_run():
             return None
-        # rebuild
+        path, best_end, _expanded = self.native.path()
         steps = []
-        k = best_end
-        while True:
-            p = prev[k]
-            if p[0] == "start":
-                _, tg, i, fwd = p
+        for k, (lay, tid, i, fwd) in enumerate(path):
+            tg = self.tile(LAYERS[lay], tid)
+            fwd = bool(fwd)
+            if k == 0:        # the start segment, from the start point
                 pts = tg.points(i)
                 part = cut_polyline(pts, salong, L) if fwd else cut_polyline(pts, 0.0, salong)[::-1]
                 steps.append(Step(tg, i, fwd, part, polyline_length_m(part)))
-                break
-            u, tg, i, fwd = p
-            steps.append(Step(tg, i, fwd, tg.points(i, fwd), tg.length[i]))
-            k = u
-        steps.reverse()
+            else:
+                steps.append(Step(tg, i, fwd, tg.points(i, fwd), tg.length[i]))
         gfwd = goal_extra[best_end][1]
         gpts = gtg.points(gi)
         gpart = cut_polyline(gpts, 0.0, galong) if gfwd else cut_polyline(gpts, galong, GL)[::-1]
         steps.append(Step(gtg, gi, gfwd, gpart, polyline_length_m(gpart)))
         return Leg(steps, s[3], g[3])
+
+    def _mp0_path(self, a, b, opts, limit_m, max_expanded=40000):
+        """mp0 steps from junction key `a` to `b`, searched (native core)
+        inside the ellipse with foci a, b and major axis `limit_m`; None if
+        not found."""
+        if a == b:
+            return []
+        self._native_begin(1, opts, a, b, limit_m=limit_m, max_expanded=max_expanded)
+        if not self._native_run():
+            return None
+        path, _end, _expanded = self.native.path()
+        steps = []
+        for lay, tid, i, fwd in path:
+            tg = self.tile(LAYERS[lay], tid)
+            steps.append(Step(tg, i, bool(fwd), tg.points(i, bool(fwd)), tg.length[i]))
+        return steps
+
+    # native search -----------------------------------------------------------
+    def _native_tile(self, tg):
+        """Hand tile graph `tg` to the native search (once)."""
+        lay = LAYER_INDEX[tg.layer]
+        if self.native.has_tile(lay, tg.tile_id):
+            return
+        along = None
+        if self.blocked_pts is not None and tg.layer != "mp0":
+            along = [self._runs_along_block(tg, i) for i in range(tg.m)]
+        bans = sorted(tg.bans)
+        a = np.asarray(tg.a, np.int64).reshape(-1, 2)
+        b = np.asarray(tg.b, np.int64).reshape(-1, 2)
+        self.native.add_tile(lay, tg.tile_id, a[:, 0], a[:, 1], b[:, 0], b[:, 1], tg.length, tg.l2r, tg.r2l,
+                             tg.klass, tg.toll, tg.speed_lr, tg.speed_rl, along,
+                             [f for f, _t in bans], [t for _f, t in bans])
+
+    def _native_run(self):
+        """Run the native search, handing over the cells and tiles it asks
+        for, until it finishes; True if it found a path."""
+        while True:
+            st = self.native.run()
+            if st != 2:
+                return st == 0
+            for lay, a, b in self.native.need():
+                layer = LAYERS[lay]
+                if a == -1:
+                    self._native_tile(self.tile(layer, b))
+                else:
+                    ids = self.tiles_at(layer, (a * CELL, b * CELL))
+                    self.native.set_cell(lay, a, b, ids)
+
+    def _native_begin(self, variant, opts, src, dst, radii=None, limit_m=float("inf"), max_expanded=400000):
+        mode = {"shortest": 1, "economic": 2}.get(opts.get("mode", "fastest"), 0)
+        self.native.begin(variant, mode, opts.get("avoid_motorways"), opts.get("avoid_ferries"),
+                          opts.get("avoid_tolls"), [radii[l] if radii else float("inf") for l in LAYERS],
+                          src, dst, limit_m, max_expanded, BLOCK_PENALTY, sorted(self.blocked_keys),
+                          self.avoid_rects)
 
     # detailed geometry -------------------------------------------------------
     def refine(self, route, opts=None):
@@ -468,61 +472,6 @@ class Router:
                         steps.append(st)
                 legs.append(Leg(steps, leg.src, leg.dst))
             return Route(legs, self) if changed else route
-
-    def _mp0_path(self, a, b, opts, limit_m, max_expanded=40000):
-        """mp0 steps from junction key `a` to `b`, searched inside the
-        ellipse with foci a, b and major axis `limit_m`; None if not found."""
-        if a == b:
-            return []
-        mode = opts.get("mode", "fastest")
-        heap, best, prev = [(0.0, 0, 0.0, a)], {a: 0.0}, {}
-        counter, expanded, settled = 0, 0, set()
-        while heap:
-            f, _, gcost, u = heapq.heappop(heap)
-            if u == b:
-                break
-            if u in settled or gcost > best.get(u, float("inf")):
-                continue
-            settled.add(u)
-            expanded += 1
-            if expanded > max_expanded:
-                return None
-            pin = prev.get(u)
-            seen = set()
-            for tg, i in self.edges_at("mp0", u):
-                if not self._usable(tg, i, opts):
-                    continue
-                fwd = tg.a[i] == u
-                if not (tg.l2r[i] if fwd else tg.r2l[i]):
-                    continue
-                v = tg.b[i] if fwd else tg.a[i]
-                if v == u or key_dist_m(v, a) + key_dist_m(v, b) > limit_m:
-                    continue
-                blocked = ((u in self.blocked_keys and v in self.blocked_keys)
-                           or (self.avoid_rects and (self._in_avoided(u) or self._in_avoided(v))))
-                sig = (v, round(tg.length[i]))
-                if sig in seen:
-                    continue
-                seen.add(sig)
-                if pin is not None and pin[1] is tg and (pin[2], i) in tg.bans:
-                    continue
-                c = gcost + self._cost(tg.length[i], self.speed_kmh(tg, i, fwd), mode) * \
-                    (BLOCK_PENALTY if blocked else 1.0)
-                if c < best.get(v, float("inf")):
-                    best[v] = c
-                    prev[v] = (u, tg, i, fwd)
-                    counter += 1
-                    heapq.heappush(heap, (c + self._h(v, b, mode), counter, c, v))
-        if b not in prev:
-            return None
-        steps, k = [], b
-        while k != a:
-            u, tg, i, fwd = prev[k]
-            steps.append(Step(tg, i, fwd, tg.points(i, fwd), tg.length[i]))
-            k = u
-        steps.reverse()
-        return steps
-
 
 class Step:
     """One driven segment (or part of one)."""
