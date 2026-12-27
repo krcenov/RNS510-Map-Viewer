@@ -2,6 +2,8 @@
 #include "rns510core.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -409,6 +411,309 @@ int64_t rc_prd_fill(const uint8_t* data, int64_t size, int64_t header, uint32_t*
                     int64_t cap) {
     return std::min(prd_walk(data, size, header, ids, lo, hi, cap), cap);
 }
+
+int64_t rc_kd_tile_boxes(const uint8_t* nodes, int64_t kd_cnt, int32_t min_long, int32_t min_lat, int32_t max_long,
+                         int32_t max_lat, int64_t num_tiles, double* lon_min, double* lon_max, double* lat_min,
+                         double* lat_max) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (int64_t t = 0; t < num_tiles; ++t) lon_min[t] = lon_max[t] = lat_min[t] = lat_max[t] = nan;
+    if (kd_cnt <= 0) return 0;
+    struct Item { int64_t idx; int64_t box[4]; };   // box: min_long, min_lat, max_long, max_lat
+    std::vector<Item> stack;
+    std::vector<uint8_t> visited(static_cast<size_t>(kd_cnt), 0);
+    stack.push_back({0, {min_long, min_lat, max_long, max_lat}});
+    int64_t found = 0;
+    auto put = [&](int64_t tile, const int64_t* b) {
+        if (tile < 0 || tile >= num_tiles) return;
+        if (std::isnan(lon_min[tile])) ++found;
+        lon_min[tile] = b[0] / 100000.0;
+        lat_min[tile] = b[1] / 100000.0;
+        lon_max[tile] = b[2] / 100000.0;
+        lat_max[tile] = b[3] / 100000.0;
+    };
+    while (!stack.empty()) {
+        Item it = stack.back();
+        stack.pop_back();
+        if (it.idx < 0 || it.idx >= kd_cnt || visited[static_cast<size_t>(it.idx)]) continue;
+        visited[static_cast<size_t>(it.idx)] = 1;
+        const uint8_t* n = nodes + it.idx * 13;
+        int32_t edge = static_cast<int32_t>(rd_u32(n));
+        int32_t lo_index = static_cast<int32_t>(rd_u32(n + 4));
+        int32_t hi_index = static_cast<int32_t>(rd_u32(n + 8));
+        uint8_t info = n[12];
+        int axis = info & 1;
+        Item lo{lo_index, {it.box[0], it.box[1], it.box[2], it.box[3]}};
+        Item hi{hi_index, {it.box[0], it.box[1], it.box[2], it.box[3]}};
+        lo.box[axis + 2] = edge;
+        hi.box[axis] = static_cast<int64_t>(edge) + 1;
+        if ((info >> 3) & 1) put(lo_index, lo.box);
+        else if (!(((info >> 2) & 1) || ((info >> 1) & 1))) stack.push_back(lo);
+        if ((info >> 7) & 1) put(hi_index, hi.box);
+        else if (!(((info >> 6) & 1) || ((info >> 5) & 1))) stack.push_back(hi);
+    }
+    return found;
+}
+
+}  // extern "C"
+
+struct rc_parcel {
+    std::vector<int64_t> a[14];
+};
+
+namespace {
+inline int64_t u16(const uint8_t* b, int64_t p) { return int64_t(b[p]) | (int64_t(b[p + 1]) << 8); }
+inline int64_t i16(const uint8_t* b, int64_t p) { int64_t v = u16(b, p); return v >= 32768 ? v - 65536 : v; }
+inline int64_t i32(const uint8_t* b, int64_t p) {
+    int64_t v = u16(b, p) | (u16(b, p + 2) << 16);
+    return v >= 2147483648LL ? v - 4294967296LL : v;
+}
+
+// parcel_reader.decode_positions(); false where the reference would raise.
+bool positions(const uint8_t* b, int64_t blen, int64_t off, int64_t size, int64_t count,
+               std::vector<int64_t>& lon_out, std::vector<int64_t>& lat_out) {
+    lon_out.assign(static_cast<size_t>(count), 0);
+    lat_out.assign(static_cast<size_t>(count), 0);
+    int64_t end = off + size, pos = off, n_out = 0;
+    while (pos + 10 <= end && n_out < count) {
+        if (pos < 0 || pos + 10 > blen) return false;
+        int64_t n = u16(b, pos);
+        if (pos + 10 + 4 * n > end || pos + 10 + 4 * n > blen) return false;
+        int64_t lon = i32(b, pos + 2), lat = i32(b, pos + 6);
+        pos += 10;
+        if (n_out + 1 + n > count) return false;
+        lon_out[n_out] = lon;
+        lat_out[n_out] = lat;
+        ++n_out;
+        for (int64_t k = 0; k < n; ++k) {
+            lon += i16(b, pos);
+            lat += i16(b, pos + 2);
+            pos += 4;
+            lon_out[n_out] = lon;
+            lat_out[n_out] = lat;
+            ++n_out;
+        }
+    }
+    return n_out == count;
+}
+}  // namespace
+
+extern "C" {
+
+rc_parcel* rc_parcel_decode(const uint8_t* b, int64_t blen, int64_t pos_off, int64_t pos_size, int64_t pos_cnt,
+                            int64_t exc_off, int64_t exc_size, int64_t exc_cnt, int64_t seg_off, int64_t seg_size,
+                            int64_t seg_cnt, int64_t nodes_off, int64_t nodes_size, int64_t shp_off,
+                            int64_t shp_cnt) {
+    if (pos_cnt < 0 || exc_cnt < 0 || seg_cnt < 0 || shp_cnt < 0) return nullptr;
+    std::vector<int64_t> p_lon, p_lat, e_lon, e_lat;
+    if (!positions(b, blen, pos_off, pos_size, pos_cnt, p_lon, p_lat)) return nullptr;
+    if (!positions(b, blen, exc_off, exc_size, exc_cnt, e_lon, e_lat)) return nullptr;
+
+    auto* out = new rc_parcel();
+    auto fail = [&]() -> rc_parcel* { delete out; return nullptr; };
+    auto& seginfo = out->a[0];
+    auto& left = out->a[1];
+    auto& right = out->a[2];
+    auto& marker = out->a[6];
+    const size_t S = static_cast<size_t>(seg_cnt);
+    seginfo.assign(S, 0); left.assign(S, 0); right.assign(S, 0); marker.assign(S, 0);
+    std::vector<int64_t> restr_l(S, 0), restr_r(S, 0);
+
+    // segments
+    int64_t end = seg_off + seg_size, pos = seg_off;
+    if (pos < 0) return fail();
+    for (int64_t s = 0; s < seg_cnt; ++s) {
+        if (pos >= end || pos >= blen) return fail();
+        int64_t b0 = b[pos++];
+        int64_t ext = (b0 >> 3) & 3, idx = b0 >> 5;
+        for (int64_t k = 0; k < ext; ++k) {
+            if (pos >= blen) return fail();
+            idx |= int64_t(b[pos]) << (3 + 8 * k);
+            ++pos;
+        }
+        if (b0 & 4) {
+            if (pos + 2 > end || pos + 2 > blen) return fail();
+            restr_l[s] = b[pos];
+            restr_r[s] = b[pos + 1];
+            pos += 2;
+        }
+        int64_t lft = 0, rgt = 0;
+        if (b0 & 1) {
+            if (pos + 2 > blen) return fail();
+            lft = u16(b, pos);
+            pos += 2;
+        }
+        if (b0 & 2) {
+            if (pos + 2 > blen) return fail();
+            rgt = u16(b, pos);
+            pos += 2;
+        }
+        if (pos + 4 > end || pos + 4 > blen) return fail();
+        pos += 3;
+        if (b[pos] != 0) return fail();
+        ++pos;
+        seginfo[s] = idx;
+        marker[s] = b0 & 3;
+        left[s] = lft;
+        right[s] = rgt;
+    }
+    if (pos > end) return fail();
+    if (pos < end && shp_cnt) return fail();
+
+    // nodes
+    end = nodes_off + nodes_size;
+    pos = nodes_off;
+    if (pos < 0 || nodes_size < 0) return fail();
+    int64_t max_nodes = nodes_size / 10 + 2;
+    auto& ns_start = out->a[10];
+    auto& ns_count = out->a[11];
+    auto& slot_seg = out->a[12];
+    auto& slot_side = out->a[13];
+    ns_start.assign(static_cast<size_t>(max_nodes), -1);
+    ns_count.assign(static_cast<size_t>(max_nodes), 0);
+    slot_seg.reserve(static_cast<size_t>(nodes_size / 2 + 1));
+    slot_side.reserve(static_cast<size_t>(nodes_size / 2 + 1));
+    int64_t node_id = 0;
+    while (pos < end) {
+        if (pos >= blen) return fail();
+        int64_t info0 = b[pos], count = info0 & 0x0F, hands, base, nslots, step, delta;
+        if (count > 4) {
+            if (pos + 20 > end || pos + 20 > blen) return fail();
+            hands = b[pos + 1];
+            base = pos + 4;
+            nslots = std::min<int64_t>(count, 8);
+            step = 20;
+            delta = 2;
+        } else {
+            if (pos + 10 > end || pos + 10 > blen) return fail();
+            hands = info0 >> 4;
+            base = pos + 2;
+            nslots = count;
+            step = 10;
+            delta = 1;
+        }
+        if (node_id >= max_nodes) return fail();
+        ns_start[node_id] = static_cast<int64_t>(slot_seg.size());
+        ns_count[node_id] = nslots;
+        for (int64_t i = 0; i < nslots; ++i) {
+            int64_t sidx = u16(b, base + 2 * i) & 0x0FFF;
+            if (sidx >= seg_cnt) return fail();
+            int64_t side = (hands >> i) & 1;
+            if (side) right[sidx] = node_id;
+            else left[sidx] = node_id;
+            slot_seg.push_back(sidx);
+            slot_side.push_back(side);
+        }
+        node_id += delta;
+        pos += step;
+    }
+    if (pos != end) return fail();
+
+    // simple turn bans
+    auto& ban_from = out->a[7];
+    auto& ban_to = out->a[8];
+    auto& ban_side = out->a[9];
+    for (int64_t s = 0; s < seg_cnt; ++s) {
+        for (int64_t side = 0; side < 2; ++side) {
+            int64_t mask = side == 0 ? restr_l[s] : restr_r[s];
+            if (mask && !((marker[s] >> side) & 1)) {
+                int64_t node = side == 0 ? left[s] : right[s];
+                if (node < max_nodes && ns_start[node] >= 0) {
+                    for (int64_t j = 0; j < ns_count[node]; ++j) {
+                        if ((mask >> j) & 1) {
+                            ban_from.push_back(slot_seg[ns_start[node] + j]);
+                            ban_to.push_back(s);
+                            ban_side.push_back(side);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // shapes: every bound checked
+    std::vector<int64_t> sh_a(static_cast<size_t>(shp_cnt), 0), sh_b(static_cast<size_t>(shp_cnt), 0);
+    if (shp_cnt) {
+        if (shp_off < 0 || shp_off + 2 * (shp_cnt + 1) > blen) return fail();
+        if (u16(b, shp_off) != 2 * (shp_cnt + 1)) return fail();
+        for (int64_t i = 0; i < shp_cnt; ++i) {
+            int64_t a = u16(b, shp_off + 2 * i) & 0xFFFE;
+            int64_t z = u16(b, shp_off + 2 * i + 2) & 0xFFFE;
+            if (z < a || (z - a) % 4) return fail();
+            if (shp_off + z > blen) return fail();
+            sh_a[i] = a;
+            sh_b[i] = z;
+        }
+    }
+
+    // polylines
+    auto& starts = out->a[3];
+    starts.assign(S + 1, 0);
+    int64_t total = 0;
+    for (int64_t s = 0; s < seg_cnt; ++s) {
+        starts[s] = total;
+        total += 2;
+        if (s < shp_cnt) total += (sh_b[s] - sh_a[s]) / 4;
+    }
+    starts[S] = total;
+    auto& pt_lon = out->a[4];
+    auto& pt_lat = out->a[5];
+    pt_lon.assign(static_cast<size_t>(total), 0);
+    pt_lat.assign(static_cast<size_t>(total), 0);
+    for (int64_t s = 0; s < seg_cnt; ++s) {
+        int64_t q = starts[s], li = left[s], lon, lat;
+        if (marker[s] & 1) {
+            if (li >= exc_cnt) return fail();
+            lon = e_lon[li];
+            lat = e_lat[li];
+        } else {
+            if (li >= pos_cnt) return fail();
+            lon = p_lon[li];
+            lat = p_lat[li];
+        }
+        pt_lon[q] = lon;
+        pt_lat[q] = lat;
+        ++q;
+        if (s < shp_cnt) {
+            for (int64_t p = shp_off + sh_a[s], stop = shp_off + sh_b[s]; p < stop; p += 4) {
+                lon += i16(b, p);
+                lat += i16(b, p + 2);
+                pt_lon[q] = lon;
+                pt_lat[q] = lat;
+                ++q;
+            }
+        }
+        int64_t ri = right[s];
+        if (marker[s] & 2) {
+            if (ri >= exc_cnt) return fail();
+            pt_lon[q] = e_lon[ri];
+            pt_lat[q] = e_lat[ri];
+        } else {
+            if (ri >= pos_cnt) return fail();
+            pt_lon[q] = p_lon[ri];
+            pt_lat[q] = p_lat[ri];
+        }
+    }
+    return out;
+}
+
+const int64_t* rc_parcel_array(const rc_parcel* p, int32_t which, int64_t* len) {
+    if (which < 0 || which >= 14) { *len = 0; return nullptr; }
+    *len = static_cast<int64_t>(p->a[which].size());
+    return p->a[which].data();
+}
+
+int64_t rc_parcel_pack(const rc_parcel* p, int64_t* sizes, int64_t* out) {
+    int64_t total = 0;
+    for (int k = 0; k < 14; ++k) {
+        const auto& v = p->a[k];
+        if (sizes) sizes[k] = static_cast<int64_t>(v.size());
+        if (out && !v.empty()) std::memcpy(out + total, v.data(), v.size() * sizeof(int64_t));
+        total += static_cast<int64_t>(v.size());
+    }
+    return total;
+}
+
+void rc_parcel_free(rc_parcel* p) { delete p; }
 
 int64_t rc_parse_ints(const char* text, int64_t size, char sep, int64_t missing, int64_t* out, int64_t cap) {
     int64_t n = 0;

@@ -70,6 +70,12 @@ _sig("rc_next_chars", _I64, _P, _I64, _I64, _I64, _P, _I64)
 _sig("rc_il_entries", _P, _P, _I64)
 _sig("rc_prd_count", _I64, _P, _I64, _I64)
 _sig("rc_prd_fill", _I64, _P, _I64, _I64, _P, _P, _P, _I64)
+_sig("rc_kd_tile_boxes", _I64, _P, _I64, _I32, _I32, _I32, _I32, _I64, _P, _P, _P, _P)
+_sig("rc_parcel_decode", _P, _P, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _I64, _I64,
+     _I64, _I64)
+_sig("rc_parcel_array", _P, _P, _I32, ctypes.POINTER(_I64))
+_sig("rc_parcel_free", None, _P)
+_sig("rc_parcel_pack", _I64, _P, _P, _P)
 _sig("rc_parse_ints", _I64, _P, _I64, ctypes.c_char, _I64, _P, _I64)
 _sig("rc_parse_phones", _I64, _P, _I64, ctypes.c_char, _P, _I64)
 
@@ -208,6 +214,38 @@ def prd_ranges(data, header=94):
     ids, lo, hi = (np.empty(n, np.uint32) for _ in range(3))
     _lib.rc_prd_fill(p, len(buf), header, ids.ctypes.data, lo.ctypes.data, hi.ctypes.data, n)
     return ids, lo, hi
+
+
+def kd_tile_boxes(nodes, kd_cnt, root_box, num_tiles):
+    """Tile boxes from a MAP_COMPRESSED k-d tree (see rns510core.h):
+    (lon_min, lon_max, lat_min, lat_max) float64 arrays indexed by tile id,
+    NaN where a tile has no box."""
+    buf = nodes if isinstance(nodes, bytes) else bytes(nodes)
+    out = [np.empty(num_tiles, np.float64) for _ in range(4)]
+    _lib.rc_kd_tile_boxes(_ptr(buf), kd_cnt, *[int(v) for v in root_box], num_tiles,
+                          *[a.ctypes.data for a in out])
+    return tuple(out)
+
+
+def parcel_decode(b, pos_off, pos_size, pos_cnt, exc_off, exc_size, exc_cnt, seg_off, seg_size, seg_cnt,
+                  nodes_off, nodes_size, shp_off, shp_cnt):
+    """One parcel's road segments (see rns510core.h rc_parcel_decode): the
+    14 int64 arrays (seginfo, left, right, starts, lon, lat, marker,
+    ban_from, ban_to, ban_side, ns_start, ns_count, slot_seg, slot_side), or
+    None when the parcel needs the reference decoder. `b`: the parcel bytes."""
+    buf = b if isinstance(b, bytes) else bytes(b)
+    h = _lib.rc_parcel_decode(_ptr(buf), len(buf), pos_off, pos_size, pos_cnt, exc_off, exc_size, exc_cnt,
+                              seg_off, seg_size, seg_cnt, nodes_off, nodes_size, shp_off, shp_cnt)
+    if not h:
+        return None
+    try:
+        sizes = np.empty(14, np.int64)
+        total = _lib.rc_parcel_pack(h, sizes.ctypes.data, None)
+        flat = np.empty(max(total, 1), np.int64)
+        _lib.rc_parcel_pack(h, None, flat.ctypes.data)
+    finally:
+        _lib.rc_parcel_free(h)
+    return tuple(np.split(flat[:total], np.cumsum(sizes)[:-1]))
 
 
 def _fields(text):

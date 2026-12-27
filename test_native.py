@@ -24,6 +24,7 @@ import city_reader as cty  # noqa: E402
 import road_naming as rdn  # noqa: E402
 import poi_db_reader as poidb  # noqa: E402
 import flat_compressed_reader as fcr  # noqa: E402
+import map_compressed_reader as mcr  # noqa: E402
 
 DB = os.path.join(HERE, "BASE", "Maps", "CD_8555", "db")
 POI_DB = os.path.join(HERE, "BASE", "Maps", "CD_8555", "EDB", "POI", "POI.DB3")
@@ -112,6 +113,20 @@ def check_house_numbers():
         % (t_dec, len(ids), t_walk))
 
 
+def check_tile_boxes():
+    """Every tile's box from the layers' k-d trees (walked natively)."""
+    import numpy as np
+    for name, n, box100, lon_min_sum in (("eeuz.mg4", 6110, (9.18095, 9.26132, 45.47443, 45.61933), 181478.452),
+                                         ("eeuz.mp0", 194705, (6.17547, 6.20862, 46.41648, 46.45699), 5367148.693)):
+        path = os.path.join(DB, name)
+        directory = mcr.read_directory(path)
+        boxes, t = timed(lambda: mcr.kd_tile_boxes(path, directory))
+        assert directory["num_tiles"] == n and int((~np.isnan(boxes[0])).sum()) == n, name
+        assert all(abs(float(a[100]) - v) < 1e-9 for a, v in zip(boxes, box100)), name
+        assert abs(float(np.nansum(boxes[0])) - lon_min_sum) < 1e-3, name
+    log("tile boxes: every mg4 / mp0 tile has its k-d tree box (mp0's 194,705 in %.3f s) -- OK" % t)
+
+
 def check_pois():
     if not os.path.exists(POI_DB):
         log("POIs: SKIPPED (no extracted POI.DB3)")
@@ -139,6 +154,7 @@ def main(argv=None):
     check_cities()
     check_road_search()
     check_house_numbers()
+    check_tile_boxes()
     check_pois()
     log("ALL NATIVE CORE TESTS PASSED")
 

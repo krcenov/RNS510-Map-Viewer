@@ -10,9 +10,9 @@ can be proven to work without clicking through a UI:
   - projection / viewport-bbox math (project_point, compute_visible_bbox,
     bbox_contains, pad_bbox)
   - zoom-dependent city importance thresholds (city_min_area_for_scale)
-  - extracting the MAP_COMPRESSED layers + eeu.cty, building each fast
-    layer's geo-index and the in-memory road-name (RdCache) and city
-    (CtyCache) caches
+  - opening the MAP_COMPRESSED layers + eeu.cty, indexing each fast
+    layer's tiles (directory + k-d tree boxes) and the in-memory road-name
+    (RdCache) and city (CtyCache) caches
   - unified road+city search (MapData.search_combined)
   - dynamic area loading (MapData.ensure_area_loaded): initial load, a
     simulated pan to a DIFFERENT area (new tiles decoded, old tiles stay
@@ -24,14 +24,14 @@ can be proven to work without clicking through a UI:
   - the actual App widget tree constructing without error, with NO layer
     dropdown/choice exposed anywhere in the UI
   - multi-layer pooling (README §10 "v4 -> v5"/"v5 -> v6"): mg1 wired up in
-    LAYER_ISO_PATHS; opening an ISO does NOT block on mp0's slow geo-index
-    build; MapData.available_layers() returns just the four fast layers
+    LAYER_ISO_PATHS; opening an ISO does NOT wait for mp0's index (built in the
+    background); MapData.available_layers() returns just the four fast layers
     before mp0 is ready and all five after; ensure_area_loaded() pools
     tiles/points from a scale-dependent CUMULATIVE set of layers for the
     same real bbox (verified to be an exact flat sum of each pooled layer's
     own decode output, not a combinatorial blow-up); and mp0's points get
     folded in ADDITIVELY (not a full layer swap) the moment its background
-    geo-index finishes AND the current scale is high enough to want it
+    index finishes AND the current scale is high enough to want it
   - cumulative scale-stacking (README §10 "v5 -> v6", this session):
     layers_for_scale() returns exactly ["mg4"] at the lowest scale and
     grows monotonically/additively (never swaps a layer out) as scale
@@ -539,24 +539,24 @@ def main(shared=None):
 
     for layer in viewer.FAST_LAYERS:
         d = data.directories[layer]
-        gi = data.geo_indexes[layer]
-        log("%s: %d tiles, geo_index resolved %d/%d" % (layer, d["num_tiles"], len(gi), d["num_tiles"]))
+        boxes = data._bbox_arrays[layer]
+        log("%s: %d tiles, %d with a k-d tree box" % (layer, d["num_tiles"], len(boxes[0])))
         assert d["num_tiles"] > 0
-        assert len(gi) > 0.9 * d["num_tiles"], "%s geo-index coverage looks too low" % layer
+        assert len(boxes[0]) == d["num_tiles"], "%s: every tile has a k-d tree box on this disc" % layer
 
     # mg1 specifically -- previously a real gap (missing from LAYER_ISO_PATHS
     # entirely). Confirm it's now wired up and actually resolves real tiles,
     # not just present in the dict.
     assert "mg1" in viewer.LAYER_ISO_PATHS and viewer.LAYER_ISO_PATHS["mg1"] == "/DB/EEUZ.MG1"
     assert data.directories["mg1"]["num_tiles"] > 50_000, "mg1 tile count looks too small for the real disc"
-    log("mg1 wired up and geo-indexed: %d tiles, %d resolved" % (
-        data.directories["mg1"]["num_tiles"], len(data.geo_indexes["mg1"])))
+    log("mg1 wired up and indexed: %d tiles, %d boxes" % (
+        data.directories["mg1"]["num_tiles"], len(data._bbox_arrays["mg1"][0])))
 
     # mp0 must NOT be touched by load() -- that's what keeps "Open Map ISO"
     # fast; it's built separately below via load_heavy_layer(), timed on its
     # own to show it really is the slow part being kept out of the critical
     # path, not merely assumed to be.
-    assert "mp0" not in data.directories, "load() must not eagerly build the slow mp0 geo-index"
+    assert "mp0" not in data.directories, "load() must not index mp0 (load_heavy_layer() does, in the background)"
     assert data.mp0_ready is False and data.mp0_building is False
     assert dt_open < 60.0, "opening the ISO took too long -- mp0 may have leaked into the fast path"
     log("Confirmed: mp0 untouched by load() -- 'Open Map ISO' does not block on it")
@@ -567,7 +567,7 @@ def main(shared=None):
         data.rd_cache.record_count, data.cty_cache.record_count))
 
     # --- 2b. available_layers(): always the four fast layers before mp0's
-    #         background geo-index finishes -- no more scale-dependent
+    #         background index finishes -- no more scale-dependent
     #         single-layer choice at all (README §10 "v4 -> v5") ----------
     assert data.available_layers() == viewer.FAST_LAYERS, \
         "before mp0 is ready, available_layers() must be exactly the four fast layers"
@@ -783,11 +783,10 @@ def main(shared=None):
     ok = data.load_heavy_layer(progress=log)
     dt_mp0 = time.time() - t0
     assert ok and data.mp0_ready and not data.mp0_building
-    log("load_heavy_layer() (mp0 extraction + geo-index) finished in %.1fs (vs %.1fs for all 4 fast layers + rd/cty caches)" % (
-        dt_mp0, dt_open))
-    # No "mp0 is slower than the fast path" timing assert: with warm disk
-    # caches (geo_index_cache/) mp0 now loads in about a second. That mp0
-    # stays OUT of the fast path is checked structurally instead, by the
+    log("load_heavy_layer() (mp0 directory + k-d tree boxes, no cache) finished in %.1fs (vs %.1fs for all 4 "
+        "fast layers + rd/cty caches)" % (dt_mp0, dt_open))
+    assert len(data._bbox_arrays["mp0"][0]) == data.directories["mp0"]["num_tiles"] == 194705
+    # That mp0 stays OUT of the fast path is checked structurally, by the
     # available_layers() asserts on either side of this call.
 
     assert data.available_layers() == viewer.FAST_LAYERS + ["mp0"], \

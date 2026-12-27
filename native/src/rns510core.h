@@ -73,6 +73,35 @@ RC_API int64_t rc_prd_count(const uint8_t* data, int64_t size, int64_t header);
 RC_API int64_t rc_prd_fill(const uint8_t* data, int64_t size, int64_t header, uint32_t* ids,
                            uint32_t* lo, uint32_t* hi, int64_t cap);
 
+// --- map tiles (MAP_COMPRESSED k-d tree) ------------------------------------------
+// The tile boxes from a layer's k-d tree: `nodes` = kd_cnt records of 13
+// bytes (i32 edge, i32 lo index, i32 hi index, u8 flags: bit0 cut axis,
+// bit1/2/3 lo subtree/empty/leaf, bit5/6/7 hi subtree/empty/leaf), root box
+// in 1e-5 degrees. Writes each leaf tile's box (degrees) to lon_min[tile] ...
+// (tiles without a box stay NaN); returns how many tiles got one.
+RC_API int64_t rc_kd_tile_boxes(const uint8_t* nodes, int64_t kd_cnt, int32_t min_long, int32_t min_lat,
+                                int32_t max_long, int32_t max_lat, int64_t num_tiles, double* lon_min,
+                                double* lon_max, double* lat_min, double* lat_max);
+
+// --- parcels (a decompressed map tile) ------------------------------------------
+// The road segments of one parcel (parcel_reader.parse_parcel() +
+// build_polylines(), simple turn bans, node slots): section offsets / sizes /
+// counts from the parcel header. NULL when the parcel needs the reference
+// decoder (anything it would reject). Arrays (int64) by index:
+//  0 seginfo, 1 left, 2 right, 3 starts (segments + 1), 4 lon, 5 lat (1e-5
+//  degrees), 6 marker, 7 ban_from, 8 ban_to, 9 ban_side, 10 ns_start,
+//  11 ns_count, 12 slot_seg, 13 slot_side.
+typedef struct rc_parcel rc_parcel;
+RC_API rc_parcel* rc_parcel_decode(const uint8_t* b, int64_t blen, int64_t pos_off, int64_t pos_size,
+                                   int64_t pos_cnt, int64_t exc_off, int64_t exc_size, int64_t exc_cnt,
+                                   int64_t seg_off, int64_t seg_size, int64_t seg_cnt, int64_t nodes_off,
+                                   int64_t nodes_size, int64_t shp_off, int64_t shp_cnt);
+RC_API const int64_t* rc_parcel_array(const rc_parcel* p, int32_t which, int64_t* len);
+// All 14 arrays back to back into `out` (sizes[k] = length of array k);
+// returns the total. Call with out NULL to get the sizes and total only.
+RC_API int64_t rc_parcel_pack(const rc_parcel* p, int64_t* sizes, int64_t* out);
+RC_API void rc_parcel_free(rc_parcel* p);
+
 // --- text columns (sqlite group_concat) ----------------------------------------
 // Fields of `text` split at `sep`: integers (empty -> `missing`); returns the
 // number of fields (at most cap written).

@@ -14,6 +14,7 @@ import collections.abc
 import io
 import json
 import functools
+import gc
 import itertools
 import math
 import os
@@ -61,7 +62,15 @@ import rns510_fwmenus as fwm
 class BackgroundTask:
     """Runs `fn` on a worker thread, forwarding progress strings and the
     final (result, error) back to the Tk main thread via a queue that the
-    caller polls with `root.after`."""
+    caller polls with `root.after`.
+
+    While any task runs, automatic garbage collection is paused and the
+    last task to finish collects on the main thread: a collection started
+    on a worker thread could free Tk objects (variables of closed screens),
+    which only the main thread may touch."""
+
+    _running = 0
+    _gc_was_enabled = True
 
     def __init__(self, root, fn, on_progress, on_done):
         self.root = root
@@ -79,8 +88,19 @@ class BackgroundTask:
         self._thread = threading.Thread(target=worker, daemon=True)
 
     def start(self):
+        if BackgroundTask._running == 0:
+            BackgroundTask._gc_was_enabled = gc.isenabled()
+            gc.disable()
+        BackgroundTask._running += 1
         self._thread.start()
         self._poll()
+
+    @staticmethod
+    def _finished():
+        BackgroundTask._running -= 1
+        if BackgroundTask._running == 0 and BackgroundTask._gc_was_enabled:
+            gc.enable()
+            gc.collect()
 
     def _poll(self):
         try:
@@ -88,11 +108,12 @@ class BackgroundTask:
                 kind, payload = self.q.get_nowait()
                 if kind == "progress":
                     self.on_progress(payload)
-                elif kind == "done":
-                    self.on_done(payload, None)
-                    return
-                elif kind == "error":
-                    self.on_done(None, payload)
+                elif kind in ("done", "error"):
+                    self._finished()
+                    if kind == "done":
+                        self.on_done(payload, None)
+                    else:
+                        self.on_done(None, payload)
                     return
         except queue.Empty:
             pass
@@ -102,9 +123,8 @@ class BackgroundTask:
 APP_TITLE = "RNS510 Map Viewer (read-only)"
 
 # Last-opened-ISO persistence (this session): a tiny JSON file next to the
-# script itself, same "beside __file__" convention MapData already uses for
-# geo_index_cache_dir above -- no user-wide config dir, no registry, just a
-# plain file this app owns. Only ever holds {"last_iso_path": "..."}; never
+# script itself -- no user-wide config dir, no registry, just a plain file
+# this app owns. Only ever holds {"last_iso_path": "..."}; never
 # grows, so no need for anything heavier than json.load/json.dump.
 VIEWER_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "viewer_config.json")
 
@@ -295,29 +315,20 @@ POI_ISO_PATH = "/EDB/POI/POI.DB3"
 # maximum zoom-out only the coarsest layer (mg4) is included, and finer
 # FAST_LAYERS are progressively ADDED (never swapped out) as the user zooms
 # in, with mp0 added last once both the scale is high enough and its
-# background geo-index has finished -- see layers_for_scale() below and
+# background index has finished -- see layers_for_scale() below and
 # MapData.ensure_area_loaded()/App._maybe_reload_viewport().
 # ---------------------------------------------------------------------------
 
-# "Fast" layers: cheap enough to extract + geo-index synchronously while the
-# user waits for "Open Map ISO" to finish. Measured directly against the
-# reference disc this session (build_geo_index() wall-clock time):
-#   mg4:  6,110 tiles  -- ~0.3-0.6s
-#   mg3: 16,503 tiles  -- ~1s
-#   mg2: 34,209 tiles  -- ~2s
-#   mg1: 63,996 tiles  -- ~4s
-# ~7-8s combined -- comparable to the rd_cache/cty_cache build that already
-# happens at open time, so building all four eagerly barely adds to
-# perceived startup time. All four are ALWAYS included in the render pool
+# "Fast" layers: indexed (tile directory + k-d tree boxes,
+# MapData._build_layer_index()) while "Open Map ISO" runs -- about half a
+# second for all four on the reference disc (mg4 6,110 tiles, mg3 16,503,
+# mg2 34,209, mg1 63,996). All four are in the render pool
 # (MapData.available_layers()) the instant the ISO finishes loading.
 FAST_LAYERS = ["mg4", "mg3", "mg2", "mg1"]  # coarsest -> finest
 
-# The densest/most detailed layer (2.14GB, 194,705 tiles). Its
-# build_geo_index() alone measured 34-55s on the reference disc this
-# session -- far too slow to block "Open Map ISO" on. App.on_open_iso()
-# kicks off MapData.load_heavy_layer() in its OWN background BackgroundTask
-# right after the fast layers are ready, so it finishes in parallel with
-# the user's first search/pan/zoom. MapData.available_layers() folds "mp0"
+# The densest/most detailed layer (2.14GB, 194,705 tiles), indexed by
+# MapData.load_heavy_layer() in its OWN background BackgroundTask right
+# after the fast layers are ready (about half a second). MapData.available_layers() folds "mp0"
 # into the render pool the moment MapData.mp0_ready flips True -- until
 # then, the pool is just the four fast layers (not an error, not a block --
 # see App._start_heavy_layer_load).
@@ -334,7 +345,7 @@ SCALE_LAYER_THRESHOLDS = [
     (15000.0, 4),    # neighborhood view: + mg1 (all FAST_LAYERS)
 ]
 # scale >= this ("street level"): also stack in mp0, once its background
-# geo-index has finished -- see layers_for_scale().
+# index has finished -- see layers_for_scale().
 MP0_MIN_SCALE = SCALE_LAYER_THRESHOLDS[-1][0]
 
 
@@ -349,9 +360,9 @@ def layers_for_scale(scale, available):
     entry on top of the ones already included. HEAVY_LAYER ("mp0") is
     appended last, and only once BOTH the scale has reached street level
     (`scale >= MP0_MIN_SCALE`) AND it's actually present in `available`
-    (i.e. its background geo-index has finished -- see
+    (i.e. its background index has finished -- see
     MapData.load_heavy_layer()/mp0_ready) -- this never blocks on mp0 or
-    requests a layer that hasn't been geo-indexed yet. `available` is
+    requests a layer that hasn't been indexed yet. `available` is
     expected to be MapData.available_layers()'s own return value."""
     n = len(FAST_LAYERS)
     for max_scale, count in SCALE_LAYER_THRESHOLDS:
@@ -1699,8 +1710,8 @@ class SearchHit:
 
 def _feature_keep_indices(features, anchor):
     """Given a decode_features() list and an optional tile anchor (as
-    stored in MapData.geo_indexes[layer][tile_id] -- a
-    map_compressed_reader.build_geo_index() entry, `(lon, lat, method)`),
+    a map_compressed_reader.build_geo_index() entry, `(lon, lat, method)`;
+    the viewer itself no longer builds that index and passes None),
     return the indices (in order) of features that pass
     MapData.decode_tile()'s own drift-plausibility filter
     (MAX_FEATURE_DRIFT_DEG) -- factored out (README §10 "v9 -> v10") so
@@ -1843,7 +1854,7 @@ class MapData:
     extents directly inside the source ISO (NO extraction -- see load()'s
     own docstring), extracts eeu.rd/eeu.il (via rns510_core.MapProject) +
     eeu.cty to local temp files (unchanged, read by other modules), builds
-    each fast layer's geo-index (README §10) plus in-memory road-name and
+    each fast layer's tile index (directory + k-d tree boxes) plus in-memory road-name and
     city caches, and answers "what should be
     visible for this viewport" queries -- pooling points from every
     AVAILABLE layer (see available_layers() below) that isn't excluded by
@@ -1863,14 +1874,6 @@ class MapData:
         self._owns_workdir = workdir is None
         self.workdir = workdir or tempfile.mkdtemp(prefix="rns510_viewer_")
         os.makedirs(self.workdir, exist_ok=True)
-        # PERSISTENT (not self.workdir -- that's a fresh tempdir every run)
-        # disk cache for the slow, decode-every-tile geo/bbox indexes --
-        # see mcr.build_geo_index_cached()/build_bbox_index_cached()'s own
-        # docstrings. Lives next to this script, survives across runs, so
-        # re-opening the SAME disc never re-pays the real 34-55s/layer
-        # decode cost (this module's own docstring) after the first time.
-        self.geo_index_cache_dir = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "geo_index_cache")
         self.cty_path = None         # rns510_iso.IsoFileRef, set by load() -- no extraction (README §4)
         self.si_path = None          # rns510_iso.IsoFileRef, set by load() -- no extraction
         self.abc_path = None         # rns510_iso.IsoFileRef to eeu.abc, set by load()
@@ -1889,14 +1892,12 @@ class MapData:
 
         self.layer_paths = {}       # {layer: rns510_iso.IsoFileRef into the ISO -- no extraction, see load()}
         self.directories = {}       # {layer: mcr.read_directory() result}
-        self.geo_indexes = {}       # {layer: {tile_id: (lon, lat, method)}}
-        self._geo_arrays = {}       # {layer: (tile_ids_np, lons_np, lats_np)}
-        self.bbox_indexes = {}      # {layer: {tile_id: (lon_min,lon_max,lat_min,lat_max)}} -- README S8 item 3
-        self._bbox_arrays = {}      # {layer: (tile_ids_np, lon_min_np, lon_max_np, lat_min_np, lat_max_np)}
-        self.native_hints = {}      # {layer: {tile_id: (coord_degrees, axis)}} -- mcr.scan_native_geo_hints(), README S8 item 1
-        self._hint_arrays = {}      # {layer: (lon_tile_ids_np, lon_coords_np, lat_tile_ids_np, lat_coords_np)} -- split by axis (see scan_native_geo_hints()'s axis-tag update), so tile_ids_in_bbox() can test each hint against only its own correct range
+        # {layer: (tile_ids_np, lon_min_np, lon_max_np, lat_min_np, lat_max_np)}: every
+        # tile's box from the layer's own k-d tree (mcr.kd_tile_boxes()), built
+        # on every load -- no disk cache.
+        self._bbox_arrays = {}
 
-        self.mp0_ready = False      # True once HEAVY_LAYER's geo-index is built
+        self.mp0_ready = False      # True once HEAVY_LAYER's tile boxes are built
         self.mp0_building = False   # True while load_heavy_layer() is running
 
         # Real POI display (README §10 "v19 -> v20") -- loaded lazily in
@@ -2106,9 +2107,9 @@ class MapData:
 
     def available_layers(self):
         """The list of tile layers currently ELIGIBLE to be queried/
-        rendered -- always FAST_LAYERS (mg4/mg3/mg2/mg1, eagerly geo-indexed
+        rendered -- always FAST_LAYERS (mg4/mg3/mg2/mg1, eagerly indexed
         on "Open Map ISO"), plus HEAVY_LAYER ("mp0") once its background
-        geo-index build has finished (see load_heavy_layer()/mp0_ready).
+        index has been built (see load_heavy_layer()/mp0_ready).
         **As of "v16 -> v17"**, this (intersected with `allowed_layers`,
         the checked boxes) is now DIRECTLY the set ensure_area_loaded()
         pools -- there is no more scale-dependent `layers_for_scale()`
@@ -2121,98 +2122,38 @@ class MapData:
             layers.append(HEAVY_LAYER)
         return layers
 
-    def _build_layer_geo_index(self, layer):
-        gi = mcr.build_geo_index_cached(self.layer_paths[layer], self.geo_index_cache_dir)
-        self.geo_indexes[layer] = gi
-        ids = list(gi.keys())
-        self._geo_arrays[layer] = (
-            np.array(ids, dtype=np.int64),
-            np.array([gi[t][0] for t in ids], dtype=np.float64),
-            np.array([gi[t][1] for t in ids], dtype=np.float64),
-        )
+    def _build_layer_index(self, layer):
+        """Read `layer`'s tile directory and its tiles' boxes from the
+        layer's own k-d tree (mcr.kd_tile_boxes(), the tree walked in the
+        native core: well under a second even for mp0's 194,705 tiles).
+        Every tile has a box on every layer of the reference disc."""
+        directory = mcr.read_directory(self.layer_paths[layer])
+        self.directories[layer] = directory
+        boxes = mcr.kd_tile_boxes(self.layer_paths[layer], directory)
+        if boxes is None:
+            raise RuntimeError("%s: no k-d tree found" % layer)
+        lon_min, lon_max, lat_min, lat_max = boxes
+        has = ~np.isnan(lon_min)
+        ids = np.nonzero(has)[0].astype(np.int64)
+        self._bbox_arrays[layer] = (ids, lon_min[has], lon_max[has], lat_min[has], lat_max[has])
 
-    def _build_layer_bbox_index(self, layer):
-        """README §8 item 3 "true tile bounding boxes" -- builds this
-        layer's real per-tile bbox index for tile_ids_in_bbox()'s fast
-        overlap test below.
-
-        **As of the k-d tree edge-scale resolution** (wiki MAP_COMPRESSED-
-        Container-Format.md -- the earlier "proven hard wall" conclusion
-        turned out to be a 4-byte reader offset bug, found via eeu.mod's
-        own schema, not a real limit), this tries mcr.
-        build_kdtree_bbox_index() FIRST: a single O(kd_cnt) structural
-        traversal of the file's own real k-d tree, no tile decompression
-        at all (~0.2s on `mg4`, FULL coverage -- 6,110/6,110 tiles vs.
-        content-scanning's 5,935/6,110 -- and MORE accurate, since these
-        are the tree's actual stored partition boundaries, not a content
-        proxy; see build_kdtree_bbox_index()'s own docstring for the
-        validation numbers). Falls back to the original content-decode
-        approach (mcr.build_bbox_index_cached(), median neighbor-tile gap
-        8-24m at full-layer scale) when the k-d tree can't be parsed for
-        this layer (e.g. `eeuz.fea`, which doesn't use this table format
-        at all) or comes back empty."""
-        bi = mcr.build_kdtree_bbox_index_cached(self.layer_paths[layer], self.geo_index_cache_dir)
-        if not bi:
-            bi = mcr.build_bbox_index_cached(self.layer_paths[layer], self.geo_index_cache_dir)
-        self.bbox_indexes[layer] = bi
-        ids = list(bi.keys())
-        self._bbox_arrays[layer] = (
-            np.array(ids, dtype=np.int64),
-            np.array([bi[t][0] for t in ids], dtype=np.float64),
-            np.array([bi[t][1] for t in ids], dtype=np.float64),
-            np.array([bi[t][2] for t in ids], dtype=np.float64),
-            np.array([bi[t][3] for t in ids], dtype=np.float64),
-        )
-
-    def _build_layer_native_hints(self, layer):
-        """README §8 item 1 "Continental's own geo-index prefix region" --
-        builds this layer's native geo-index hints (mcr.
-        scan_native_geo_hints(), README §8 item 1's later update):
-        real per-tile coordinate values read DIRECTLY from the pre-table
-        region with NO tile decompression at all, ~20-100x faster than
-        _build_layer_geo_index()/_build_layer_bbox_index() (measured
-        0.15-1.46s for the 4 FAST_LAYERS combined on the reference disc,
-        vs tens of seconds for the geo-index alone). Cheap enough to run
-        SYNCHRONOUSLY inside load() for FAST_LAYERS (unlike the bbox
-        index, deliberately NOT deferred to its own background task) --
-        see load()'s own call site. **Honestly scoped, per that
-        function's own docstring**: each hint is ONE bound (lon_max or
-        lat_max -- the axis tag resolves WHICH one, see scan_native_
-        geo_hints()'s own later update, but still not a full bbox),
-        validated at only ~45% exact-match coverage against real tile
-        bboxes, and not individually guaranteed for any single tile.
-        **NOT currently used as a live viewport filter** -- tile_ids_
-        in_bbox() tried wiring this in as a 3rd union test TWICE now
-        (once axis-ambiguous, once axis-precise after scan_native_
-        geo_hints()'s own axis-tag update) and measured a real 4.5x-12.5x
-        pooled-tile-count inflation BOTH times -- see that function's own
-        docstring for the full story (a single-axis hint structurally
-        can't constrain the orthogonal axis, so fixing the axis ambiguity
-        alone was never going to fix the inflation). Kept here, split
-        into separate lon-tagged/lat-tagged arrays, purely so this real,
-        validated per-tile data is available for a future, genuinely
-        different use (e.g. combined with a second, independent signal)
-        without needing to re-scan -- not dead weight, but also not
-        wired into any live filtering path today.
-
-        Details: wiki Map Viewer Tool."""
-        hints = mcr.scan_native_geo_hints_cached(self.layer_paths[layer], self.geo_index_cache_dir)
-        self.native_hints[layer] = hints
-        lon_ids = [t for t, (x, axis) in hints.items() if axis == "lon"]
-        lat_ids = [t for t, (x, axis) in hints.items() if axis == "lat"]
-        self._hint_arrays[layer] = (
-            np.array(lon_ids, dtype=np.int64),
-            np.array([hints[t][0] for t in lon_ids], dtype=np.float64),
-            np.array(lat_ids, dtype=np.int64),
-            np.array([hints[t][0] for t in lat_ids], dtype=np.float64),
-        )
+    def tile_box(self, layer, tile_id):
+        """(lon_min, lon_max, lat_min, lat_max) of one tile, or None."""
+        arrays = self._bbox_arrays.get(layer)
+        if not arrays:
+            return None
+        ids = arrays[0]
+        k = int(np.searchsorted(ids, tile_id))
+        if k >= len(ids) or ids[k] != tile_id:
+            return None
+        return tuple(float(a[k]) for a in arrays[1:])
 
     def load(self, progress=None):
         """Resolve every FAST_LAYERS tile layer's byte extent directly
         inside the ISO (NO extraction to a temp file -- see
         rns510_iso.IsoFileRef/open_file_ref() and map_compressed_reader's
         `_open()`, README §10/§4 "direct-from-ISO reading"), build each
-        fast layer's geo-index, extract eeu.cty (still a real extraction
+        fast layer's tile index (directory + k-d tree boxes), extract eeu.cty (still a real extraction
         -- see below), and load the road-name (eeu.rd/eeu.il, via
         rns510_core.MapProject) and city (eeu.cty) in-memory caches.
         Deliberately does NOT touch HEAVY_LAYER ("mp0") -- see
@@ -2262,19 +2203,11 @@ class MapData:
 
         for layer in FAST_LAYERS:
             if progress:
-                progress("Locating tiles in %s..." % layer)
-            self.directories[layer] = mcr.read_directory_cached(self.layer_paths[layer], self.geo_index_cache_dir)
+                progress("Indexing %s tiles..." % layer)
+            self._build_layer_index(layer)
             if progress:
-                progress("Building geo-index for %d %s tiles..." % (
-                    self.directories[layer]["num_tiles"], layer))
-            self._build_layer_geo_index(layer)
-            if progress:
-                progress("%s geo-index ready: %d/%d tiles resolved." % (
-                    layer, len(self.geo_indexes[layer]), self.directories[layer]["num_tiles"]))
-            self._build_layer_native_hints(layer)
-            if progress:
-                progress("%s native geo-hints: %d/%d tiles." % (
-                    layer, len(self.native_hints[layer]), self.directories[layer]["num_tiles"]))
+                progress("%s: %d tiles, %d with a box." % (
+                    layer, self.directories[layer]["num_tiles"], len(self._bbox_arrays[layer][0])))
 
         if progress:
             progress("Loading road name-search index (eeu.rd / eeu.il)...")
@@ -2306,30 +2239,11 @@ class MapData:
         self._ensure_route_code_index()
 
     def load_heavy_layer(self, progress=None):
-        """Geo-index HEAVY_LAYER ("mp0") -- the slow part (README §3.6/§10:
-        build_geo_index() alone measured 34-55s on the reference disc's
-        2.14GB/194,705-tile mp0). No longer an EXTRACTION step (see
-        load()'s own docstring, "direct-from-ISO reading") -- resolving
-        mp0's byte extent is near-instant regardless of its 2.14GB size,
-        since it's just one pycdlib directory-record lookup, not a copy;
-        `_build_layer_geo_index()`'s own tile-by-tile decompression is
-        genuinely the slow part, unchanged by this. Meant to be run in
-        its OWN BackgroundTask, kicked off right after load() returns
-        (see App.on_open_iso/_start_heavy_layer_load), so it finishes in
-        parallel with the user's first search/pan/zoom instead of blocking
-        "Open Map ISO". Sets mp0_ready=True on success; until then,
-        available_layers() simply omits "mp0" from the pool -- once it
-        flips True, mp0's tiles are folded ADDITIVELY into the same view
-        on the next reload (see App._maybe_reload_viewport). ALSO builds
-        mp0's own bbox index (README §8 item 3) and native geo-hints
-        (README §8 item 1) as tail steps, AFTER mp0_ready is already True
-        -- see tile_ids_in_bbox()'s docstring for how the bbox index
-        arrives transparently once ready, and for why the native hints
-        are no longer consumed by that method at all (a real regression,
-        found and reverted in a later session: briefly making mp0_ready
-        wait on the hint scan instead of geo_index was tried and also
-        reverted, for the same reason -- see this method's own inline
-        comment at the `mp0_ready = True` line for the full history)."""
+        """Index HEAVY_LAYER ("mp0", 194,705 street-level tiles): its tile
+        directory and k-d tree boxes, well under a second. Kept separate
+        from load() and run in its own BackgroundTask (App.on_open_iso),
+        so "Open Map ISO" never waits on mp0; available_layers() folds
+        "mp0" into the pool once mp0_ready is True."""
         self.mp0_building = True
         try:
             layer = HEAVY_LAYER
@@ -2341,71 +2255,16 @@ class MapData:
                 self.layer_paths[layer] = riso.open_file_ref(iso, iso_layer_path, self.iso_path)
             finally:
                 iso.close()
-
             if progress:
-                progress("Locating tiles in %s..." % layer)
-            self.directories[layer] = mcr.read_directory_cached(self.layer_paths[layer], self.geo_index_cache_dir)
-            if progress:
-                progress(
-                    "Building geo-index for %d street-level tiles "
-                    "(this can take up to a minute)..." % self.directories[layer]["num_tiles"])
-            self._build_layer_geo_index(layer)
-            if progress:
-                progress("Street-level geo-index ready: %d/%d tiles resolved." % (
-                    len(self.geo_indexes[layer]), self.directories[layer]["num_tiles"]))
-            # mp0_ready flips True HERE, deliberately BEFORE the bbox index
-            # build below -- mp0 must stay exactly as fast to become usable ...
-            # (Details: wiki Map Viewer Tool.)
+                progress("Indexing street-level tiles...")
+            self._build_layer_index(layer)
             self.mp0_ready = True
-            # scan_native_geo_hints() itself is unchanged and still built
-            # here -- a real, validated capability (research/
-            # map_compressed_reader.py, README §8 item 1) worth having
-            # available in self.native_hints for possible future use, even
-            # though tile_ids_in_bbox() no longer consumes it. Cheap
-            # (~4.35s on the full file) and no longer gates anything.
             if progress:
-                progress(
-                    "Scanning native geo-hints for %d street-level tiles..." %
-                    self.directories[layer]["num_tiles"])
-            self._build_layer_native_hints(layer)
-            if progress:
-                progress("Street-level native geo-hints: %d/%d tiles." % (
-                    len(self.native_hints[layer]), self.directories[layer]["num_tiles"]))
-            if progress:
-                progress(
-                    "Building street-level bbox index (this can take several "
-                    "minutes -- mp0 is already usable in the meantime)...")
-            self._build_layer_bbox_index(layer)
-            if progress:
-                progress("Street-level bbox index ready: %d/%d tiles." % (
-                    len(self.bbox_indexes[layer]), self.directories[layer]["num_tiles"]))
+                progress("Street-level tiles ready: %d, %d with a box." % (
+                    self.directories[layer]["num_tiles"], len(self._bbox_arrays[layer][0])))
             return True
         finally:
             self.mp0_building = False
-
-    def load_bbox_indexes(self, progress=None):
-        """Build FAST_LAYERS' bbox indexes (README §8 item 3, "true tile
-        bounding boxes") -- mp0's own is built separately, as a tail step
-        of load_heavy_layer() (see its docstring for why). Meant to run
-        in its OWN BackgroundTask, kicked off right after `load()`
-        returns (see App.on_open_iso/_start_bbox_index_load), same
-        deferred pattern as load_heavy_layer()/load_poi_data() so it
-        never blocks "Open Map ISO" -- measured at roughly the same cost
-        as FAST_LAYERS' own geo-index build (a few seconds to tens of
-        seconds combined, `mg1` being the largest). `tile_ids_in_bbox()`
-        picks up each layer's bbox index automatically the moment this
-        populates `self.bbox_indexes[layer]` -- no readiness flag to
-        check, unlike mp0_ready/poi_ready (a missing/incomplete bbox
-        index just means that layer's viewport query falls back to the
-        original anchor-only test, never an error)."""
-        for layer in FAST_LAYERS:
-            if progress:
-                progress("Building %s bbox index..." % layer)
-            self._build_layer_bbox_index(layer)
-            if progress:
-                progress("%s bbox index ready: %d/%d tiles." % (
-                    layer, len(self.bbox_indexes[layer]), self.directories[layer]["num_tiles"]))
-        return True
 
     def load_poi_data(self, progress=None):
         """Locate `EDB/POI/POI.DB3` (~1.1GB) inside the ISO and decode
@@ -2572,22 +2431,11 @@ class MapData:
     # ------------------------------------------------------------- tiles
 
     def tile_ids_in_bbox(self, layer, lon_min, lon_max, lat_min, lat_max):
-        """tile_ids in the given layer that could plausibly have content
-        visible in the given viewport bbox -- the UNION of two tests,
-        each vectorized with numpy over this layer's whole index:
+        """tile_ids in the given layer whose k-d tree box overlaps the
+        given viewport bbox (vectorized with numpy over the layer's boxes).
 
         Details: wiki Map Viewer Tool."""
         result_ids = set()
-
-        geo_arrays = self._geo_arrays.get(layer)
-        if geo_arrays:
-            tile_ids, lons, lats = geo_arrays
-            if len(tile_ids):
-                mask = (
-                    (lons >= lon_min) & (lons <= lon_max) &
-                    (lats >= lat_min) & (lats <= lat_max)
-                )
-                result_ids.update(int(t) for t in tile_ids[mask])
 
         bbox_arrays = self._bbox_arrays.get(layer)
         if bbox_arrays:
@@ -2811,7 +2659,7 @@ class MapData:
         tiles, cached), or None until mp0's directory and tile boxes are
         loaded. Used for TMC chain walking and junction names."""
         if self._tmc_graph is None:
-            bboxes = self.bbox_indexes.get(HEAVY_LAYER)
+            bboxes = self._bbox_arrays.get(HEAVY_LAYER)
             directory = self.directories.get(HEAVY_LAYER)
             path = self.layer_paths.get(HEAVY_LAYER)
             if not bboxes or not directory or path is None:
@@ -2991,9 +2839,7 @@ class MapData:
 
         if want_seg_predict and layer == "mg4":
             old_features = mcr.decode_features(raw, declen, trim_oscillation=self.trim_oscillation)
-            geo_index = self.geo_indexes.get(layer)
-            anchor = geo_index.get(tile_id) if geo_index else None
-            keep_idx = _feature_keep_indices(old_features, anchor)
+            keep_idx = _feature_keep_indices(old_features, None)
             self._predecode_caches[layer][tile_id] = (raw, declen, old_features, keep_idx)
             kept_old = [old_features[i] for i in keep_idx]
             self.seg_predict_caches[layer][tile_id] = [
@@ -3034,9 +2880,7 @@ class MapData:
                     f.seek(offset)
                     raw = zlib.decompress(f.read(complen))
                 features = mcr.decode_features(raw, declen, trim_oscillation=self.trim_oscillation)
-                geo_index = self.geo_indexes.get(layer)
-                anchor = geo_index.get(tile_id) if geo_index else None
-                keep_idx = _feature_keep_indices(features, anchor)
+                keep_idx = _feature_keep_indices(features, None)
                 self._predecode_caches[layer][tile_id] = (raw, declen, features, keep_idx)
             kept = [features[i] for i in keep_idx]
             result = [_predict_seg_divided(raw, declen, feat, features) for feat in kept]
@@ -3572,7 +3416,7 @@ class MapData:
         Details: wiki Map Viewer Tool."""
         # README §10 "v16 -> v17": no more layers_for_scale(scale, ...) gate
         # here -- the pooled set is purely `available_layers()` (what's
-        # actually geo-indexed/ready) restricted by `allowed_layers` (the
+        # actually indexed/ready) restricted by `allowed_layers` (the
         # checked boxes), independent of `scale`. `ALL_LAYERS`'s own
         # coarsest-to-finest order is used so the returned `layers` list
         # stays in a stable, predictable order for callers/tests.
@@ -5379,7 +5223,7 @@ class App:
         self._status_divider(status_bar)
 
         # Subtle, non-blocking indicator for the one-time background mp0
-        # ("street-level detail") geo-index build -- see
+        # ("street-level detail") index build -- see
         # App._start_heavy_layer_load(). Empty/invisible-in-effect (blank
         # text) the rest of the time; deliberately a separate label from
         # self.status_var so it never gets overwritten by ordinary
@@ -5402,13 +5246,6 @@ class App:
                  font=("Segoe UI", 8)).pack(side="left", padx=8)
         self._status_divider(status_bar)
 
-        # Same pattern, for the background per-layer bbox index build
-        # (README §8 item 3, "true tile bounding boxes") -- see
-        # App._start_bbox_index_load().
-        self.bbox_status_var = tk.StringVar()
-        tk.Label(status_bar, textvariable=self.bbox_status_var, bg=STATUS_BAR_BG, fg="#8b93a0",
-                 font=("Segoe UI", 8)).pack(side="left", padx=8)
-        self._status_divider(status_bar)
 
         # Distance/scale indicator (photo #3/#4's rightmost segment) --
         # this tool derives it from the current view scale, see
@@ -7274,18 +7111,17 @@ class App:
             _save_last_iso_path(result)
             self._refresh_last_iso_button()
             n_tiles = sum(self.data.directories[l]["num_tiles"] for l in FAST_LAYERS)
-            n_resolved = sum(len(self.data.geo_indexes[l]) for l in FAST_LAYERS)
+            n_resolved = sum(len(self.data._bbox_arrays[l][0]) for l in FAST_LAYERS)
             self.iso_label.config(text="Loaded: %s  [%d/%d overview-to-neighborhood tiles ready, %d cities]" % (
                 result, n_resolved, n_tiles, self.data.cty_cache.record_count))
             self._set_status("Ready -- jumping to Sofia...")
             self._set_controls_enabled(True)
             self._start_heavy_layer_load()
             self._start_poi_load()
-            self._start_bbox_index_load()
             # "As soon as everything needed loads, show the map in the
             # centre of Sofia" (user's explicit request): "everything
             # needed" is the fast layers + road/city caches above --
-            # mp0/POIs/the bbox index (just kicked off) are genuinely
+            # mp0/POIs (just kicked off) are genuinely
             # progressive background enhancements by this whole app's
             # existing design (the user can already search/pan/zoom while
             # those finish), not something a first view needs to wait on.
@@ -7475,36 +7311,9 @@ class App:
 
         BackgroundTask(self.root, do_load, self._set_status, done).start()
 
-    def _start_bbox_index_load(self):
-        """Kick off FAST_LAYERS' bbox-index build (README §8 item 3, "true
-        tile bounding boxes") in its OWN background BackgroundTask, same
-        deferred pattern as _start_poi_load()/_start_heavy_layer_load()
-        above -- the user can search/pan/zoom the whole time this runs
-        (typically tens of seconds, much cheaper than mp0's own bbox
-        index, which load_heavy_layer() builds separately as its own
-        tail step -- see that method's docstring). On success, re-checks
-        the current viewport so any tile tile_ids_in_bbox()'s new UNION
-        test newly qualifies gets folded in right away, with no user
-        action needed -- same reasoning as _start_heavy_layer_load()'s
-        own post-success refresh."""
-        self.bbox_status_var.set("Refining tile boundaries in the background...")
-
-        def do_load(progress):
-            return self.data.load_bbox_indexes(progress=progress)
-
-        def done(result, error):
-            if error:
-                self.bbox_status_var.set("Tile-boundary refinement unavailable (%s)." % error)
-                return
-            self.bbox_status_var.set("Tile boundaries refined.")
-            self.root.after(4000, lambda: self.bbox_status_var.set(""))
-            self._maybe_reload_viewport(force=True)
-
-        BackgroundTask(self.root, do_load, lambda msg: self.bbox_status_var.set(msg), done).start()
-
     def _start_heavy_layer_load(self):
         """Kick off HEAVY_LAYER ("mp0", street-level detail) extraction +
-        geo-index build in its OWN background BackgroundTask, separate from
+        index build in its OWN background BackgroundTask, separate from
         the busy/controls-disabling one "Open Map ISO" itself used -- the
         user can search/pan/zoom (using mg4-mg1) the whole time this runs.
         Shows a subtle status-bar note while it's in progress and clears it
@@ -7735,6 +7544,16 @@ class App:
         ys = -(lats - self.center_lat) * self.scale
         xs, ys = self._rotate(xs, ys)
         return w / 2 + xs, h / 2 + ys
+
+    def _poi_cell(self, lon, lat):
+        """The POI declutter cell (POI_ICON_CELL_PX square) of a point, on a
+        grid fixed to the MAP, not to the screen: while the map follows the
+        car and is rebuilt around each new position, a POI keeps its cell,
+        so the same icon wins it and icons do not jump between rebuilds.
+        (cos of the latitude rounded to 0.1 degree, so the grid does not
+        creep with the centre.)"""
+        k = math.cos(math.radians(round(self.center_lat, 1))) * self.scale / POI_ICON_CELL_PX
+        return int(math.floor(lon * k)), int(math.floor(-lat * self.scale / POI_ICON_CELL_PX))
 
     def _to_canvas_nopan(self, lon, lat):
         """Scalar counterpart to `_to_canvas_nopan_vec()`, for the low-
@@ -9051,8 +8870,9 @@ class App:
                 # anchor point into a POI_ICON_CELL_PX-sized cell and skip
                 # any POI whose cell is already taken -- keeps roughly one
                 # icon per icon-width of screen space, in `pois_for_bbox()`'s
-                # own return order (no particular priority weighting this
-                # session -- see "what remains open" below).
+                # own return order (POI.DB3's MapPriority is 255 for every
+                # partition, so there is nothing to rank by). The grid is
+                # fixed to the map (_poi_cell()), not to the screen.
                 occupied_cells = set()
                 poi_dot_key = _hex_to_rgb01(POI_DOT_COLOR) + (4.4,)
                 # Setup Map "Select map details": only the chosen categories
@@ -9063,7 +8883,7 @@ class App:
                     px, py = self._to_canvas_nopan(poi["lon"], poi["lat"])
                     if not (-10 <= px <= w + 10 and -10 <= py <= h + 10):
                         continue
-                    cell = (int(px // POI_ICON_CELL_PX), int(py // POI_ICON_CELL_PX))
+                    cell = self._poi_cell(poi["lon"], poi["lat"])
                     if cell in occupied_cells:
                         continue
                     occupied_cells.add(cell)
@@ -9100,7 +8920,7 @@ class App:
                     px, py = self._to_canvas_nopan(poi["lon"], poi["lat"])
                     if not (-10 <= px <= w + 10 and -10 <= py <= h + 10):
                         continue
-                    cell = (int(px // POI_ICON_CELL_PX), int(py // POI_ICON_CELL_PX))
+                    cell = self._poi_cell(poi["lon"], poi["lat"])
                     if cell in occupied_cells:
                         continue
                     occupied_cells.add(cell)
@@ -9708,7 +9528,7 @@ class App:
         `available_layers() ∩ allowed_layers` (README §10 "v16 -> v17": no
         longer also intersected with a scale-dependent set), it never
         eagerly loads a layer that isn't actually available yet (e.g.
-        re-checking mp0 before its own background geo-index build has
+        re-checking mp0 before its own background index build has
         finished still does not trigger mp0's own extraction/build or an
         mp0 tile fetch -- it just won't be in `available_layers()` yet)."""
         if self.data is None or self.center_lon is None:

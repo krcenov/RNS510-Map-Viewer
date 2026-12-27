@@ -13,6 +13,7 @@ The window is on screen so every step can be watched, and may be
 minimised: the checks read the viewer's state and the images it hands to
 OpenGL, never the screen. The window title names the check running.
 """
+import math
 import os
 import sys
 import tempfile
@@ -97,7 +98,6 @@ class Harness:
         data.set_trim_oscillation(False)       # the viewer's own default
         if not data.mp0_ready:
             data.load_heavy_layer()
-        data.load_bbox_indexes()
         if not data.poi_ready:
             data.load_poi_data()
         app.data = data
@@ -296,6 +296,45 @@ def check_poi_points(t):
     assert shown["category_name"].startswith("Entry Point"), shown
     log("POI points: Link Point / Entry Point labels read; an entry point shows %r (%s) -- OK"
         % (shown["name"], shown["category_name"]))
+
+
+def check_poi_steady(t):
+    """While the map follows the car it is rebuilt around each new position;
+    the POI icons away from the screen edge must stay the same (the
+    declutter grid is fixed to the map, not to the screen)."""
+    app = t.app
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    app.show_pois_var.set(True)
+    app.hmi.settings.pop("poi_categories", None)
+    app._redraw()
+    t.settle()
+    w, h = app.canvas.winfo_width(), app.canvas.winfo_height()
+
+    def shown():
+        return {p["poi_id"]: (p["lon"], p["lat"]) for p in app._rendered_pois}
+
+    def inside(lon, lat, margin):
+        x, y = app._to_canvas_nopan(lon, lat)
+        return margin <= x <= w - margin and margin <= y <= h - margin
+    before = {i: ll for i, ll in shown().items() if inside(*ll, 120)}
+    assert len(before) >= 10, "expected POI icons near Sofia's centre, got %d" % len(before)
+    lon0, lat0 = app.center_lon, app.center_lat
+    k = math.cos(math.radians(lat0)) * app.scale
+    lost = []
+    for dx, dy in ((17, 0), (0, 23), (-31, 11)):          # the car moved some pixels
+        app.center_lon, app.center_lat = lon0 + dx / k, lat0 - dy / app.scale
+        app._redraw()
+        t.settle()
+        now = shown()
+        # every icon still well inside the screen must still be there
+        lost.append(sum(1 for i, ll in before.items() if inside(*ll, 160) and i not in now))
+    app.center_lon, app.center_lat = lon0, lat0
+    app._redraw()
+    t.settle()
+    assert max(lost) == 0, (lost, len(before))
+    log("POI icons steady while the map moves: %d icons inside the screen, none lost after moves of "
+        "17 / 23 / 33 px -- OK" % len(before))
 
 
 def check_threshold_and_tmc(t):
@@ -2076,6 +2115,7 @@ def main(shared=None):
                   check_map_bar,
                   check_map_tap,
                   check_poi_points,
+                  check_poi_steady,
                   check_threshold_and_tmc,
                   check_map_gps,
                   check_preview_maps,

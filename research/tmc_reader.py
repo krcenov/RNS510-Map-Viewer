@@ -127,8 +127,9 @@ def location_decisions(loc):
 class RoadGraph:
     """eeuz.mp0 node graph for walking segment chains. `load_blob(tile)`
     returns a tile's decompressed parcel; `tile_bboxes` is {tile: (lon_min,
-    lon_max, lat_min, lat_max)} in degrees (used to find the neighbouring
-    tile when a chain crosses a tile border).
+    lon_max, lat_min, lat_max)} in degrees, or that as a tuple of arrays
+    (tile ids ascending, lon_min, lon_max, lat_min, lat_max) (used to find
+    the neighbouring tile when a chain crosses a tile border).
 
     Walking rule: leave the start segment by its right end when `side` is
     0, by its left end when 1. At a node with two arms continue on the other
@@ -143,9 +144,14 @@ class RoadGraph:
         self._load = load_blob
         self._cache = collections.OrderedDict()
         self._cache_size = cache_size
-        ids = sorted(tile_bboxes)
-        self._ids = np.array(ids, np.int64)
-        self._bb = np.array([tile_bboxes[i] for i in ids], float).reshape(-1, 4)
+        if isinstance(tile_bboxes, tuple):
+            # (tile ids ascending, lon_min, lon_max, lat_min, lat_max) arrays
+            self._ids = np.asarray(tile_bboxes[0], np.int64)
+            self._bb = np.stack([np.asarray(a, float) for a in tile_bboxes[1:]], axis=1).reshape(-1, 4)
+        else:
+            ids = sorted(tile_bboxes)
+            self._ids = np.array(ids, np.int64)
+            self._bb = np.array([tile_bboxes[i] for i in ids], float).reshape(-1, 4)
 
     def tiles_near(self, tile, margin=0.002):
         """Tile ids whose box overlaps tile `tile`'s box grown by `margin`

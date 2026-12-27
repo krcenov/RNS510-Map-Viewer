@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "src")
@@ -108,7 +109,20 @@ def build(quiet=False):
     os.makedirs(BIN, exist_ok=True)
     for root, _dirs, files in os.walk(BUILD):
         if LIB_NAME in files:
-            shutil.copy2(os.path.join(root, LIB_NAME), os.path.join(BIN, LIB_NAME))
+            target = os.path.join(BIN, LIB_NAME)
+            for old in os.listdir(BIN):          # earlier locked copies, now free
+                if old.startswith(LIB_NAME + ".old"):
+                    try:
+                        os.remove(os.path.join(BIN, old))
+                    except OSError:
+                        pass
+            try:
+                shutil.copy2(os.path.join(root, LIB_NAME), target)
+            except PermissionError:
+                # Windows: a running program has the old library loaded; it
+                # can be renamed (not overwritten) while in use.
+                os.replace(target, "%s.old%d" % (target, int(time.time())))
+                shutil.copy2(os.path.join(root, LIB_NAME), target)
             break
     else:
         raise RuntimeError("build finished but %s was not produced" % LIB_NAME)
