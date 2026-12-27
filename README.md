@@ -1,101 +1,97 @@
-# RNS510 Firmware & Map Reverse-Engineering / Editing Project
+# RNS510 Map Viewer
 
-Personal reverse-engineering project on a VW RNS-510 navigation head unit, covering both
-the application firmware and the navigation map database, working toward a tool that can
-open a map ISO, edit its content (roads, POIs), and produce a new ISO the unit will load.
+A viewer for the navigation map discs of the VW RNS-510 head unit. It reads the
+map disc image (ISO) directly and shows it the way the unit does: the roads, POIs,
+traffic messages and guidance on the map, with the head unit's own menus, texts,
+icons and colours read from its firmware at runtime. It is read-only: it never
+changes the map disc.
 
-**All research findings, file-format documentation, and firmware reverse-engineering
-live in the [project wiki](https://github.com/krcenov/RNS510-Map-Viewer/wiki)** — this
-README only covers what's needed to run the tools. Start at the wiki's
-[Home page](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Home) for the full index.
+**All research findings, file-format documentation and firmware reverse
+engineering live in the [project wiki](https://github.com/krcenov/RNS510-Map-Viewer/wiki)**;
+this README only covers what you need to run the viewer. Start at the wiki's
+[Home page](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Home).
 
-**Status at a glance:** editing/adding roads by name + coordinates is fully working and
-tested (road editor tool, below). Making a *newly added* road visible/routable on real
-hardware is not yet verified — see the wiki's
-[Road Editor Tool](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Road-Editor-Tool)
-page for the exact solid-vs-experimental breakdown before editing your own map.
-
----
-
-## The two source materials
-
-- **Firmware / software ISO**: a "SWL" (Software Loading) disc for the Continental/VDO
-  "CP2" RNS510 platform — the application/OS software, not map data. See the wiki's
-  [SWL Disc: Boot Chain and Build System](https://github.com/krcenov/RNS510-Map-Viewer/wiki/SWL-Disc-Boot-Chain-and-Build-System)
-  and [Firmware Reversing](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Firmware-Reversing)
-  pages.
-- **Map ISO**: `CD_8555.ISO` (~6.48GB) — a genuine official VW navigation map disc,
-  "EU East V17", Navteq database EEU (East Europe) 2019Q1, VW part number `1T0051859AR`.
-  This is what the editing tool works on. See the wiki's
-  [Home page](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Home) for the full,
-  file-by-file format breakdown.
-
-Maps and application software are separate products on this platform; the firmware ISO
-never contains map data, and vice versa.
+Editing maps (adding or changing roads, building a new disc image) is not part of
+this project; it will be a separate project.
 
 ---
 
-## Tools
+## What you need
 
-Run with the `py` launcher (plain `python`/`python3` may not be on `PATH`).
+- **A map disc image**, e.g. `CD_8555.ISO` (~6.5 GB): an official VW navigation map
+  disc, "EU East V17" (Navteq EEU 2019Q1, VW part number `1T0051859AR`). Open it with
+  *File → Open Map ISO…*, then press the power knob on the left of the bezel.
+- **The head unit's firmware**, for the menus: its HMI archive `A_HDD.FRG` (firmware
+  6276, also read from 1500), expected at
+  `BASE/Firmware/6276_MOD_C14/APPS/SILVER_1/RNSMIDEC/PROG/A_HDD.FRG`. Without it the
+  viewer cannot bring up the map.
+- Python 3 with `pycdlib`, `Pillow`, `numpy`, `PyOpenGL` and `pyopengltk`. Optional:
+  `numba` (faster tile loading). Everything else is the standard library (`tkinter`,
+  `sqlite3`, `zlib`).
 
-### Map Viewer — `py rns510_map_viewer.py`
+No firmware is included in this repository; `test_data/` holds only a few small
+map-tile samples for the tests (see Licence).
 
-Read-only visualization/debugging GUI: renders the real map disc directly (roads, POIs,
-Sirius TravelLink POIs, address search), built to validate the file-format findings
-documented in the wiki. See the wiki's
-[Map Viewer Tool](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Map-Viewer-Tool) page
-for the full feature list and version history.
+---
 
-### Road Editor — `py rns510_gui.py`
+## Running
 
-The actual editing tool: search/rename/move existing roads, add new ones, and save a new
-ISO the unit can load. See the wiki's
-[Road Editor Tool](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Road-Editor-Tool) page
-for exactly what's solid vs. experimental before trusting a real edit.
+    py rns510_map_viewer.py          # the map viewer
+    py rns510_firmware_viewer.py     # explores the firmware's embedded Java application
+    py run_all_tests.py              # every test suite, in one window
 
-### SD card deployment
-
-The RNS510 doesn't read a map ISO directly — a separate community tool, `maps-tool`,
-prepares an SD card + bootstrap DVD from an edited ISO. See the wiki's
-[ISO Container Handling](https://github.com/krcenov/RNS510-Map-Viewer/wiki/ISO-Container-Handling)
-page for the real-world procedure.
+Use the `py` launcher (plain `python` may not be on `PATH`). The wiki's
+[Map Viewer Tool](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Map-Viewer-Tool)
+page lists the viewer's features.
 
 ---
 
 ## Repo layout
 
-- `rns510_map_viewer.py` / `rns510_gui.py` — the two GUI tools above.
-- `rns510_core.py` — shared map-format read/write logic (no GUI code).
-- `rns510_iso.py` — ISO9660/UDF read/write helper shared by both tools.
-- `research/` — reusable, documented format-reader modules (one per file format), plus
-  `swl_5238_reader.py`, the firmware/SWL-disc research log.
-- `research/parcel_reader.py` — the **inside** of an `mp0`/`mg1`–`mg4` tile: the
-  326-byte parcel header, positions, variable-length segments, nodes
-  (connectivity), shapes and address lists, plus speed limits, turn
-  restrictions, signposts, traffic signs, lanes, z-levels and time restrictions.
-  See the wiki's [Parcel core sections](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Parcel-Core-Sections)
-  page; this corrects the "coordinate region is a polyline / search for a
-  topology table" model in the tile reader.
-- `research/parcel_fast.py` — optional Numba-compiled version of the same decode,
-  used by the viewer when `numba` is installed (~4x faster tile loading). It
-  falls back to `parcel_reader.py`, which stays the reference, for any parcel it
-  is unsure about.
-- `test_map_viewer.py` / `test_core.py` — non-GUI functional tests, run against the real
-  discs. `test_parcel_reader.py` is self-contained (embedded real tile) and also
-  accepts `--map` for a real disc.
-
-**Dependencies**: `pycdlib` (ISO9660/UDF), `Pillow` (label/icon images), `numpy`,
-`PyOpenGL` + `pyopengltk` (map rendering). Optional: `numba` (faster tile
-decoding; the viewer works without it). Everything else is Python stdlib
-(`tkinter`, `sqlite3`, `zlib`).
+- `rns510_map_viewer.py` — the map viewer (map data, drawing, the bezel, guidance).
+- `rns510_fwmenus.py` — the head unit's menus, drawn from its firmware.
+- `rns510_hmi.py` — the navigation state behind the menus (destinations, tours, settings).
+- `rns510_route.py` — route calculation and guidance.
+- `rns510_core.py` — the road name index (`eeu.rd` / `eeu.il`), read in place for search.
+- `rns510_iso.py` — reading files straight out of the ISO image.
+- `rns510_firmware_viewer.py` — a firmware explorer (the embedded Java classes).
+- `research/` — format readers, one per file format; `research/parcel_reader.py`
+  reads the road tiles (`mp0`, `mg1`–`mg4`) and `research/hmi_firmware.py` the
+  firmware's screens, texts, images and fonts. `research/parcel_fast.py` is an
+  optional Numba version of the tile decoding.
+- `test_map_viewer.py`, `test_fw_menus.py` — tests against the real map disc and
+  firmware; `test_parcel_reader.py` runs on small samples in `test_data/`.
+  `run_all_tests.py` runs all three in one window.
 
 ---
 
 ## Contributing / continuing this work
 
-This is a personal research project, not a packaged product — no installer, no
-guarantees. If you're picking up where this left off: read the wiki's
-[Home page](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Home) first, then
-`research/swl_5238_reader.py`'s own module docstring for the full firmware-side research
-narrative (the wiki summarizes and cross-links it, but doesn't reproduce every dead end).
+This is a personal research project, not a packaged product: no installer, no
+guarantees. If you're picking up where this left off, read the wiki's
+[Home page](https://github.com/krcenov/RNS510-Map-Viewer/wiki/Home) first.
+
+## Licence
+
+The code in this repository is licensed under the
+[PolyForm Noncommercial License 1.0.0](LICENSE): you may use, change and share it
+for any **noncommercial** purpose (personal study, research, hobby projects,
+education and the like). **Commercial use is not permitted** without a separate
+licence from the author.
+
+Anyone who passes on any part of this code must include the licence (or its URL)
+and this line from it:
+
+    Required Notice: Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Map Viewer, https://github.com/krcenov/RNS510-Map-Viewer
+
+If you build on this project or its findings, please credit it with a link to
+<https://github.com/krcenov/RNS510-Map-Viewer>.
+
+Earlier versions of this repository were published under GPL v3 and stay
+available under it. The first map-tile parcel decoder was contributed by
+[dmorsin](https://github.com/dmorsin) (pull request #1, under GPL v3); the
+current `research/parcel_reader.py` core is a rewrite.
+
+The licence covers the code and documentation written for this project only. The
+small map-tile samples in `test_data/` are taken from the map disc and are not
+covered by it; no firmware is included.

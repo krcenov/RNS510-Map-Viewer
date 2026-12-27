@@ -17,6 +17,7 @@ import functools
 import itertools
 import math
 import os
+import queue
 import shutil
 import sys
 import re
@@ -52,10 +53,50 @@ import flat_compressed_reader as fcr
 import iof_reader as iofr
 import poi_db_reader as poidb
 import swl_5238_reader as swlfw
-from rns510_gui import BackgroundTask
 import rns510_hmi as hmi
 import rns510_route as rroute
 import rns510_fwmenus as fwm
+
+class BackgroundTask:
+    """Runs `fn` on a worker thread, forwarding progress strings and the
+    final (result, error) back to the Tk main thread via a queue that the
+    caller polls with `root.after`."""
+
+    def __init__(self, root, fn, on_progress, on_done):
+        self.root = root
+        self.q = queue.Queue()
+        self.on_progress = on_progress
+        self.on_done = on_done
+
+        def worker():
+            try:
+                result = fn(progress=lambda msg: self.q.put(("progress", msg)))
+                self.q.put(("done", result))
+            except Exception as exc:  # noqa: BLE001 - surface any error to the UI
+                self.q.put(("error", exc))
+
+        self._thread = threading.Thread(target=worker, daemon=True)
+
+    def start(self):
+        self._thread.start()
+        self._poll()
+
+    def _poll(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                if kind == "progress":
+                    self.on_progress(payload)
+                elif kind == "done":
+                    self.on_done(payload, None)
+                    return
+                elif kind == "error":
+                    self.on_done(None, payload)
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll)
+
 
 APP_TITLE = "RNS510 Map Viewer (read-only)"
 
@@ -4503,6 +4544,22 @@ class MapGLFrame(OpenGLFrame):
             GL.glEnd()
             GL.glDisable(GL.GL_TEXTURE_2D)
 
+        # The own map (App._user_map_quad(), not in the firmware's menus):
+        # the calibrated picture, under the roads.
+        um = data.get("user_map")
+        if um is not None:
+            tex_id, pts = um
+            GL.glEnable(GL.GL_TEXTURE_2D)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, tex_id)
+            GL.glColor4f(1, 1, 1, 0.85)
+            GL.glBegin(GL.GL_QUADS)
+            for (tx, ty), (vx, vy) in zip(((0, 0), (1, 0), (1, 1), (0, 1)), pts):
+                GL.glTexCoord2f(tx, ty)
+                GL.glVertex2f(vx, vy)
+            GL.glEnd()
+            GL.glColor4f(1, 1, 1, 1)
+            GL.glDisable(GL.GL_TEXTURE_2D)
+
         GL.glEnableClientState(GL.GL_VERTEX_ARRAY)
         # Buckets draw in plain dict insertion order (Python 3.7+
         # guarantees it) -- App._redraw_process_chunk()'s highway
@@ -6573,6 +6630,7 @@ class App:
             avoid += self.traffic_events        # dynamic route: around the traffic
         router.set_blocks(set().union(*(b["keys"] for b in avoid)) if avoid else set(),
                           [p for b in avoid for p in b["points"]])
+        router.set_avoid_areas(self.hmi.avoided_areas)     # not in the firmware's menus
         self._route_busy = True
         t0 = time.time()
 
@@ -6790,13 +6848,14 @@ class App:
         router = self._get_router()
         if router is None:
             return False
-        saved = (router.blocked_keys, router.blocked_pts)
+        saved = (router.blocked_keys, router.blocked_pts, router.avoid_rects)
         router.set_blocks(set(), [])
+        router.avoid_rects = []
         try:
             r = router.route([a, b], {"mode": "shortest"})
             r = router.refine(r, {"mode": "shortest"}) if r is not None else None
         finally:
-            router.blocked_keys, router.blocked_pts = saved
+            router.blocked_keys, router.blocked_pts, router.avoid_rects = saved
         if r is None or r.length > 20000:
             return False
         keys, pts, road = r.stretch(0.0, r.length)
@@ -7422,6 +7481,46 @@ class App:
         else:
             self._set_status("Waiting for the firmware menus to load...")
             self.root.after(200, lambda: self._when_firmware(fn))
+
+    def user_map_transform(self):
+        """The active, calibrated own map (not in the firmware's menus):
+        (PIL image, pixel -> (lon, lat) function), or None."""
+        um = self.hmi.settings.get("user_map") or {}
+        p1, p2 = um.get("p1"), um.get("p2")
+        if not (um.get("active") and um.get("path") and p1 and p2):
+            return None
+        if p1["px"] == p2["px"] or p1["py"] == p2["py"]:
+            return None
+        img = getattr(self, "_user_map_img", None)
+        if img is None or getattr(self, "_user_map_path", None) != um["path"]:
+            try:
+                img = Image.open(um["path"]).convert("RGBA")
+            except Exception:
+                return None
+            self._user_map_img, self._user_map_path = img, um["path"]
+        ax = (p2["lon"] - p1["lon"]) / (p2["px"] - p1["px"])
+        ay = (p2["lat"] - p1["lat"]) / (p2["py"] - p1["py"])
+
+        def to_lonlat(px, py):
+            return p1["lon"] + (px - p1["px"]) * ax, p1["lat"] + (py - p1["py"]) * ay
+        return img, to_lonlat
+
+    def _user_map_quad(self):
+        """GL quad of the own map for the render data: (texture id, four
+        corner points in no-pan canvas space), or None. Needs a current GL
+        context (called from _redraw_finish)."""
+        tr = self.user_map_transform()
+        old = getattr(self, "_user_map_tex", None)
+        if tr is None:
+            return None
+        img, to_lonlat = tr
+        if old is None or old[0] != id(img):
+            if old is not None:
+                GL.glDeleteTextures([old[1]])
+            self._user_map_tex = old = (id(img), gl_texture_from_rgba_image(img))
+        corners = [to_lonlat(0, 0), to_lonlat(img.width, 0), to_lonlat(img.width, img.height),
+                   to_lonlat(0, img.height)]
+        return old[1], [self._to_canvas_nopan(lo, la) for lo, la in corners]
 
     def _start_poi_load(self):
         """Kick off POI.DB3 extraction + decode in its OWN background
@@ -9452,6 +9551,9 @@ class App:
         stretches = [b["points"] for b in self.blocks] + [b["points"] for b in self.hmi.permanent_blocks]
         if self.congestion_preview:
             stretches.append(self.congestion_preview)
+        # Avoided areas (not in the firmware's menus): their outline.
+        for lo0, la0, lo1, la1 in self.hmi.avoided_areas:
+            stretches.append([(lo0, la0), (lo1, la0), (lo1, la1), (lo0, la1), (lo0, la0)])
         if stretches:
             bk = min(w / 800.0, h / 480.0) if w > 1 and h > 1 else 1.0
             bkey = _hex_to_rgb01(BLOCKED_ROAD_COLOR) + (max(4, int(round(10 * bk))),)
@@ -9608,7 +9710,7 @@ class App:
 
         self.canvas.set_render_data({
             "lines": lines_arr, "dashed_lines": dashed_lines_arr, "dots": dots_arr, "icons": icons,
-            "area_tex": area_quad,
+            "area_tex": area_quad, "user_map": self._user_map_quad(),
             "label_tex": new_tex, "pan_x": self.pan_x, "pan_y": self.pan_y, "screen_space": screen_space,
             # The scale these buffers were projected at -- see
             # MapGLFrame.set_zoom_preview()'s own docstring. zoom_ratio

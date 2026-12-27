@@ -661,19 +661,41 @@ def parse_alf(data):
                 if i + 2 < len(tk) and tk[i + 2][0] == "B" and len(tk[i + 2][1]) >= 4:
                     tmpl = struct.unpack(">i", tk[i + 2][1][:4])[0]
                 val = tk[i + 3][1] if i + 3 < len(tk) and tk[i + 3][0] == "S" else None
-                icons = None
+                icons = target = None
                 for j in range(i + 4, min(i + 8, len(tk))):
-                    if tk[j][0] == "B" and len(tk[j][1]) == 23:
+                    if tk[j][0] == "B" and tk[j][1] is not None and len(tk[j][1]) == 23:
                         icons = struct.unpack(">xiii", tk[j][1][:13])
+                        # the layout the key switches to (Shift -> Free_Lower_Latin,
+                        # "$..% 0..9" -> SpecialChar_Free, ...), right after its icons
+                        if j + 1 < len(tk) and tk[j + 1][0] == "S" and tk[j + 1][1]:
+                            target = tk[j + 1][1]
                         break
-                    if tk[j][0] == "B" and len(tk[j][1]) >= 28:
+                    if tk[j][0] == "B" and tk[j][1] is not None and len(tk[j][1]) >= 28:
                         break
                 cur["keys"].append({"x": g[0], "y": g[1], "w": g[2], "h": g[3], "label": lab, "value": val,
-                                    "icons": icons,
+                                    "icons": icons, "target": target,
                                     "template": cur["templates"][tmpl] if 0 <= tmpl < len(cur["templates"]) else "",
                                     "sub": g[1] in SUB_KEY_ROWS})
         i += 1
-    return {k: v["keys"] for k, v in layouts.items()}
+    out = {k: v["keys"] for k, v in layouts.items()}
+    for keys in out.values():          # only names of real layouts are switch targets
+        for k in keys:
+            if k.get("target") not in out:
+                k["target"] = None
+    return out
+
+
+def _with_color(tree, rgba):
+    """A copy of `tree` whose texts are all drawn in `rgba` (ForceColor)."""
+    import copy
+    t = copy.deepcopy(tree)
+    stack = [t]
+    while stack:
+        n = stack.pop()
+        if n.get("cls") == "WLabel" or str(n.get("cls", "")).startswith("VWGUITextfield") or "Text" in n:
+            n["ForceColor"] = tuple(rgba)
+        stack.extend(n.get("children", []))
+    return t
 
 
 def _buttons(tree):
@@ -883,7 +905,9 @@ class HmiSkin:
             if not txt:
                 return
             f = self.font(node.get("FontNameIdx"), node.get("FontSizeIdx"))
-            fg = slot_color or self.color(node.get("Foreground")) or (232, 232, 232, 255)
+            # ForceColor: a colour set by the caller (the map viewer marks
+            # its own additions this way), over the skin's colours.
+            fg = node.get("ForceColor") or slot_color or self.color(node.get("Foreground")) or (232, 232, 232, 255)
             lines = txt.split("\n")
             asc, desc = f.getmetrics()
             lh = asc + desc
@@ -967,11 +991,16 @@ class HmiSkin:
                         if isinstance(t.get("Text"), str) and t["Text"].startswith("%"):
                             rt.setdefault(t.get("name"), row)
                         stack.extend(t.get("children", []))
+                rcolor = spec.get("colors", {}).get(r)
+                if rcolor:
+                    tpl = _with_color(tpl, rcolor)
                 rs = dict(states)
                 rstate = spec.get("states", {}).get(r)
                 if rstate:
                     for b in _buttons(tpl):
                         rs[b] = rstate
+                # per-button states of a row with several buttons
+                rs.update(spec.get("button_states", {}).get(r, {}))
                 sub, hs = self.render(tpl, rt, rs, hidden, None, img, (X + px + ax[k], Y + py + ay[k]), shown)
                 for h in hs:
                     hotspots.append(((node.get("name"), r), h[1], h[2], h[3], h[4], h[5], h[6]))

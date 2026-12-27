@@ -125,6 +125,7 @@ class HmiState:
         self.wp_mode = False       # waypoint navigation (NAV ..._WPMODE screens)
         self.wp_tours = []         # saved waypoint tours: {"name", "points": [{"lon", "lat"}]}
         self.permanent_blocks = []  # excluded street sections: {"name", "points", "keys"}
+        self.avoided_areas = []     # avoided areas (not in the firmware's menus): [lon0, lat0, lon1, lat1]
         self.settings = dict(self.DEFAULT_SETTINGS)
         self._load()
 
@@ -150,6 +151,7 @@ class HmiState:
         self.wp_mode = bool(h.get("wp_mode", False))
         self.wp_tours = list(h.get("wp_tours") or [])
         self.permanent_blocks = list(h.get("permanent_blocks") or [])
+        self.avoided_areas = [list(a) for a in (h.get("avoided_areas") or [])]
         self.settings.update(h.get("settings") or {})
 
     def save(self):
@@ -159,6 +161,7 @@ class HmiState:
                        "guidance": self.guidance, "tours": self.tours, "tour_name": self.tour_name,
                        "wp_mode": self.wp_mode, "wp_tours": self.wp_tours,
                        "permanent_blocks": self.permanent_blocks,
+                       "avoided_areas": self.avoided_areas,
                        "settings": self.settings}
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:

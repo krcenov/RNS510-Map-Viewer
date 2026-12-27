@@ -1063,7 +1063,7 @@ def check_traffic_and_more(t):
     app.hmi_close_all()
     br = fwm.blocked_routes(app)
     t.settle()
-    assert br.screen == "Menu_NAV_ROUTE_PERMANENT_MAIN"
+    assert br.tree["name"] == "Menu_NAV_ROUTE_PERMANENT_MAIN"
     app.hmi_close_all()
     # SD destinations from a folder of vCards
     folder = tempfile.mkdtemp()
@@ -1327,6 +1327,274 @@ def check_memory_poi_sd(t):
         "SD pictures (chooser, view 1/2, info, Start) and vCard import -- OK")
 
 
+def _red_pixels(img, box):
+    """Pixels close to the viewer's "not in firmware" red inside box."""
+    import numpy as np
+    a = np.asarray(img.convert("RGB").crop(box), dtype=np.int16)
+    r, g, b = fwm.UNREAL_COLOR[:3]
+    return int((np.abs(a - np.array([r, g, b])).max(axis=-1) < 60).sum())
+
+
+def check_not_in_firmware(t):
+    """Screens no menu on the unit opens, reached with red "button not in
+    firmware" buttons: avoided areas, off-road vehicle information, own map."""
+    import numpy as np
+    from PIL import Image
+    app = t.app
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+    lon, lat = SOFIA
+    # --- avoided areas: red buttons on Manage blocked routes
+    app.hmi.avoided_areas[:] = []
+    app.hmi_go_to_destination(hmi.HmiState.entry("AREA DEST", lon + 0.03, lat), ask=False)
+    app.wait_route()
+    r0 = app.route
+    br = fwm.blocked_routes(app)
+    t.settle()
+    lab = next(n for n in fwm._walk(br.tree) if n.get("name", "").startswith("Button_AA_1_") and n.get("cls") == "WLabel")
+    assert fwm.UNREAL_NOTE in lab["Text"] and lab["ForceColor"] == fwm.UNREAL_COLOR
+    assert _red_pixels(br.render_image(), (10, 315, 790, 395)) > 50, "the button text is drawn red"
+    assert _red_pixels(br.render_image(), (10, 75, 790, 155)) == 0, "the firmware's own buttons are not"
+    assert br.states["Button_AADel_1"] == "disabled"
+    mid = r0.point_at(r0.length / 2)[:2]
+    t.press(br, "Button_AA_1")
+    assert t.screens()[-1] == "Overlay_PO_NAV_ROUTE_AVOIDED_AREA_TOPLEFT_HINT", t.screens()
+    t.press(t.top(), "Button1_1")
+    assert t.screens()[-1] == "Menu_NAV_ROUTE_AVOIDED_AREA_TOPLEFT_MAP", t.screens()
+    app.hmi_show_on_map(mid[0] - 0.002, mid[1] + 0.0015)
+    t.settle()
+    t.press(t.top(), "OK_Button_1")
+    assert t.screens()[-1] == "Overlay_PO_NAV_ROUTE_AVOIDED_AREA_BOTTOMRIGHT_HINT", t.screens()
+    t.press(t.top(), "Button1_1")
+    app.hmi_show_on_map(mid[0] + 0.002, mid[1] - 0.0015)
+    t.settle()
+    t.press(t.top(), "OK_Button_1")
+    app.wait_route()
+    assert len(app.hmi.avoided_areas) == 1
+    a = app.hmi.avoided_areas[0]
+    assert a[0] < a[2] and a[1] < a[3] and abs((a[0] + a[2]) / 2 - mid[0]) < 0.001
+
+    def inside(route):
+        pts = np.asarray(route.points)
+        return int(((pts[:, 0] > a[0]) & (pts[:, 0] < a[2]) & (pts[:, 1] > a[1]) & (pts[:, 1] < a[3])).sum())
+    assert inside(r0) > 0 and inside(app.route) < inside(r0), (inside(r0), inside(app.route))
+    app.hmi_close_all()
+    br = fwm.blocked_routes(app)
+    t.settle()
+    assert br.states["Button_AADel_1"] == "normal"
+    t.press(br, "Button_AADel_1")
+    app.wait_route()
+    assert app.hmi.avoided_areas == []
+    app.hmi_stop_guidance()
+    app.hmi.destination = None
+    app.hmi_close_all()
+    # --- off-road vehicle information from Map options
+    app.hmi_car_centre()
+    t.settle()
+    mo = fwm.position_map_options(app)
+    t.settle()
+    lab = next(n for n in fwm._walk(mo.tree) if n.get("name", "").startswith("Button_Offroad_1_")
+               and n.get("cls") == "WLabel")
+    assert lab["ForceColor"] == fwm.UNREAL_COLOR and app.hmi_fw.text(232) in lab["Text"]
+    assert fwm.UNREAL_NOTE in lab["Text"]
+    assert _red_pixels(mo.render_image(), (400, 395, 790, 475)) > 50
+    t.press(mo, "Button_Offroad_1")
+    off = t.top()
+    assert off.screen == "Menu_MAP_OFFROADCARINFO"
+    quads = off.extra(800, 480)
+    assert quads and quads[0][0].getbbox(), "the canvas content is drawn"
+    assert _red_pixels(quads[0][0], (0, 0) + quads[0][0].size) > 20, "its 'the viewer's own' note is red"
+    app.hmi_close_all()
+    # --- own map: red Setup Map row, import, calibrate, activate, export
+    folder = tempfile.mkdtemp()
+    pic = Image.new("RGB", (400, 300), (250, 230, 120))
+    pic.save(os.path.join(folder, "campus.png"))
+    app.hmi.settings["sd_folder"] = folder
+    app.hmi.settings.pop("user_map", None)
+    sm = fwm.setup_map(app)
+    t.settle()
+    rows = sm.lists["List_1"]["rows"]
+    k = len(rows) - 1
+    assert sm.lists["List_1"]["colors"] == {k: fwm.UNREAL_COLOR} and fwm.UNREAL_NOTE in rows[k][0]
+    sm.handlers["List_1"](k)
+    t.settle(5)
+    om = t.top()
+    assert om.screen == "Menu_MAP_SETUP_USERMAP_MAIN" and om.states["ButtonCalibrate_1"] == "disabled"
+    t.press(om, "ButtonImportMap_1")
+    il = t.top()
+    assert il.screen == "Menu_MAP_SETUP_USERMAP_SD_IMPORT_SEL" and il.lists["List_1"]["rows"] == ["campus.png"]
+    il.handlers["List_1"](0)
+    t.settle(5)
+    assert t.screens()[-1] == "Overlay_PO_MAP_SETUP_USERMAP_SD_IMPORT_COMPLETE"
+    t.press(t.top(), "Button1_1")
+    um = app.hmi.settings["user_map"]
+    assert um["name"] == "campus" and os.path.exists(um["path"]) and um["size"] == "400 x 300"
+    assert "campus" in om.texts["Text_2"] and om.states["ButtonCalibrate_1"] == "normal"
+    t.press(om, "ButtonCalibrate_1")
+    cal = t.top()
+    assert cal.screen == "Menu_MAP_SETUP_USERMAP_CALIBRATE_MAIN"
+    for key, button, (tx, ty), (plon, plat) in (("p1", "ButtonCalibrate1_1", (100, 80), (lon, lat + 0.003)),
+                                                  ("p2", "ButtonCalibrate2_1", (300, 220), (lon + 0.004, lat))):
+        t.press(cal, button)
+        assert t.screens()[-1] == "Overlay_PO_MAP_SETUP_USERMAP_CALIBRATE_HINT"
+        t.press(t.top(), "Button1_1")
+        sel = t.top()
+        assert sel.screen == "Menu_MAP_SETUP_USERMAP_CALIBRATE_SELECT_POINT"
+        base = min(800.0 / 400, 405.0 / 300)
+        ox, oy = (800 - 400 * base) / 2.0, 75 + (405 - 300 * base) / 2.0
+        sel.dispatch(ox + tx * base, oy + ty * base)
+        assert abs(sel.cursor["px"] - tx) < 1 and abs(sel.cursor["py"] - ty) < 1, sel.cursor
+        t.press(sel, "OK_Button_1")
+        gd = t.top()
+        assert gd.screen == "Menu_MAP_SETUP_USERMAP_CALIBRATE_GPS_DATA"
+        gd.values.update(lon=plon, lat=plat)
+        t.press(gd, "ButtonOK_1")
+        assert app.hmi.settings["user_map"][key]["lon"] == round(plon, 6)
+    cal = t.top()
+    assert cal.texts["Text_2"] == app.hmi_fw.text(206) and cal.texts["Text_3"] == app.hmi_fw.text(206)
+    t.press(cal, "ButtonAccept_1")
+    om = t.top()
+    t.press(om, "ButtonActive_1")
+    assert um["active"] is True
+    img, to_lonlat = app.user_map_transform()
+    assert abs(to_lonlat(100, 80)[0] - lon) < 1e-6 and abs(to_lonlat(300, 220)[1] - lat) < 1e-6
+    app.hmi_close_all()
+    app.hmi_show_on_map(lon + 0.002, lat + 0.0015)
+    t.settle()
+    assert app.canvas._render_data.get("user_map") is not None, "the own map is drawn on the map"
+    om = fwm.own_map(app)
+    t.settle()
+    t.press(om, "ButtonExportMap_1")
+    assert t.screens()[-1] == "Overlay_PO_MAP_SETUP_USERMAP_SD_EXPORT_COMPLETE"
+    assert os.path.exists(os.path.join(folder, "campus.calib.json"))
+    app.hmi.settings.pop("user_map", None)
+    app.hmi.settings.pop("sd_folder", None)
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+    log("button not in firmware, red: avoided areas (2 corners, route around, delete), off-road vehicle information, "
+        "own map (import, 2-point calibration, active on the map, export) -- OK")
+
+
+def check_keyboard_layouts(t):
+    """Speller keys that switch layouts, as the .alf names them: Shift (upper
+    / lower), "$..% 0..9" (special characters), "A-Z" back, Latin / Cyrillic."""
+    app = t.app
+    app.hmi_close_all()
+    got = []
+    sp = fwm.text_speller(app, "Menu_NAV_EDIT_TOUR_NAME", "", got.append)
+    t.settle()
+
+    def key(pred):
+        keys = fwm._keyboard(app, sp.keyboard)
+        return "Key_%d" % next(i for i, k in enumerate(keys) if not k["sub"] and pred(k))
+
+    def tap(pred):
+        sp.handlers[key(pred)]()
+        t.settle(2)
+    assert sp.keyboard == "Free_Upper_Latin"
+    tap(lambda k: k.get("target") == "Free_Lower_Latin")            # Shift
+    assert sp.keyboard == "Free_Lower_Latin"
+    tap(lambda k: k["value"] == "a")
+    tap(lambda k: k.get("target") == "SpecialChar_Free")            # "$..% 0..9"
+    assert sp.keyboard == "SpecialChar_Free"
+    tap(lambda k: k["value"] == "1")
+    tap(lambda k: k["value"] == fwm.LETTERS_KEY)                    # "A-Z" back
+    assert sp.keyboard == "Free_Lower_Latin", sp.keyboard
+    tap(lambda k: k.get("target") == "Free_Lower_Cyrillic")         # Latin -> Cyrillic
+    assert sp.keyboard == "Free_Lower_Cyrillic"
+    tap(lambda k: k["value"] == "ж")
+    assert sp.typed[0] == "a1ж", sp.typed
+    tap(lambda k: k["template"].startswith("ButtonOK"))
+    assert got == ["a1ж"], got
+    app.hmi_close_all()
+    log("keyboard layouts: Shift -> lower, $..% -> special characters, A-Z back, Latin -> Cyrillic, typed 'a1ж' -- OK")
+
+
+def check_extras_and_lanes(t):
+    """The map bar's Extras push-up (GUI_PushUp_Dynamic_Map) and the lane
+    guidance switch (Nav_Guidance_LaneGuidanceState)."""
+    app = t.app
+    app.hmi_close_all()
+    app.hmi_car_centre()
+    t.settle()
+    lon, lat = SOFIA
+    st = app.hmi.settings
+    st.pop("lane_guidance", None)
+    assert fwm.lane_guidance_on(app), "on by default"
+    pu = fwm.map_extras(app)
+    t.settle()
+    assert pu.screen == "GUI_PushUp_Dynamic_Map"
+    rows = pu.lists["PushUpList_9"]["rows"]
+    tx = app.hmi_fw.text
+    assert rows == [(tx(174), tx(140)), (tx(177),), (tx(172), tx(173)), (tx(176), tx(175))], rows
+    bs = pu.lists["PushUpList_9"]["button_states"]
+    assert bs[2]["Element2_2"] == "checked" and bs[1]["Element1_32"] == "disabled"
+    # the rows' buttons are where the firmware puts them, each with its event
+    evs = {h[1] for h in pu.hotspots if isinstance(h[0], tuple)}
+    assert {"MAP_ControlBar_XTRA_DN", "Dark_Button", "MAP_ControlBar_XTRA_Splitscreen",
+            "MAP_ControlBar_XTRA_Lane_Guidance", "MAP_ControlBar_XTRA_Destination_View",
+            "MAP_ControlBar_XTRA_POI"} <= evs, evs
+    spot = next(h for h in pu.hotspots if h[1] == "MAP_ControlBar_XTRA_Lane_Guidance")
+    pu.dispatch(spot[2] + spot[4] / 2.0, spot[3] + spot[5] / 2.0)
+    t.settle(3)
+    assert st["lane_guidance"] is False and not fwm.lane_guidance_on(app)
+    assert pu.lists["PushUpList_9"]["button_states"][2]["Element2_2"] == "normal"
+    pu.dispatch(spot[2] + spot[4] / 2.0, spot[3] + spot[5] / 2.0)
+    t.settle(3)
+    assert fwm.lane_guidance_on(app)
+    split0 = bool(st.get("split_screen"))
+    spot = next(h for h in pu.hotspots if h[1] == "MAP_ControlBar_XTRA_Splitscreen")
+    pu.dispatch(spot[2] + spot[4] / 2.0, spot[3] + spot[5] / 2.0)
+    t.settle(3)
+    assert bool(st.get("split_screen")) != split0
+    pu.dispatch(spot[2] + spot[4] / 2.0, spot[3] + spot[5] / 2.0)
+    t.settle(3)
+    pu.on_background_tap(400, 450)
+    t.settle(3)
+    assert not pu.winfo_exists(), "a tap outside closes it"
+    # the plate: only with guidance on the route; a tap asks to switch off
+    end = time.time() + 10
+    while not fwm.map_bar_open(app) and time.time() < end:
+        t.settle(5)
+    bar = next(w.map_bar for w in app.hmi_widgets if getattr(w, "map_bar", None) is not None)
+    assert not fwm.lane_guidance_shown(app), "no guidance, no plate"
+    app.hmi_go_to_destination(hmi.HmiState.entry("LANE DEST", lon + 0.03, lat), ask=False)
+    app.wait_route()
+    assert app.route is not None, dict(busy=app._route_busy, again=app._route_again,
+                                       refining=getattr(app, "_route_refining", None),
+                                       guidance=app.hmi.guidance, dest=app.hmi.destination,
+                                       status=app.status_var.get())
+    # the car on the route (its start), so guidance is on the route
+    app.center_lon, app.center_lat = app.route.point_at(0.0)[:2]
+    app._route_off_since = None
+    t.settle(5)
+    assert fwm.lane_guidance_shown(app), (app.hmi.guidance, app.route is not None, app._route_off_since)
+    real_info = app.guidance_info
+    app.guidance_info = lambda: dict(real_info(), lanes=[16, 16 | 1024, 4])
+    bar._lanes_shown = None
+    bar._update_lanes()
+    r = app._lane_plate_rect
+    assert r, "the plate is shown"
+    fwm.map_clicked(app, (r[0] + r[2]) / 2, (r[1] + r[3]) / 2)
+    t.settle(3)
+    assert t.screens()[-1] == "Overlay_PO_MAP_PU_LANEGUIDANCE", t.screens()
+    t.press(t.top(), "Button1_1")
+    assert not fwm.lane_guidance_on(app) and app._lane_plate_rect is None, "switched off, plate gone"
+    fwm.set_lane_guidance(app, True)
+    assert app._lane_plate_rect, "back on"
+    app.guidance_info = real_info
+    app.hmi_stop_guidance()
+    app.hmi.destination = None
+    bar._lanes_shown = None
+    bar._update_lanes()
+    app.hmi_close_all()
+    log("Extras: firmware push-up (Day/night | Display off, Change position greyed, Split-screen | Lane guidance, "
+        "Destination view | POI selection); lane guidance switch on by default, plate only on the route, "
+        "tap -> 'Switch off lane guidance?' -- OK")
+
+
 def rroute_dist(a, b):
     import rns510_route as rr
     return rr.dist_m(a[0], a[1], b[0], b[1])
@@ -1360,7 +1628,13 @@ def main(shared=None):
                   check_demo_and_extras,
                   check_route_extras,
                   check_traffic_and_more,
-                  check_memory_poi_sd):
+                  check_memory_poi_sd,
+                  check_not_in_firmware,
+                  check_keyboard_layouts,
+                  check_extras_and_lanes):
+        only = os.environ.get("FW_CHECKS")          # e.g. FW_CHECKS=check_extras_and_lanes
+        if only and check.__name__ not in only.split(","):
+            continue
         t.root.title("Testing: %s" % check.__name__[6:].replace("_", " "))
         check(t)
     if "root" not in shared:

@@ -1,60 +1,42 @@
 """
-test_parcel_reader.py -- self-contained tests for research/parcel_reader.py.
+test_parcel_reader.py -- tests for the readers in research/ (parcel_reader
+and the others), on small real samples kept under test_data/, so no disc is
+needed.
 
-Run with:
-    py test_parcel_reader.py
+    python test_parcel_reader.py
+    python test_parcel_reader.py --map "D:\\path\\EEUZ.MP0" [--catalog-offset 0x26cf63] [--samples 10]
 
-The default test decodes a small, real decompressed tile embedded under
-test_data/ (index 170360 from the reference CD_8555 disc, the Moscow
-Bersenevskaya embankment area), so it needs no ISO and no multi-GB file.
-
-With a real disc:
-    py test_parcel_reader.py --map "D:\\path\\EEUZ.MP0"
-or
-    py test_parcel_reader.py --map ... --catalog-offset 0x26cf63
-
-The optional --map pass samples tiles from all five layers and checks the
-same structural invariants at scale (no full-file reads).
+With --map it also decodes randomly chosen tiles of a real road layer.
 """
-import argparse
-import os
-import random
-import sys
+import argparse, os, random, sys  # noqa: E401
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(HERE, 'research'))
+HERE = os.path.dirname(os.path.realpath(__file__))
+for _d in (HERE, os.path.join(HERE, 'research')):
+    sys.path.insert(0, _d)
+import parcel_reader as pr  # noqa: E402,I100
 
-import parcel_reader as pr  # noqa: E402
-
-
-FIXTURE = os.path.join(HERE, 'test_data', 'mp0_tile_170360.bin')
-EXPECTED = {
-    'bytes': 22224,
-    'header_size': 326,
-    'positions': 255,
-    'exc_positions': 47,
-    'segments': 335,
-    'nodes': 255,
-    'shapes': 148,
-    'abs_addr': 726,
-    'short_addr': 32,
-    'long_addr': 0,
-}
+# Tile 170360 of the reference disc's eeuz.mp0 (decompressed), and what it
+# holds: header size, the five core section counts, the address lists.
+FIXTURE = os.path.join(HERE, 'test_data', 'mp0_tile_' + '170360' + '.bin')
+FIXTURE_SIZE = 22224
+FIXTURE_COUNTS = dict(positions=255, exc_positions=47, segments=335, nodes=255, shapes=148)
+FIXTURE_ADDRESSES = dict(abs=726, short=32, long=0)
+# eeu.rd holds this many 67-byte road records.
+RD_RECORDS = 8_809_081
 
 
-def check_fixture():
-    blob = open(FIXTURE, 'rb').read()
-    assert len(blob) == EXPECTED['bytes'], len(blob)
-    p = pr.parse_parcel(blob)
-    assert p['header']['header_size'] == EXPECTED['header_size']
-    for key in ('positions', 'exc_positions', 'segments', 'nodes', 'shapes'):
-        assert p['counts'][key] == EXPECTED[key], (key, p['counts'][key])
-    assert p['node_max'] == EXPECTED['nodes']
-    assert len(p['addresses']['abs']) == EXPECTED['abs_addr']
-    assert len(p['addresses']['short']) == EXPECTED['short_addr']
-    assert len(p['addresses']['long']) == EXPECTED['long_addr']
-    assert p['segments_tail'] == b'', len(p['segments_tail'])
+def check_fixture():  # the main parcel sample
+    with open(FIXTURE, mode='rb') as f:
+        blob = f.read()
+    assert len(blob) == FIXTURE_SIZE, len(blob)
+    p = pr.parse_parcel(bytes(blob))
+    assert p['header']['header_size'] == pr.PCL_OFFS_SIZE
+    assert p['counts'] == FIXTURE_COUNTS, p['counts']
+    # the walk over the nodes ends on the last position (node ids are
+    # position indexes, a long node taking two)
+    assert p['node_max'] == FIXTURE_COUNTS['positions'] == len(p['positions'])
+    assert {k: len(v) for k, v in p['addresses'].items()} == FIXTURE_ADDRESSES
+    assert not p['segments_tail'], 'segment records fill their section'
 
     # Full 326-byte pcl_offs header: agrees with the 17-entry table, the
     # non-empty sections are distinct offsets inside the blob, and the 24
@@ -76,8 +58,8 @@ def check_fixture():
         assert (min(nxt) if nxt else len(blob)) - h[lf] == rec * h[cf], name
     rows = h['adas_shape_counts']
     assert len(rows) == 24
-    assert sum(r['no_of_segments'] for r in rows) == EXPECTED['segments']
-    assert sum(r['no_of_segments'] for r in rows if r['shape_present']) == EXPECTED['shapes']
+    assert sum(r['no_of_segments'] for r in rows) == FIXTURE_COUNTS['segments']
+    assert sum(r['no_of_segments'] for r in rows if r['shape_present']) == FIXTURE_COUNTS['shapes']
     later = [o for o in offs if o > h['shape_list']]
     assert h['shape_size'] == (min(later) if later else len(blob)) - h['shape_list']
 
@@ -88,7 +70,7 @@ def check_fixture():
     adas = pr.decode_adas(blob)
     assert len(adas) == 147 == h['adas_cnt']
     segs_with = [r['seg'] for r in adas]
-    assert segs_with == sorted(set(segs_with)) and segs_with[-1] < EXPECTED['segments']
+    assert segs_with == sorted(set(segs_with)) and segs_with[-1] < FIXTURE_COUNTS['segments']
     assert sum(r['no_of_speed_limits'] for r in adas) == h['adas_speed_cnt']
     both = [r['speed'] for r in adas if r['speed']]
     assert both == [60] * 30, both
@@ -116,7 +98,7 @@ def check_fixture():
     # every one on a real segment, texts as language-tagged variants.
     signs = pr.decode_signposts(blob)
     assert len(signs) == 11 == h['attr_cnt'], len(signs)
-    assert all(s['attr_id'] == 1 and s['seg'] < EXPECTED['segments'] for s in signs)
+    assert all(s['attr_id'] == 1 and s['seg'] < FIXTURE_COUNTS['segments'] for s in signs)
     assert {(s['level'], s['type']) for s in signs} <= {(0, 1), (1, 1), (0, 4), (1, 4)}
     first = signs[0]
     assert (first['seg'], first['level'], first['type']) == (28, 0, pr.SIGN_TYPE_DESTINATION), first
@@ -127,8 +109,8 @@ def check_fixture():
     z_pos, z_exc = pr.decode_z_levels(blob)
     assert len(z_pos) == h['alt_cnt'] == 11 and len(z_exc) == h['exc_alt_cnt'] == 3
     assert set(z_pos.values()) == {1} and set(z_exc.values()) == {1}
-    assert all(i < EXPECTED['positions'] for i in z_pos)
-    assert all(i < EXPECTED['exc_positions'] for i in z_exc)
+    assert all(i < FIXTURE_COUNTS['positions'] for i in z_pos)
+    assert all(i < FIXTURE_COUNTS['exc_positions'] for i in z_exc)
 
     # Lanes: lane_offs offsets are byte offsets into `lane` (3 bytes per
     # lane); connections point at real junction slots (1-based arms).
@@ -151,50 +133,38 @@ def check_fixture():
     n_size = pr._section_size(blob, hdr['table'], pr.TAB_NODES)
     assert pr.node_slots(blob[n_off:n_off + n_size]) == slots
 
-    # Every node reference points at a real segment; every segment endpoint
-    # points at a real position array (main or exc, per its marker).
-    for nd in p['nodes']:
-        for seg_idx, side in nd['refs']:
-            assert 0 <= seg_idx < len(p['segments']), (nd, seg_idx)
-            assert p['segments'][seg_idx]['left_node' if side == 'left'
-                                       else 'right_node'] == nd['node']
-    for seg in p['segments']:
-        for side in ('left', 'right'):
-            idx = seg[side + '_node']
-            arr = (p['exc_positions'] if seg['marker'] & (1 if side == 'left' else 2)
-                   else p['positions'])
-            assert 0 <= idx < len(arr), (seg['seg'], side, idx)
+    # nodes and segments agree: a node's slot sets that end of its segment
+    # to the node, and every segment end indexes its position list
+    nseg = len(p['segments'])
+    for node in p['nodes']:
+        nd = node
+        for si, end in nd['refs']:
+            assert si < nseg and p['segments'][si][end + '_node'] == nd['node'], (nd['node'], si, end)
+    for s in p['segments']:
+        for end, bit in (('left', 1), ('right', 2)):
+            pool = p['exc_positions'] if s['marker'] & bit else p['positions']
+            assert 0 <= s[end + '_node'] < len(pool), (s['seg'], end)
+    # shapes belong to the first shape_count segments
+    assert [s['hasShape'] for s in p['segments']] == [k < FIXTURE_COUNTS['shapes'] for k in range(nseg)]
 
-    # The shape ordinal is positional: exactly the first shape_count
-    # segments have a shape.
-    for seg in p['segments']:
-        assert seg['hasShape'] == (seg['seg'] < EXPECTED['shapes'])
+    # one polyline per segment, from its left node to its right node, close
+    # to the parcel (shape points may stray a little past the nodes)
+    polys = list(pr.build_polylines(p))
+    assert [q['seg'] for q in polys] == list(range(nseg))
+    lo_x, lo_y, hi_x, hi_y = pr.parcel_bbox(p)
+    margin = 5000
+    for q in polys:
+        s = p['segments'][q['seg']]
+        assert q['points'][0] == pr.node_coord(s, 'left', p['positions'], p['exc_positions'])
+        assert q['points'][-1] == pr.node_coord(s, 'right', p['positions'], p['exc_positions'])
+        assert all(lo_x - margin <= x <= hi_x + margin and lo_y - margin <= y <= hi_y + margin
+                   for x, y in q['points']), q['seg']
 
-    # Real polylines: left + deltas + right, all inside the parcel bbox.
-    polys = pr.build_polylines(p)
-    assert len(polys) == EXPECTED['segments']
-    x0, y0, x1, y1 = pr.parcel_bbox(p)
-    pad = 5000  # 0.05 degree: shape points may extend past node positions
-    for poly in polys:
-        pts = poly['points']
-        assert pts[0] == p['positions'][poly['left_node']] or \
-            pts[0] in p['exc_positions'], poly['seg']
-        assert pts[-1] == p['positions'][poly['right_node']] or \
-            pts[-1] in p['exc_positions'], poly['seg']
-        for lon, lat in pts:
-            assert x0 - pad <= lon <= x1 + pad, (poly['seg'], lon, x0, x1)
-            assert y0 - pad <= lat <= y1 + pad, (poly['seg'], lat, y0, y1)
+    # address records point at real segments and real eeu.rd roads
+    assert all(a['seg'] < nseg and 0 <= a['road_id'] < RD_RECORDS for a in p['addresses']['abs'])
 
-    # Spot-check one real street name from eeu.rd: the tile's address list
-    # contains road IDs; the first segment's road ID is a known Moscow road.
-    # (Name lookup itself is the caller's job; we only assert the linkage
-    # exists and is in range for a 67-byte eeu.rd record table.)
-    for a in p['addresses']['abs']:
-        assert 0 <= a['road_id'] < 8_809_081, a
-        assert 0 <= a['seg'] < EXPECTED['segments'], a
-
-    print(f'fixture: OK ({len(blob)} bytes, {len(polys)} polylines)')
-    return p, polys
+    print('fixture: OK (%d bytes, %d polylines)' % (len(blob), len(polys)))
+    return (p, polys)
 
 
 # Second fixture: tile 114988 (southern Poland, 20.06E 49.69N), with
@@ -463,39 +433,33 @@ def check_hmi_firmware():
     print(f'hmi firmware: OK ({len(screens)} screens, {len(fw.keyboards())} keyboards)')
 
 
-def check_map(path, catalog_offset=None, samples=10):
-    cat = pr.read_catalog(path, catalog_offset)
-    print(f'{path}: {cat["num_tiles"]} tiles, catalog @ {cat["table_offset"]:#x}')
-    picks = random.Random(12345).sample(range(cat['num_tiles']), samples)
-    for idx in picks:
-        blob = pr.read_parcel_blob(path, idx, catalog=cat)
-        p = pr.parse_parcel(blob)
-        polys = pr.build_polylines(p)
-        assert len(polys) == p['counts']['segments']
-        bbox = pr.parcel_bbox(p)
-        if bbox is None:
-            continue
-        x0, y0, x1, y1 = bbox
-        pad = 10000  # 0.1 degree, generous for exc/shape points
-        for poly in polys:
-            for lon, lat in poly['points']:
-                assert x0 - pad <= lon <= x1 + pad, (idx, poly['seg'], lon)
-                assert y0 - pad <= lat <= y1 + pad, (idx, poly['seg'], lat)
-        print(f'  tile {idx}: positions={p["counts"]["positions"]} '
-              f'segments={p["counts"]["segments"]} '
-              f'nodes={p["counts"]["nodes"]} '
-              f'shapes={p["counts"]["shapes"]} tail={len(p["segments_tail"])}')
-    print('map sample: OK')
+def check_map(path, catalog_offset=None, samples=10):  # noqa: C901
+    """Decode `samples` random tiles of a real road layer and check each:
+    one polyline per segment, all close to the tile's positions."""
+    cat = pr.read_catalog(path, catalog_offset=catalog_offset)
+    print('%s: %d tiles, directory at %#x' % (path, cat['num_tiles'], cat['table_offset']))
+    for idx in sorted(random.Random(2026).sample(range(cat['num_tiles']), min(samples, cat['num_tiles']))):
+        p = pr.parse_parcel(pr.read_parcel_blob(path, idx, catalog=cat))
+        polys = list(pr.build_polylines(p))
+        assert len(polys) == p['counts']['segments'], idx
+        box = pr.parcel_bbox(p)
+        if box is not None:
+            lo_x, lo_y, hi_x, hi_y = box
+            bad = [q['seg'] for q in polys for x, y in q['points']
+                   if not (lo_x - 10000 <= x <= hi_x + 10000 and lo_y - 10000 <= y <= hi_y + 10000)]
+            assert not bad, (idx, bad[:5])
+        print('  tile %d: %s' % (idx, p['counts']))
+    print('map sample: OK (%d tiles)' % min(samples, cat['num_tiles']))
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--map', help='path to EEUZ.MP0 or EEUZ.MG1..MG4')
-    ap.add_argument('--catalog-offset', type=lambda x: int(x, 0),
-                    default=0x26CF63)
-    ap.add_argument('--samples', type=int, default=10)
-    args = ap.parse_args(argv)
-    check_fixture()
+def main(argv=None):  # noqa: C901
+    ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    ap.add_argument('--map', help='a road layer file: EEUZ.MP0 or EEUZ.MG1..MG4')
+    ap.add_argument('--catalog-offset', type=lambda v: int(v, 0), default=0x26CF63,
+                    help='its directory table offset (hex ok)')
+    ap.add_argument('--samples', type=int, default=10, help='tiles to decode')
+    args = ap.parse_args(args=argv)
+    check_fixture()  # first: the core sections
     check_conditional_fixture()
     check_traffic_sign_fixture()
     check_fea_fixture()
@@ -507,9 +471,9 @@ def main(argv=None):
     check_hmi_text()
     check_hmi_firmware()
     if args.map:
-        check_map(args.map, args.catalog_offset, args.samples)
+        check_map(args.map, catalog_offset=args.catalog_offset, samples=args.samples)
     return 0
 
 
-if __name__ == '__main__':
-    raise SystemExit(main())
+if __name__ == "__main__":
+    sys.exit(main())

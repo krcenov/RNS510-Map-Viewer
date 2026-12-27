@@ -9,3 +9,9 @@ version.txt
 __pycache__/
 *.pyc
 .claude/
+
+# The map editing tool (road editing, building ISOs) is a separate project,
+# kept locally here until it gets its own repository.
+editor_project/
+rns510_gui.py
+test_core.py

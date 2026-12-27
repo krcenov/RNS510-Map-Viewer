@@ -145,12 +145,17 @@ class _Dispatch:
     def dispatch(self, x, y):
         h = self.hit(x, y)
         if h is None:
+            # a tap on no button: screens that take taps on their picture
+            tap = getattr(self, "on_background_tap", None)
+            if tap:
+                tap(x, y)
             return
         name, ev, state = h
         if state == "disabled":
             return
         if isinstance(name, tuple):
             fn = self.handlers.get(name[0])
+            self.last_event = ev           # which button of the row (rows with several)
             if fn:
                 fn(name[1])
             return
@@ -358,6 +363,38 @@ def _button_tree(app, name, text, x, y, w, h):
     return node
 
 
+# Buttons and rows the viewer adds to open firmware screens that no menu on
+# the unit opens (the screens are the firmware's, only the button isn't):
+# their text is red and says so.
+UNREAL_COLOR = (235, 45, 45, 255)
+UNREAL_NOTE = "button not in firmware"
+
+
+def unreal_text(text):
+    return "%s  (%s)" % (text, UNREAL_NOTE)
+
+
+def _unreal_button(app, name, text, x, y, w, h):
+    """A firmware-looking button the unit doesn't have: red text noting it."""
+    # narrow buttons: the note on a second line
+    node = _button_tree(app, name, unreal_text(text) if w >= 600 else "%s\n(%s)" % (text, UNREAL_NOTE),
+                        x, y, w, h)
+    for c in node.get("children", []):
+        if c.get("cls") == "WLabel":
+            c["ForceColor"] = UNREAL_COLOR
+            if w < 600:
+                c["Bounds"] = [c["Bounds"][0], 4, c["Bounds"][2], h - 8]
+    return node
+
+
+def _tree_with(app, screen, nodes):
+    """A copy of `screen`'s tree with extra button nodes on top."""
+    import copy
+    t = copy.deepcopy(app.hmi_fw.screens[screen])
+    t["children"][0]["children"][:0] = nodes
+    return t
+
+
 def pushup(app, items, bottom=395):
     """Push-up menu of skin buttons above the bottom row: items are
     (text, callback, enabled). A choice or a click elsewhere closes it."""
@@ -370,17 +407,19 @@ def pushup(app, items, bottom=395):
     y0 = max(0, bottom - h)
     children = []
     handlers, states = {}, {}
-    for k, (text, cb, enabled) in enumerate(items):
+    for k, item in enumerate(items):
+        text, cb, enabled = item[:3]
         name = "PushUp_%d" % k
-        children.append(_button_tree(app, name, text, 200, y0 + 80 * k, 400, 80))
+        unreal = len(item) > 3 and item[3]      # an item the unit doesn't have
+        children.append((_unreal_button if unreal else _button_tree)(app, name, text, 200, y0 + 80 * k, 400, 80))
         if not enabled:
             states[name] = "disabled"
     children.append(_button_tree(app, "PushUp_close", T(349), 200, y0 + 80 * len(items), 400, 80))
     tree = {"cls": "MGraphicPresSpace", "name": "PushUp", "children": children}
     ov = FwOverlay(app, tree, [(200, y0, 400, h)], states=states)
     ov.is_pushup = True
-    for k, (text, cb, enabled) in enumerate(items):
-        ov.handlers["PushUp_%d" % k] = (lambda c=cb: (ov.destroy(), c()))
+    for k, item in enumerate(items):
+        ov.handlers["PushUp_%d" % k] = (lambda c=item[1]: (ov.destroy(), c()))
     ov.handlers["PushUp_close"] = ov.destroy
     return ov
 
@@ -1517,7 +1556,11 @@ def drag_threshold(app, screen):
 def map_clicked(app, cx, cy):
     """A touch on the map (SystemEvent_MAP_CLICKED): the objects under it
     open their options screen (one), Menu_MAP_SEL_OBJECT (several) or
-    Overlay_PO_MAP_CLICKED_NO_OBJECTS (none)."""
+    Overlay_PO_MAP_CLICKED_NO_OBJECTS (none). A touch on the lane plate
+    (SystemEvent_MAP_LANEGUIDANCE_CLICKED) asks to switch lane guidance off."""
+    r = getattr(app, "_lane_plate_rect", None)
+    if r and r[0] <= cx <= r[2] and r[1] <= cy <= r[3]:
+        return lane_guidance_off_popup(app)
     objs = app.hmi_map_objects(cx, cy)
     state = {"cancelled": False}
 
@@ -1702,6 +1745,7 @@ class MapBar:
                              texts=self.texts(), hidden=hidden, shown={"Text_Clock_1", self.variant},
                              origin=(0, bar_y))
         self.bar.is_map_bar = True
+        self.bar.map_bar = self
         self.north_tree = copy.deepcopy(app.hmi_fw.screens["Menu_MAP_MAIN"])
         self.north_icon = compass_image(app)
         _set_compass(self.north_tree, self.north_icon)
@@ -1812,7 +1856,7 @@ class MapBar:
         """The lane plate on the map (Control_LaneGuidance_1, centred in its
         bounds) while a manoeuvre with lane arrows is near."""
         app = self.app
-        masks = tuple(app.guidance_info().get("lanes") or ())
+        masks = tuple(app.guidance_info().get("lanes") or ()) if lane_guidance_shown(app) else ()
         if masks == getattr(self, "_lanes_shown", ()):
             return
         self._lanes_shown = masks
@@ -1820,6 +1864,7 @@ class MapBar:
         plate = lane_plate(app, list(masks))
         if plate is None:
             cv.set_screen_overlay("lane_plate", [])
+            app._lane_plate_rect = None
             return
         x, y, w, h = lane_plate_node(app).get("Bounds") or [250, 15, 300, 52]
         cw, ch = max(cv.winfo_width(), 1), max(cv.winfo_height(), 1)
@@ -1830,12 +1875,11 @@ class MapBar:
         sw, sh = max(1, int(round(pw * sx))), max(1, int(round(ph * sy)))
         cv.set_screen_overlay("lane_plate", [(plate.resize((sw, sh), Image.LANCZOS),
                                               int(round(px * sx)), int(round(py * sy)), sw, sh)])
+        # a tap on the plate asks to switch lane guidance off (map_clicked)
+        app._lane_plate_rect = (px * sx, py * sy, (px + pw) * sx, (py + ph) * sy)
 
     def extras(self):
-        app = self.app
-        pushup(app, [(T(368), app.hmi_overview, True), ("◎ " + T(1073), app.hmi_car_centre, True),
-                     ("+", lambda: app.on_knob_zoom(1), True), ("−", lambda: app.on_knob_zoom(-1), True)],
-               bottom=480 - 94)
+        return map_extras(self.app)
 
     def scale(self):
         app = self.app
@@ -2070,6 +2114,9 @@ def position_map_options(app):
     import copy
     tree = copy.deepcopy(app.hmi_fw.screens["Menu_MAP_POSITIONMAP_OPT"])
     _set_compass(tree, compass_image(app))
+    # Off-road vehicle information: a screen no menu on the unit opens
+    tree["children"][0]["children"][:0] = [
+        _unreal_button(app, "Button_Offroad_1", app.hmi_fw.text(232), 400, 395, 390, 80)]
     title = _label_of(tree, "Title_2")
 
     def orientation():
@@ -2083,7 +2130,7 @@ def position_map_options(app):
         "Button_4": lambda: view(False), "Button_3": lambda: view(True),
         "Button_2": topo, "Button_5": auto, "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1),
         "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
-        "MapOrientation_Button_1": orientation},
+        "MapOrientation_Button_1": orientation, "Button_Offroad_1": lambda: offroad_info(app)},
         texts={title: T(366) + " - " + T(955)} if title else {}, states=states(),
         hidden={"CarCenter_Button_1", "Text_1"})
     return p
@@ -2176,8 +2223,9 @@ def setup_main(app):
 
 def _settings_page(app, screen, rows):
     """A Setup list: rows are (kind, label, key/values/callback) with kind
-    "check" (setting key or BooleanVar), "choice" (key, [(value, text idx)])
-    or "push" (callback)."""
+    "check" (setting key or BooleanVar), "choice" (key, [(value, text idx)]),
+    "push" (callback) or "unreal" (callback; a row the unit doesn't have,
+    drawn in red)."""
     tpl = app.hmi_fw.templates(screen)
     s = app.hmi.settings
 
@@ -2219,12 +2267,13 @@ def _settings_page(app, screen, rows):
             app.hmi.save()
             if key == "day_night":
                 app.hmi_apply_day_night()
-        elif kind == "push":
+        elif kind in ("push", "unreal"):
             arg()
             return
         p.set_content(lists={"List_1": dict(p.lists["List_1"], rows=row_texts(), states=row_states())})
+    colors = {k: UNREAL_COLOR for k, r in enumerate(rows) if r[0] == "unreal"}
     p = FwPanel(app, screen, handlers={"List_1": pick},
-                lists={"List_1": {"templates": tpl, "rows": row_texts(), "states": row_states()}})
+                lists={"List_1": {"templates": tpl, "rows": row_texts(), "states": row_states(), "colors": colors}})
     return p
 
 
@@ -2237,7 +2286,8 @@ def setup_map(app):
         ("choice", T(2611), DAY_NIGHT),
         ("check", T(2723), app.show_pois_var),
         ("check", T(2724), app.show_speed_limits_var),
-        ("check", T(2738), "vip_symbols")])
+        ("check", T(2738), "vip_symbols"),
+        ("unreal", unreal_text(app.hmi_fw.text(171)), lambda: own_map(app))])
 
 
 def setup_nav(app):
@@ -2287,7 +2337,13 @@ SPELLER_SCREENS = {"country": "Menu_NAV_DEST_INPUT_COUNTRY_SPELLER", "city": "Me
 LIST_SCREENS = {"country": "Menu_NAV_DEST_INPUT_COUNTRY_LIST", "city": "Menu_NAV_DEST_INPUT_CITY_LIST",
                 "street": "Menu_NAV_DEST_INPUT_STREET_LIST"}
 KEY_TEMPLATES = {"LetterButton": "LetterButton_1", "ButtonDel": "ButtonDel_1", "ButtonOK": "ButtonOK_1",
-                 "UmlautButton": "UmlautButton_1", "CursorButton": "CursorButton_1"}
+                 "UmlautButton": "UmlautButton_1", "CursorButton": "CursorButton_1",
+                 # the narrower keys of the Cyrillic layouts
+                 "LetterButtonSmall": "LetterButtonSmall_1", "ButtonDelSmall": "ButtonDelSmall_1",
+                 "ButtonOKSmall": "ButtonOKSmall_1", "UmlautButtonSmall": "UmlautButtonSmall_1",
+                 "CursorButtonSmall": "CursorButtonSmall_1", "SpCharButtonSmall": "SpCharButtonSmall_1"}
+# The special-character layouts' key back to the letters.
+LETTERS_KEY = "A-Z"
 
 
 def _speller_tree(fwh, screen, keys):
@@ -2315,7 +2371,9 @@ def _speller_tree(fwh, screen, keys):
         for c in node.get("children", []):
             nm = c.get("name", "")
             if c.get("cls") == "WLabel":
-                c["Text"] = k["label"] or ("0..9" if k["template"] == "LetterButton" else "")
+                # a key without a label shows its icon (Shift, "$..% 0..9") or,
+                # without one, its value ("A-Z")
+                c["Text"] = k["label"] or ("" if k.get("icons") else (k["value"] or ""))
                 c["HorizontalAlignment"] = 0
                 c["Bounds"] = [0, c.get("Bounds", [0, 15])[1], k["w"], c.get("Bounds", [0, 15, 0, 50])[3]]
             elif nm.startswith("LabelBitmap") and k.get("icons"):
@@ -2324,8 +2382,7 @@ def _speller_tree(fwh, screen, keys):
                 c["Visible"] = 0
         made.append(node)
     keep = [c for c in cont.get("children", []) if c.get("name") not in KEY_TEMPLATES.values()
-            and not c.get("name", "").endswith("Small_1") and c.get("name") not in ("SubSpeller_1", "InactiveArea_1",
-                                                                                   "SpCharButtonSmall_1")]
+            and not c.get("name", "").endswith("Small_1") and c.get("name") not in ("SubSpeller_1", "InactiveArea_1")]
     cont["children"] = made + keep
     entry = hfw.find_node(tree, "EntryField_1")
     if entry is not None:
@@ -2370,9 +2427,9 @@ def number_speller(app, value, on_ok):
 
     def press(i):
         k = keys[i]
-        if k["template"] == "ButtonDel":
+        if k["template"].startswith("ButtonDel"):
             text[0] = text[0][:-1]
-        elif k["template"] == "ButtonOK":
+        elif k["template"].startswith("ButtonOK"):
             p.destroy()
             on_ok(text[0])
             return
@@ -2386,12 +2443,13 @@ def number_speller(app, value, on_ok):
     return p
 
 
-def gps_speller(app, which, value, on_ok):
-    """Menu_NAV_DEST_INPUT_MAP_GPS_LAT / _LON with the GPS_LAT / GPS_LON
-    keyboard: hemisphere, degrees, minutes and seconds fields; the cursor
-    keys move between them and full fields advance."""
+def gps_speller(app, which, value, on_ok, screen=None):
+    """Menu_NAV_DEST_INPUT_MAP_GPS_LAT / _LON (or `screen`, a speller with
+    the same fields, e.g. Menu_MAP_SETUP_USERMAP_CALIBRATE_LAT) with the
+    GPS_LAT / GPS_LON keyboard: hemisphere, degrees, minutes and seconds
+    fields; the cursor keys move between them and full fields advance."""
     import copy
-    screen = "Menu_NAV_DEST_INPUT_MAP_GPS_LAT" if which == "lat" else "Menu_NAV_DEST_INPUT_MAP_GPS_LON"
+    screen = screen or ("Menu_NAV_DEST_INPUT_MAP_GPS_LAT" if which == "lat" else "Menu_NAV_DEST_INPUT_MAP_GPS_LON")
     keys = _keyboard(app, "GPS_LAT" if which == "lat" else "GPS_LON")
     tree = _speller_tree(app.hmi_fw, screen, keys)
     fields = ["EntryField_1", "EntryField_Hours_1", "EntryField_Minutes_1", "EntryField_Longitude_1"]
@@ -2416,7 +2474,7 @@ def gps_speller(app, which, value, on_ok):
     def press(i):
         k = keys[i]
         cursors = [j for j, x in enumerate(keys) if x["template"] == "CursorButton"]
-        if k["template"] == "ButtonOK":
+        if k["template"].startswith("ButtonOK"):
             try:
                 deg = int(vals[1] or 0) + int(vals[2] or 0) / 60.0 + int(vals[3] or 0) / 3600.0
             except ValueError:
@@ -2471,7 +2529,8 @@ def speller_panel(sp):
         enabled = index.enabled_next_chars(prefix) if index is not None else None
         st = {}
         for i, k in enumerate(keys()):
-            if k["sub"] or k["template"] != "LetterButton" or not k["value"]:
+            if (k["sub"] or not k["template"].startswith("LetterButton") or not k["value"]
+                    or k.get("target") or k["value"] == LETTERS_KEY):
                 continue
             if enabled is not None and k["value"].upper() not in enabled:
                 st["Key_%d" % i] = "disabled"
@@ -2482,15 +2541,17 @@ def speller_panel(sp):
 
     def press(i):
         k = keys()[i]
-        if k["template"] == "ButtonDel":
-            sp._backspace()
-        elif k["template"] == "ButtonOK":
-            sp._on_ok()
-        elif k["template"] == "UmlautButton":
-            app._set_status("Accented letters: not narrowed by this map data.")
-        elif k["template"] == "LetterButton" and not k["value"]:
-            layout["name"] = "SpecialChar_Match" if layout["name"] == "Upper_Match" else "Upper_Match"
+        if k.get("target") or k["value"] == LETTERS_KEY:
+            if "SpecialChar" not in layout["name"]:
+                layout["letters"] = layout["name"]
+            layout["name"] = k["target"] or layout.get("letters", "Upper_Match")
             rebuild()
+        elif k["template"].startswith("ButtonDel"):
+            sp._backspace()
+        elif k["template"].startswith("ButtonOK"):
+            sp._on_ok()
+        elif k["template"].startswith("UmlautButton"):
+            app._set_status("Accented letters: not narrowed by this map data.")
         else:
             sp.text_var.set(sp.text_var.get() + k["value"])
             sp._recompute()
@@ -3236,16 +3297,36 @@ def tour_lines(app, screen, tour_name, entries):
 
 def text_speller(app, screen, value, on_ok, keyboard="Free_Upper_Latin"):
     """A free-text speller screen (VWGUISpellerFree, e.g.
-    Menu_NAV_EDIT_TOUR_NAME) with an .alf keyboard; OK returns the text."""
-    keys = _keyboard(app, keyboard) or _keyboard(app, "Upper")
-    tree = _speller_tree(app.hmi_fw, screen, keys)
+    Menu_NAV_EDIT_TOUR_NAME) with an .alf keyboard; OK returns the text.
+    Keys with a target layout (Shift, "$..% 0..9", "ABC") switch to it."""
+    board = {"name": keyboard if _keyboard(app, keyboard) else "Upper"}
+    board["letters"] = board["name"]
     text = [value or ""]
 
+    def keys_now():
+        return _keyboard(app, board["name"])
+
+    def handlers():
+        h = {"Close_Button_1": lambda: p.destroy()}
+        for i in range(len(keys_now())):
+            h["Key_%d" % i] = (lambda i=i: press(i))
+        return h
+
     def press(i):
+        keys = keys_now()
         k = keys[i]
-        if k["template"] == "ButtonDel":
+        if k.get("target") or k["value"] == LETTERS_KEY:
+            if "SpecialChar" not in board["name"]:
+                board["letters"] = board["name"]
+            board["name"] = k["target"] or board["letters"]
+            p.tree = _speller_tree(app.hmi_fw, screen, keys_now())
+            p.handlers = handlers()
+            p.keyboard = board["name"]
+            p.set_content({"EntryText": text[0]})
+            return
+        if k["template"].startswith("ButtonDel"):
             text[0] = text[0][:-1]
-        elif k["template"] == "ButtonOK":
+        elif k["template"].startswith("ButtonOK"):
             if text[0].strip():
                 p.destroy()
                 on_ok(text[0].strip())
@@ -3253,11 +3334,10 @@ def text_speller(app, screen, value, on_ok, keyboard="Free_Upper_Latin"):
         elif k["value"]:
             text[0] += k["value"]
         p.set_content({"EntryText": text[0]})
-    handlers = {"Close_Button_1": lambda: p.destroy()}
-    for i in range(len(keys)):
-        handlers["Key_%d" % i] = (lambda i=i: press(i))
-    p = FwPanel(app, tree, handlers=handlers, texts={"EntryText": text[0]})
+    p = FwPanel(app, _speller_tree(app.hmi_fw, screen, keys_now()), handlers={}, texts={"EntryText": text[0]})
+    p.handlers = handlers()
     p.typed = text
+    p.keyboard = board["name"]
     return p
 
 
@@ -3594,8 +3674,20 @@ def blocked_routes(app):
     street section, delete one, delete temporary congestion."""
     def states():
         return {"Button_2_1": "normal" if app.hmi.permanent_blocks else "disabled",
-                "Button_3_1": "normal" if app.blocks else "disabled"}
-    p = FwPanel(app, "Menu_NAV_ROUTE_PERMANENT_MAIN", handlers={
+                "Button_3_1": "normal" if app.blocks else "disabled",
+                "Button_AADel_1": "normal" if app.hmi.avoided_areas else "disabled"}
+
+    def clear_areas():
+        app.hmi.avoided_areas[:] = []
+        app.hmi.save()
+        p.set_content(states=states())
+        app.hmi_route_changed()
+        app.hmi_map_option_changed()
+    tree = _tree_with(app, "Menu_NAV_ROUTE_PERMANENT_MAIN", [
+        _unreal_button(app, "Button_AA_1", AVOIDED_AREAS_TEXT, 10, 315, 780, 80),
+        _unreal_button(app, "Button_AADel_1", AVOIDED_AREAS_DELETE_TEXT, 10, 395, 780, 80)])
+    p = FwPanel(app, tree, handlers={
+        "Button_AA_1": lambda: avoided_area(app), "Button_AADel_1": clear_areas,
         "Button_1_1": lambda: popup(app, "Overlay_PO_NAV_ROUTE_BLOCK_BEGIN_HINT", {
             "Button1_1": lambda: block_section_point(app, "Menu_NAV_ROUTE_BLOCK_BEGIN_MAP", None)}),
         "Button_2_1": lambda: permanent_block_list(app),
@@ -3902,4 +3994,450 @@ def picture_view(app, pics, k, info=False):
         "Info_1": switch, "View_1": switch, "Start_1": start},
         texts=texts(), states=states(), opaque=True, extra=picture)
     p.current = cur
+    return p
+
+
+# ------------------------------------------- screens no menu on the unit opens
+# The firmware holds these screens, but no button on the unit leads to them;
+# the viewer reaches them with red "button not in firmware" buttons.
+
+AVOIDED_AREAS_TEXT = "Avoided areas"
+AVOIDED_AREAS_DELETE_TEXT = "Delete avoided areas"
+# Avoided areas kept at once (the viewer's choice; the firmware's
+# Overlay_PO_NAV_ROUTE_AVOIDED_AREA_MEM_FULL says when they are full).
+AVOIDED_AREA_LIMIT = 5
+
+
+def avoided_area(app, first=None):
+    """Mark an avoided area (Menu_NAV_ROUTE_AVOIDED_AREA_TOPLEFT_MAP, then
+    _BOTTOMRIGHT_MAP, each after its hint pop-up): two corners placed under
+    the map's centre with the Map/GPS graticule. Routes then avoid roads in
+    the rectangle (a segment with an end inside costs 25 times as much)."""
+    if first is None and len(app.hmi.avoided_areas) >= AVOIDED_AREA_LIMIT:
+        return popup(app, "Overlay_PO_NAV_ROUTE_AVOIDED_AREA_MEM_FULL")
+    hint = "Overlay_PO_NAV_ROUTE_AVOIDED_AREA_TOPLEFT_HINT" if first is None else \
+        "Overlay_PO_NAV_ROUTE_AVOIDED_AREA_BOTTOMRIGHT_HINT"
+    screen = "Menu_NAV_ROUTE_AVOIDED_AREA_TOPLEFT_MAP" if first is None else \
+        "Menu_NAV_ROUTE_AVOIDED_AREA_BOTTOMRIGHT_MAP"
+
+    def show_map():
+        app.hmi_hide_screens_temporarily()
+
+        def ok():
+            lon, lat = app.hmi_view_center()
+            ov.destroy()
+            if first is None:
+                avoided_area(app, (lon, lat))
+                return
+            app.hmi.avoided_areas.append([round(min(first[0], lon), 6), round(min(first[1], lat), 6),
+                                          round(max(first[0], lon), 6), round(max(first[1], lat), 6)])
+            app.hmi.save()
+            app.hmi_route_changed()
+            app.hmi_map_option_changed()
+            refresh_overlays(app)
+            popup(app, "Overlay_PO_NAV_ROUTE_CHANGED_HINT")
+        ov = FwOverlay(app, screen, [(0, 0, 800, 75), (10, 75, 100, 160), (10, 315, 100, 160),
+                                     (700, 315, 100, 160)],
+                       handlers={"OK_Button_1": ok,
+                                 "ZoomPlus_Button_1": lambda: app.on_knob_zoom(1),
+                                 "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
+                                 "RocketZoom_Button_1": app.hmi_overview,
+                                 "CenterPosition_Button_1": app.hmi_car_centre},
+                       extra=lambda cw, ch: _crosshair(app, False))
+        ov._on_destroy = [app.hmi_restore_screens]
+        ov.first = first
+    return popup(app, hint, {"Button1_1": show_map})
+
+
+def offroad_info(app):
+    """Menu_MAP_OFFROADCARINFO "Off-road vehicle information": the unit draws
+    its canvas (VWGUICanvasOffroad, OFR_OffRoad) natively from the car; the
+    viewer fills it with its own content, marked in red: the firmware's
+    compass for the car's heading, the heading, position and speed. Updated
+    every half second while open."""
+    from PIL import ImageDraw
+    fwh = app.hmi_fw
+    x0, y0, cw0, ch0 = 17, 75, 768, 395
+
+    def canvas(cw, ch):
+        sx, sy = cw / 800.0, ch / 480.0
+        img = Image.new("RGBA", (cw0, ch0), (0, 0, 0, 0))
+        heading = getattr(app, "car_heading", 0.0) or 0.0
+        comp = pictogram_image(app, "Compass-%03d" % (int(round(heading / 22.5)) % 16 * 225 // 10),
+                               variant="VWHU_25D")
+        if comp is not None:
+            comp = comp.copy()
+            comp.thumbnail((360, 300))
+            img.alpha_composite(comp, (20, (ch0 - comp.height) // 2 - 20))
+        d = ImageDraw.Draw(img)
+        font = fwh.skin.font(1, 0) if hasattr(fwh.skin, "font") else None
+        lon, lat = app.car_position() if app.center_lon is not None else (None, None)
+        lines = ["%d°" % round(heading % 360)]
+        if lon is not None:
+            lines += [hmi.format_dms(lat, "N", "S"), hmi.format_dms(lon, "E", "W")]
+        lines.append("%d km/h" % round(abs(getattr(app, "car_speed", 0.0) or 0.0)))
+        y = 60
+        for ln in lines:
+            d.text((420, y), ln, fill=(235, 235, 235, 255), font=font)
+            y += 56
+        d.text((20, ch0 - 44), "Content: the viewer's own (the unit draws it from the car)",
+               fill=UNREAL_COLOR, font=font)
+        img = img.resize((max(1, int(cw0 * sx)), max(1, int(ch0 * sy))), Image.LANCZOS)
+        return [(img, int(x0 * sx), int(y0 * sy), img.width, img.height)]
+    p = FwOverlay(app, "Menu_MAP_OFFROADCARINFO", [(0, 0, 800, 480)], opaque=True, extra=canvas)
+
+    def tick():
+        if p.winfo_exists():
+            p.refresh_extra()
+            app.root.after(500, tick)
+    app.root.after(500, tick)
+    return p
+
+
+# Own map: pictures for import (the viewer's choice of formats).
+USER_MAP_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif")
+
+
+def _user_map(app):
+    return app.hmi.settings.setdefault("user_map", {})
+
+
+def _user_map_dir(app):
+    viewer = sys.modules[type(app).__module__]
+    d = os.path.join(os.path.dirname(os.path.abspath(viewer.VIEWER_CONFIG_PATH)), "user_map")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def own_map(app):
+    """Menu_MAP_SETUP_USERMAP_MAIN "Own map": the active user map and its
+    status (170), Activate, Import map, Calibrate, Export map."""
+    fwh = app.hmi_fw
+    um = _user_map(app)
+
+    def status():
+        if not um.get("path"):
+            return fwh.text(207)
+        return fwh.text(206) if um.get("p1") and um.get("p2") else fwh.text(207)
+
+    def texts():
+        name = um.get("name") or "—"
+        size = um.get("size") or ""
+        return {"Text_2": fwh.text(170, name, size, status())}
+
+    def states():
+        has = bool(um.get("path"))
+        return {"ButtonActive_1": ("checked" if um.get("active") else "normal") if has else "disabled",
+                "ButtonCalibrate_1": "normal" if has else "disabled",
+                "ButtonExportMap_1": "normal" if has else "disabled"}
+
+    def refresh():
+        if p.winfo_exists():
+            p.set_content(texts(), states())
+
+    def activate():
+        um["active"] = not um.get("active")
+        app.hmi.save()
+        refresh()
+        app.hmi_map_option_changed()
+
+    def import_():
+        if um.get("path"):
+            popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_IMPORT_HINT",
+                  {"Button1_1": lambda: user_map_import(app, refresh)})
+        else:
+            user_map_import(app, refresh)
+
+    def export():
+        import shutil
+        name = um.get("name") or "user map"
+        try:
+            dst = os.path.join(app.sd_folder(), os.path.basename(um["path"]))
+            if os.path.abspath(dst) != os.path.abspath(um["path"]):
+                shutil.copyfile(um["path"], dst)
+            with open(os.path.splitext(dst)[0] + ".calib.json", "w", encoding="utf-8") as f:
+                import json
+                json.dump({k: um.get(k) for k in ("name", "p1", "p2")}, f, indent=1)
+            pu = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_EXPORT_COMPLETE")
+            pu.set_content({"Text_1": fwh.text(994, name)})
+        except OSError as e:
+            pu = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_EXPORT_FAILED")
+            pu.set_content({"Text_1": fwh.text(996, name, e.strerror or str(e))})
+    p = FwPanel(app, "Menu_MAP_SETUP_USERMAP_MAIN", handlers={
+        "ButtonActive_1": activate, "ButtonImportMap_1": import_,
+        "ButtonCalibrate_1": lambda: user_map_calibrate(app, refresh), "ButtonExportMap_1": export},
+        texts=texts(), states=states())
+    p.refresh_state = refresh
+    return p
+
+
+def user_map_import(app, on_done):
+    """Menu_MAP_SETUP_USERMAP_SD_IMPORT_SEL "Select own map for import": the
+    SD folder's pictures; the chosen one is copied in, uncalibrated."""
+    import shutil
+    folder = app.sd_folder()
+    try:
+        files = sorted(f for f in os.listdir(folder) if f.lower().endswith(USER_MAP_EXTS))
+    except OSError:
+        files = []
+
+    def pick(r):
+        name = files[r]
+        lst.destroy()
+        um = _user_map(app)
+        try:
+            dst = os.path.join(_user_map_dir(app), name)
+            shutil.copyfile(os.path.join(folder, name), dst)
+            with Image.open(dst) as im:
+                size = "%d x %d" % im.size
+        except (OSError, ValueError) as e:
+            pu = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_IMPORT_FAILED")
+            pu.set_content({"Text_1": app.hmi_fw.text(1002, name, getattr(e, "strerror", None) or str(e))})
+            return
+        um.clear()
+        um.update(name=os.path.splitext(name)[0], path=dst, size=size, active=False, p1=None, p2=None)
+        app.hmi.save()
+        app.hmi_map_option_changed()
+        pu = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_IMPORT_COMPLETE", {"Button1_1": on_done})
+        pu.set_content({"Text_1": app.hmi_fw.text(1000, um["name"])})
+        on_done()
+    lst = single_list(app, "Menu_MAP_SETUP_USERMAP_SD_IMPORT_SEL", None, files, pick)
+    return lst
+
+
+def user_map_calibrate(app, on_done):
+    """Menu_MAP_SETUP_USERMAP_CALIBRATE_MAIN: Calibration point 1 / 2, each
+    "Calibrated" or "Not calibrated"; a point opens the hint, then its
+    position on the picture, then its coordinates. Confirm closes."""
+    fwh = app.hmi_fw
+    um = _user_map(app)
+
+    def texts():
+        return {"Text_2": fwh.text(206 if um.get("p1") else 207),
+                "Text_3": fwh.text(206 if um.get("p2") else 207)}
+
+    def refresh():
+        if p.winfo_exists():
+            p.set_content(texts())
+        on_done()
+        app.hmi_map_option_changed()
+
+    def point(key, label_idx):
+        popup(app, "Overlay_PO_MAP_SETUP_USERMAP_CALIBRATE_HINT",
+              {"Button1_1": lambda: user_map_select_point(app, key, fwh.text(label_idx), refresh)})
+
+    def accept():
+        p.destroy()
+        on_done()
+    p = FwPanel(app, "Menu_MAP_SETUP_USERMAP_CALIBRATE_MAIN", handlers={
+        "ButtonCalibrate1_1": lambda: point("p1", 181), "ButtonCalibrate2_1": lambda: point("p2", 182),
+        "ButtonAccept_1": accept}, texts=texts())
+    return p
+
+
+def user_map_select_point(app, key, label, on_done):
+    """Menu_MAP_SETUP_USERMAP_CALIBRATE_SELECT_POINT "Move the cursor to <%1>.":
+    the picture fills the screen (zoom +/- around the cursor); a tap puts the
+    cursor there; OK goes on to the point's coordinates."""
+    um = _user_map(app)
+    try:
+        pic = Image.open(um["path"]).convert("RGBA")
+    except (OSError, KeyError):
+        return None
+    old = um.get(key) or {}
+    state = {"zoom": 1.0, "px": old.get("px", pic.width / 2.0), "py": old.get("py", pic.height / 2.0)}
+    cache = {}
+
+    def fit():
+        """Picture pixel -> 800x480 screen: scale and top-left, the cursor
+        point kept at the same place when zooming."""
+        base = min(800.0 / pic.width, 405.0 / pic.height)
+        k = base * state["zoom"]
+        cx, cy = 400.0, 75 + 202.0
+        if state["zoom"] == 1.0:
+            ox, oy = (800 - pic.width * k) / 2.0, 75 + (405 - pic.height * k) / 2.0
+        else:
+            ox, oy = cx - state["px"] * k, cy - state["py"] * k
+        return k, ox, oy
+
+    def layer(cw, ch):
+        sx, sy = cw / 800.0, ch / 480.0
+        k, ox, oy = fit()
+        w, h = max(1, int(pic.width * k * sx)), max(1, int(pic.height * k * sy))
+        if cache.get("size") != (w, h):
+            cache["size"], cache["img"] = (w, h), pic.resize((w, h), Image.LANCZOS)
+        out = [(cache["img"], int(ox * sx), int(oy * sy), w, h)]
+        cross = _crosshair_image(app, cw, ch)
+        if cross is not None:
+            cx, cy = (ox + state["px"] * k) * sx, (oy + state["py"] * k) * sy
+            out.append((cross, int(cx - cross.width / 2), int(cy - cross.height / 2), cross.width, cross.height))
+        return out
+
+    def tap(x, y):
+        k, ox, oy = fit()
+        state["px"] = max(0.0, min(pic.width, (x - ox) / k))
+        state["py"] = max(0.0, min(pic.height, (y - oy) / k))
+        p.refresh_extra()
+
+    def zoom(f):
+        state["zoom"] = max(1.0, min(8.0, state["zoom"] * f))
+        p.refresh_extra()
+
+    def ok():
+        p.destroy()
+        user_map_gps_data(app, key, label, state["px"], state["py"], on_done)
+    p = FwOverlay(app, "Menu_MAP_SETUP_USERMAP_CALIBRATE_SELECT_POINT", [(0, 0, 800, 480)], handlers={
+        "OK_Button_1": ok, "ZoomPlus_Button_1": lambda: zoom(2.0), "ZoomMinus_Button_1": lambda: zoom(0.5)},
+        texts={"LabelText_1": app.hmi_fw.text(185, label)}, opaque=True, extra=layer)
+    p.on_background_tap = tap
+    p.cursor = state
+    return p
+
+
+def _crosshair_image(app, cw, ch):
+    node = hfw.find_node(app.hmi_fw.screens[MAP_GPS_SCREEN], "Map_1") or {}
+    img = app.hmi_fw.skin.image(node.get("GraticuleAppearanceUp", 11007))
+    if img is None:
+        return None
+    sx, sy = cw / 800.0, ch / 480.0
+    return img.convert("RGBA").resize((max(1, int(img.width * sx)), max(1, int(img.height * sy))), Image.LANCZOS)
+
+
+def user_map_gps_data(app, key, label, px, py, on_done):
+    """Menu_MAP_SETUP_USERMAP_CALIBRATE_GPS_DATA "Enter coordinates of <%1>":
+    Latitude / Longitude (the _CALIBRATE_LAT / _LON spellers), Use current
+    position, OK stores the point (picture pixel -> lon / lat)."""
+    um = _user_map(app)
+    old = um.get(key) or {}
+    lon0, lat0 = app.hmi_view_center() if app.center_lon is not None else (0.0, 0.0)
+    val = {"lat": old.get("lat", lat0), "lon": old.get("lon", lon0)}
+
+    def texts():
+        return {"LabelText_1": app.hmi_fw.text(183, label),
+                "Text_2": hmi.format_dms(val["lat"], "N", "S"), "Text_1": hmi.format_dms(val["lon"], "E", "W")}
+
+    def spell(which):
+        def set_(v):
+            val[which] = v
+            p.set_content(texts())
+        gps_speller(app, which, val[which], set_,
+                    screen="Menu_MAP_SETUP_USERMAP_CALIBRATE_LAT" if which == "lat" else
+                    "Menu_MAP_SETUP_USERMAP_CALIBRATE_LON")
+
+    def here():
+        if app.center_lon is not None:
+            val["lon"], val["lat"] = app.car_position()
+            p.set_content(texts())
+
+    def ok():
+        um[key] = {"px": round(px, 2), "py": round(py, 2), "lon": round(val["lon"], 6), "lat": round(val["lat"], 6)}
+        app.hmi.save()
+        p.destroy()
+        on_done()
+    p = FwPanel(app, "Menu_MAP_SETUP_USERMAP_CALIBRATE_GPS_DATA", handlers={
+        "ButtonLatitude_1": lambda: spell("lat"), "ButtonLongitude_1": lambda: spell("lon"),
+        "ButtonPosition_1": here, "ButtonOK_1": ok}, texts=texts())
+    p.values = val
+    return p
+
+
+# ------------------------------------------------- map bar Extras, lane guidance
+
+def lane_guidance_on(app):
+    """Nav_Guidance_LaneGuidanceState: on by default (VisualLaneGuidanceHandler
+    LANE_GUIDANCE_STATE_DEFAULT_VALUE = 1), kept across restarts."""
+    return bool(app.hmi.settings.get("lane_guidance", True))
+
+
+def lane_guidance_shown(app):
+    """When the lane plate may show (VisualLaneGuidanceHandler.
+    updateLanePlateInfo): lane guidance on, guidance running and on the route
+    (GUIDANCE_STATUS_ON_ROUTE). The firmware also waits for the manoeuvre's
+    announcement window; the viewer uses guidance_info()'s distance instead."""
+    if not lane_guidance_on(app) or not app.hmi.guidance or getattr(app, "route", None) is None:
+        return False
+    return getattr(app, "_route_off_since", None) is None
+
+
+def set_lane_guidance(app, on):
+    app.hmi.settings["lane_guidance"] = bool(on)
+    app.hmi.save()
+    for w in app.hmi_widgets:
+        bar = getattr(w, "map_bar", None)
+        if bar is not None:
+            bar._lanes_shown = None
+            bar._update_lanes()
+
+
+def lane_guidance_off_popup(app):
+    """Overlay_PO_MAP_PU_LANEGUIDANCE "Switch off lane guidance?": Switch off /
+    Cancel."""
+    return popup(app, "Overlay_PO_MAP_PU_LANEGUIDANCE", {"Button1_1": lambda: set_lane_guidance(app, False)})
+
+
+def map_extras(app):
+    """The map bar's Extras button (ControlBar_FktButton): GUI_PushUp_Dynamic_Map,
+    rows of the firmware's list items: Day/night | Switch off display, Change
+    position (greyed: its function isn't known), Split-screen | Lane guidance
+    (check boxes), Destination view | POI selection. A tap outside closes it."""
+    for w in list(app.hmi_widgets):
+        if getattr(w, "is_pushup", False):
+            w.destroy()
+            return None
+    fwh = app.hmi_fw
+    screen = "GUI_PushUp_Dynamic_Map"
+    tpls = fwh.templates(screen, "PushUpList_9")
+    tx = fwh.text
+    rows = [(tx(174), tx(140)), (tx(177),), (tx(172), tx(173)), (tx(176), tx(175))]
+    st = app.hmi.settings
+
+    def button_states():
+        has_dest = app.hmi.destination is not None
+        return {1: {"Element1_32": "disabled"},
+                2: {"Element1_31": "checked" if st.get("split_screen") else "normal",
+                    "Element2_2": "checked" if lane_guidance_on(app) else "normal"},
+                3: {"Element1_30": "normal" if has_dest else "disabled"}}
+
+    def refresh():
+        if p.winfo_exists():
+            p.set_content(lists={"PushUpList_9": dict(p.lists["PushUpList_9"], button_states=button_states())})
+
+    def day_night():
+        p.destroy()
+        cur = app.palette_var.get()
+        st["day_night"] = "Night" if cur == "Day" else "Day"
+        app.hmi.save()
+        app.hmi_apply_day_night()
+
+    def pick(r):
+        ev = getattr(p, "last_event", None)
+        if ev == "MAP_ControlBar_XTRA_DN":
+            day_night()
+        elif ev == "Dark_Button":
+            p.destroy()
+            app.hmi_display_off()
+        elif ev == "MAP_ControlBar_XTRA_Splitscreen":
+            st["split_screen"] = not st.get("split_screen")
+            app.hmi.save()
+            app.hmi_split_screen_changed()
+            refresh()
+        elif ev == "MAP_ControlBar_XTRA_Lane_Guidance":
+            set_lane_guidance(app, not lane_guidance_on(app))
+            refresh()
+        elif ev == "MAP_ControlBar_XTRA_Destination_View":
+            p.destroy()
+            d = app.hmi.destination
+            if d:
+                app.hmi_show_on_map(d["lon"], d["lat"])
+        elif ev == "MAP_ControlBar_XTRA_POI":
+            # the unit opens Menu_MAP_SETUP_POI_SELECT (a category browser the
+            # viewer doesn't draw); here: POIs on the map on / off, as Setup
+            # Map "Select map details"
+            p.destroy()
+            app.show_pois_var.set(not app.show_pois_var.get())
+            app.hmi_map_option_changed()
+    p = FwOverlay(app, screen, [(0, 0, 800, 480)], handlers={"PushUpList_9": pick},
+                  lists={"PushUpList_9": {"templates": tpls, "rows": rows, "button_states": button_states()}})
+    p.is_pushup = True
+    p.on_background_tap = lambda x, y: p.destroy()
     return p

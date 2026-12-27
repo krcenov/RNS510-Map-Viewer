@@ -159,6 +159,9 @@ class Router:
         self.blocked_keys = set()
         self.blocked_pts = None      # their points (lon, lat array), for the generalized layers
         self._blocked_cache = {}
+        # Avoided areas: (x0, y0, x1, y1) in key units; a segment with an end
+        # inside one costs BLOCK_PENALTY times as much.
+        self.avoid_rects = []
         recs = data.si_records
         l2r, r2l = data.si_drivable_arrays()
         toll = np.fromiter((bool(r.toll_road or r.toll_vignette) for r in recs), dtype=bool, count=len(recs))
@@ -169,6 +172,14 @@ class Router:
         self.blocked_keys = set(keys)
         self.blocked_pts = np.asarray(points, dtype=float) if len(points) else None
         self._blocked_cache = {}
+
+    def set_avoid_areas(self, areas):
+        """Avoided areas: [(lon0, lat0, lon1, lat1)] in degrees."""
+        self.avoid_rects = [(min(a[0], a[2]) * 1e5, min(a[1], a[3]) * 1e5, max(a[0], a[2]) * 1e5,
+                             max(a[1], a[3]) * 1e5) for a in areas]
+
+    def _in_avoided(self, k):
+        return any(x0 <= k[0] <= x1 and y0 <= k[1] <= y1 for x0, y0, x1, y1 in self.avoid_rects)
 
     def _runs_along_block(self, tg, i):
         """A generalized-layer segment running along a blocked stretch (two
@@ -393,7 +404,8 @@ class Router:
                     if v == u:
                         continue
                     blocked = ((u in self.blocked_keys and v in self.blocked_keys)
-                               or (self.blocked_pts is not None and self._runs_along_block(tg, i)))
+                               or (self.blocked_pts is not None and self._runs_along_block(tg, i))
+                               or (self.avoid_rects and (self._in_avoided(u) or self._in_avoided(v))))
                     sig = (v, round(tg.length[i]))
                     if sig in seen:
                         continue          # the same segment stored in two tiles
@@ -486,7 +498,8 @@ class Router:
                 v = tg.b[i] if fwd else tg.a[i]
                 if v == u or key_dist_m(v, a) + key_dist_m(v, b) > limit_m:
                     continue
-                blocked = u in self.blocked_keys and v in self.blocked_keys
+                blocked = ((u in self.blocked_keys and v in self.blocked_keys)
+                           or (self.avoid_rects and (self._in_avoided(u) or self._in_avoided(v))))
                 sig = (v, round(tg.length[i]))
                 if sig in seen:
                     continue

@@ -1,189 +1,64 @@
 """
-parcel_reader.py -- decode the real internal structure of one MP0
-(MAP_COMPRESSED) tile / parcel: positions, segments, nodes, shapes and
-address lists.
+parcel_reader.py -- reads the inside of an `eeuz.mp0` / `eeuz.mg1`..`mg4`
+map tile (a "parcel", after zlib decompression): the section header, the
+road geometry (positions, segments, nodes, shapes), address lists, and the
+attribute sections (speed limits, time restrictions, signposts, traffic
+signs, overtaking, z-levels, lanes, turn restrictions).
 
-Why this exists
----------------
-`research/map_compressed_reader.py` reads the *container* (directory, kd
-geo-index, zlib streams) and then treats the first coordinate region of a
-decompressed tile as a sequence of "feature" polylines.  That is not what
-the payload actually is.  The decompressed blob begins with a fixed
-326-byte parcel header (`pcl_offs` in `eeu.mod`'s schema) whose entries
-point at *sections*; the first section is the parcel's **positions array**
-(the node coordinates), not a road polyline.  A road polyline is built per
-segment as `left_position + shape_deltas + right_position`; the connectivity
-comes from the `nodes` section.
+The format is described on the project wiki: "Parcel Core Sections",
+"Parcel Header (pcl_offs)" and the pages linked from them. Coordinates are
+in 1/100000 degree throughout.
 
-This module is a standalone, dependency-free port of the parts of
-`DBAL.OUT` that decode those sections.  It was developed in a separate
-project that ported the relevant functions 1:1 and checked them against a
-Unicorn emulator executing the real PowerPC code; the function addresses
-below refer to `dbal/V010_015/DBAL.OUT` from the reference disc.
-
-Verified DBAL.OUT functions (Hex-Rays/IDA addresses, image base 0x08000000)
------------------------------------------------------------------------
-  db_upack_positions         0x08060598
-  db_upack_exc_positions     0x08060994
-  db_upack_segs              0x08061cc4
-  db_upack_segment_data      0x08061774
-  db_upack_nodes             0x08061148
-  db_upack_shape             0x08062608   (uncompressed shape_size[] + i16)
-  db_upack_shape_compressed_fast 0x08062804 (bit-packed variant; NOT used by
-                                              this section on the reference disc)
-  db_upack_parcel            0x0806652c
-  db_seg_and_shape_main      0x08073... (see the project notes)
-
-Parcel header
--------------
-The first four bytes of a decompressed blob are the first `(offset,
-count)` pair; that offset is 326 on every layer sampled (mp0, mg1..mg4),
-which is where section 0 starts and therefore also the header size.  It
-is NOT a magic number, although it looks like one (`0x0146`) because it
-is constant.  The pairs are relative to the blob start:
-
-    index 0  positions
-    index 2  exc_positions
-    index 4  nodes
-    index 5  segments
-    index 16 shapes
-
-Index 1 is `alt`, 3 is `exc_alt`; the other indices are other DBAL sections
-(turn restrictions, drivable times, signs, addresses, ADAS, lanes, ...).
-Only the five sections above are decoded here.  The whole 326-byte header
-is read by `read_pcl_offs()` (field names from `eeu.mod`'s `pcl_offs`);
-past entry 16 it is not a uniform run of `(offset,count)` pairs.
-
-Positions section
------------------
-A sequence of blocks; each block is
-
-    uint16 n_deltas
-    int32  anchor_lon
-    int32  anchor_lat
-    n_deltas * (int16 dlon, int16 dlat)   # cumulative from the anchor
-
-and the sum `1 + n_deltas` over blocks equals the section's `count`.
-Coordinates are 1/100000 degree.
-
-Segments section
-----------------
-Variable-length records, decoded exactly as `db_upack_segment_data`:
-
-    b0: bit0 has_left, bit1 has_right, bit2 has_restr,
-        bits3-4 ext_count, bits5-7 low 3 bits of the seginfo index
-    ext_count bytes: high bits of the index:
-        idx = (b0 >> 5) | (byte[k] << (3 + 8*k))
-    if bit2: restr_left (u8), restr_right (u8)
-    if bit0: left_node  (u16 LE)
-    if bit1: right_node (u16 LE)
-    3 bytes: length (u24 LE, in feet: / FEET_PER_METRE for metres)
-    1 byte: tail, always 0x00 on the reference disc
-
-`hasShape` is the segment's ORDINAL (`seg_index < shape_count`), not a
-field.  The node lists then overwrite `left_node`/`right_node`; see below.
-
-Nodes section
--------------
-Each entry is one `uint8 info0`:
-
-    count = info0 & 0x0F
-    short (count <= 4): 10 bytes
-        info0, nodeinfo1, count * u16 LE segment indices
-        hands = info0 >> 4
-        node id increments by 1
-    long  (count > 4): 20 bytes (two 10-byte slots in the in-memory array)
-        info0, lHands, nodeinfo2, nodeinfo3, 8 * u16 LE segment indices
-        hands = lHands
-        node id increments by 2
-
-For each slot i: `seg_idx = u16 & 0x0FFF`; `hands` bit i selects
-right (1) or left (0); the segment's left/right node becomes the node id.
-This is the real topology/adjacency of the parcel.
-
-Shapes section
---------------
-`count + 1` uint16 LE bounds, relative to the section start; bounds[0] is
-`2 * (count + 1)`.  Shape i is the `int16` pairs from `bounds[i] & ~1` to
-`bounds[i+1] & ~1`, four bytes per point.  Deltas are cumulative from the
-segment's left node and use the same 1/100000 degree unit.
-
-Address lists (bonus, partial)
------------------------------
-The same header's sections 7/8/9 are `abs_addr`, `short_addr`, `long_addr`
-records carrying `(segment_index, name_info, road_id)`.  `road_id` indexes
-`eeu.rd` (67-byte records at offset 94), which is where street names live.
-
-`abs_addr` (7-byte records) is validated end-to-end.  `short_addr` (11) and
-`long_addr` (13) decode the first `count` records only: their sections can
-contain trailing data that is not decoded here.
+Command line:
+    py research/parcel_reader.py --file EEUZ.MP0 --index 170360 --sections --polylines
 """
-from __future__ import annotations
+from __future__ import annotations  # noqa: F404
+import argparse, json, os, struct, sys, zlib  # noqa: E401
+from typing import Iterable, Iterator, Sequence  # noqa: F401
 
-import argparse
-import json
-import os
-import struct
-import sys
-import zlib
-from typing import Iterable, Iterator, Sequence
+# The first 17 (offset, count) pairs of the parcel header, and where the
+# core sections sit among them.
+HEADER_ENTRIES = 17   # (offset, count) pairs at the start of the header
+(TAB_POSITIONS, TAB_EXC_POSITIONS, TAB_NODES, TAB_SEGMENTS,
+ TAB_ABS_ADDR, TAB_SHORT_ADDR, TAB_LONG_ADDR, TAB_SHAPES) = (0, 2, 4, 5, 7, 8, 9, 16)
 
-# ---------------------------------------------------------------------------
-# Parcel header
-# ---------------------------------------------------------------------------
-HEADER_ENTRIES = 17
-TAB_POSITIONS = 0
-TAB_EXC_POSITIONS = 2
-TAB_NODES = 4
-TAB_SEGMENTS = 5
-TAB_SHAPES = 16
-TAB_ABS_ADDR = 7
-TAB_SHORT_ADDR = 8
-TAB_LONG_ADDR = 9
+# Directory table offsets of the five road layers on the reference disc;
+# find_catalog() locates them on any disc.
+LAYER_CATALOGS = dict(enumerate(zip(
+    ('DB/EEUZ.MP0', 'DB/EEUZ.MG1', 'DB/EEUZ.MG2', 'DB/EEUZ.MG3', 'DB/EEUZ.MG4'),
+    (0x26CF63, 0x0CD9F3, 0x06EDFA, 0x036E0B, 0x0156F6))))
 
-# Reference disc directory table offsets (table of 8-byte entries
-# (file_offset, decompressed_size, compressed_size)).  They can also be
-# found automatically with find_catalog().
-LAYER_CATALOGS = {
-    0: ('DB/EEUZ.MP0', 0x26CF63),
-    1: ('DB/EEUZ.MG1', 0x0CD9F3),
-    2: ('DB/EEUZ.MG2', 0x06EDFA),
-    3: ('DB/EEUZ.MG3', 0x036E0B),
-    4: ('DB/EEUZ.MG4', 0x0156F6),
-}
-
-TABLE_ENTRY = struct.Struct('<IHH')  # offset, decompressed_len, compressed_len
+# A directory record: tile file offset, decompressed and compressed size.
+TABLE_ENTRY = struct.Struct('<IHH')
 
 # Segment `length` is in feet (matches the polyline length x 3.2808 on all
 # layers).
 FEET_PER_METRE = 3.28084
 
-
-def u32(x: int) -> int:
-    return x & 0xFFFFFFFF
+_PAIR = struct.Struct('<HH')
 
 
-# ---------------------------------------------------------------------------
-# Header / section table
-# ---------------------------------------------------------------------------
-def read_header(blob: bytes) -> dict:
-    """Return the five section descriptors plus the raw first 17 pairs."""
-    if len(blob) < 4 * HEADER_ENTRIES:
-        raise ValueError(f'parcel too short: {len(blob)} bytes')
-    table = [struct.unpack_from('<HH', blob, 4 * i)
-             for i in range(HEADER_ENTRIES)]
-    header_size = table[0][0]
-    if header_size < 4 * HEADER_ENTRIES or header_size > len(blob):
-        raise ValueError(f'implausible parcel header size {header_size}')
-    return {
-        'header_size': header_size,
-        'table': table,
-        'positions': table[TAB_POSITIONS],
-        'exc_positions': table[TAB_EXC_POSITIONS],
-        'nodes': table[TAB_NODES],
-        'segments': table[TAB_SEGMENTS],
-        'shapes': table[TAB_SHAPES],
-    }
+def u32(x: int) -> int:  # noqa: D103
+    """`x` as an unsigned 32-bit value."""
+    return x % 0x100000000
+
+
+# ===== header and section table =====
+def read_header(blob: bytes) -> dict:  # noqa: C901
+    """The first HEADER_ENTRIES (offset, count) pairs of the parcel header
+    ('table') and the five core sections picked out of them."""
+    need = HEADER_ENTRIES * _PAIR.size
+    if len(blob) < need:
+        raise ValueError('a parcel needs %d header bytes, got %d' % (need, len(blob)))
+    pairs = [_PAIR.unpack_from(blob, k * _PAIR.size) for k in range(HEADER_ENTRIES)]
+    size = pairs[TAB_POSITIONS][0]          # positions come right after the header
+    if not need <= size <= len(blob):
+        raise ValueError(f'implausible parcel header size {size}')
+    out = {'header_size': size, 'table': pairs}
+    for key, k in (('positions', TAB_POSITIONS), ('exc_positions', TAB_EXC_POSITIONS),
+                   ('nodes', TAB_NODES), ('segments', TAB_SEGMENTS), ('shapes', TAB_SHAPES)):
+        out[key] = pairs[k]
+    return out
 
 
 # Full `pcl_offs` header, as named by eeu.mod's schema: 89 uint16 fields,
@@ -238,7 +113,7 @@ def read_pcl_offs(blob: bytes) -> dict:
     node_radius_present, `no_of_segments`, `no_of_shape_points`) and
     `node_radius_total_cnt` / `no_of_segs_with_node_radius`."""
     if len(blob) < PCL_OFFS_SIZE:
-        raise ValueError(f'parcel too short: {len(blob)} bytes')
+        raise ValueError('a parcel needs %d header bytes, got %d' % (PCL_OFFS_SIZE, len(blob)))
     v = _PCL_OFFS.unpack_from(blob, 0)
     n = len(PCL_OFFS_FIELDS)
     out = dict(zip(PCL_OFFS_FIELDS, v[:n]))
@@ -289,266 +164,165 @@ def section_sizes(blob: bytes, table: Sequence[tuple], indices: Sequence[int]) -
     return out
 
 
-def _section_size(blob: bytes, table: Sequence[tuple], index: int) -> int:
-    """Section end = nearest larger offset among ALL non-empty sections of
-    the full header (not just entries 0..16: on mg layers turn restrictions
-    or drivable data can follow the segments)."""
-    off = table[index][0]
-    if len(blob) < PCL_OFFS_SIZE:
-        later = [table[j][0] for j in range(HEADER_ENTRIES)
-                 if table[j][1] and table[j][0] > off]
+def _section_size(blob: bytes, table: Sequence[tuple],
+                  index: int) -> int:
+    """Bytes of section `index` of `table`: up to the next section that
+    starts after it, looking at every non-empty section of the whole header
+    (the order in the blob is not the header order), else to the end."""
+    start = table[index][0]
+    if len(blob) >= PCL_OFFS_SIZE:
+        starts = [o for _, o, _ in section_offsets(blob)]
     else:
-        later = [o for _, o, _ in section_offsets(blob) if o > off]
-    return (min(later) - off) if later else (len(blob) - off)
+        starts = [o for o, n in table[:HEADER_ENTRIES] if n]
+    end = min((o for o in starts if o > start), default=len(blob))
+    return end - start
 
 
-# ---------------------------------------------------------------------------
-# Positions
-# ---------------------------------------------------------------------------
-def decode_positions(blob: bytes, offset: int, size: int,
-                     count: int) -> list[tuple[int, int]]:
-    """Decode positions/exc_positions into a list of `(lon, lat)`.
-
-    Raises ValueError if the section does not produce exactly `count`
-    points or if a block overruns the section.
-    """
-    end = offset + size
-    pos = offset
-    points: list[tuple[int, int]] = []
-    while pos + 10 <= end and len(points) < count:
-        n = struct.unpack_from('<H', blob, pos)[0]
-        if pos + 10 + 4 * n > end:
-            raise ValueError(f'position block at {pos} overruns section')
-        lon, lat = struct.unpack_from('<ii', blob, pos + 2)
-        pos += 10
-        points.append((lon, lat))
-        for _ in range(n):
-            dlon, dlat = struct.unpack_from('<hh', blob, pos)
-            pos += 4
+# ===== core sections =====
+def decode_positions(blob: bytes, offset: int, size: int, count: int) -> list[tuple[int, int]]:
+    """A positions (or exc_positions) section: blocks of `u16 n`, an i32
+    (lon, lat) anchor and n cumulative i16 (dlon, dlat) steps; `count`
+    points in all."""
+    pts: list[tuple[int, int]] = []
+    p, stop = offset, offset + size
+    while len(pts) < count and p + 10 <= stop:
+        n, lon, lat = struct.unpack_from('<Hii', blob, p)
+        p += 10
+        pts.append((lon, lat))
+        steps = min(n, (stop - p) // 4)
+        for dlon, dlat in struct.iter_unpack('<hh', blob[p:p + 4 * steps]):
             lon += dlon
             lat += dlat
-            points.append((lon, lat))
-    if len(points) != count:
-        raise ValueError(f'positions: decoded {len(points)} of {count}')
-    return points
+            pts.append((lon, lat))
+        p += 4 * steps
+        if steps < n:
+            break
+    return pts[:count]
 
 
-# ---------------------------------------------------------------------------
-# Segments
-# ---------------------------------------------------------------------------
-def decode_segments(blob: bytes, offset: int, size: int,
-                    count: int, shape_count: int = 0
-                    ) -> tuple[list[dict], bytes]:
-    """Decode `count` variable-length segment records.
-
-    Returns `(segments, trailing)`.  On the most-detailed layer (`mp0`) the
-    section is consumed exactly.  On generalized layers (`mg1`..`mg4`) with
-    no shapes, a separate section can follow the last segment (not decoded
-    here; possibly signs/turn restrictions); it is returned as `trailing`
-    rather than treated as a malformed record.
-    """
-    end = offset + size
-    pos = offset
-    out = []
-    for seg in range(count):
-        if pos >= end:
-            raise ValueError(f'segment {seg}: section ended early')
-        b0 = blob[pos]
-        pos += 1
-        ext_count = (b0 >> 3) & 3
-        idx = b0 >> 5
-        for k in range(ext_count):
-            idx |= blob[pos] << (3 + 8 * k)
-            pos += 1
-        restr_left = restr_right = 0
-        left = right = 0
-        if b0 & 4:
-            if pos + 2 > end:
-                raise ValueError(f'segment {seg}: truncated restr')
-            restr_left, restr_right = blob[pos], blob[pos + 1]
-            pos += 2
-        if b0 & 1:
-            left = struct.unpack_from('<H', blob, pos)[0]
-            pos += 2
-        if b0 & 2:
-            right = struct.unpack_from('<H', blob, pos)[0]
-            pos += 2
-        if pos + 4 > end:
-            raise ValueError(f'segment {seg}: truncated length/tail')
-        length = blob[pos] | (blob[pos + 1] << 8) | (blob[pos + 2] << 16)
-        pos += 3
-        tail = blob[pos]
-        pos += 1
-        if tail != 0:
-            raise ValueError(f'segment {seg}: non-zero tail {tail:#x}')
-        out.append({
-            'seg': seg,
-            'seginfo_index': idx,
-            'marker': b0 & 3,
-            'has_left': bool(b0 & 1),
-            'has_right': bool(b0 & 2),
-            'has_restr': bool(b0 & 4),
-            'restr_left': restr_left,
-            'restr_right': restr_right,
-            'left_node': left,
-            'right_node': right,
-            'length': length,
-            'hasShape': seg < shape_count,
-        })
-    if pos > end:
-        raise ValueError(f'segments: overran section by {pos - end} bytes')
-    trailing = blob[pos:end]
-    if trailing and shape_count:
-        # On shapes-bearing layers the section is consumed exactly; a tail
-        # here would mean the record layout changed, so fail loudly.
-        raise ValueError(f'segments: {len(trailing)} unexpected trailing bytes')
-    return out, trailing
+def decode_segments(blob: bytes, offset: int, size: int, count: int,
+                    shape_count: int = 0) -> tuple[list[dict], bytes]:
+    """The segment records (eeu.mod seginfo0 layout: marker bits for the
+    two ends, turn-restriction bit, extension bytes of the seginfo index,
+    optional restriction bytes and end node ids, u24 length + one byte).
+    Returns the segments and any bytes left in the section after them."""
+    segs: list[dict] = []
+    p, stop = offset, offset + size
+    for k in range(count):
+        if p >= stop:
+            break
+        info = blob[p]
+        p += 1
+        idx = info >> 5
+        for e in range((info >> 3) & 3):
+            idx |= blob[p] << (3 + 8 * e)
+            p += 1
+        seg = {'seg': k, 'seginfo_index': idx, 'marker': info & 3,
+               'has_left': bool(info & 1), 'has_right': bool(info & 2), 'has_restr': bool(info & 4),
+               'restr_left': 0, 'restr_right': 0, 'left_node': 0, 'right_node': 0}
+        if info & 4:
+            seg['restr_left'], seg['restr_right'] = blob[p], blob[p + 1]
+            p += 2
+        if info & 1:
+            seg['left_node'] = struct.unpack_from('<H', blob, p)[0]
+            p += 2
+        if info & 2:
+            seg['right_node'] = struct.unpack_from('<H', blob, p)[0]
+            p += 2
+        seg['length'] = int.from_bytes(blob[p:p + 3], 'little')
+        p += 4
+        seg['hasShape'] = k < shape_count
+        segs.append(seg)
+    return segs, bytes(blob[p:stop])
 
 
-# ---------------------------------------------------------------------------
-# Nodes / topology
-# ---------------------------------------------------------------------------
-def assign_nodes(blob: bytes, offset: int, size: int,
-                 segments: list[dict]) -> tuple[list[dict], int]:
-    """Apply `db_upack_nodes`: node lists overwrite segment left/right."""
-    end = offset + size
-    pos = offset
-    node_id = 0
-    nodes = []
-    while pos < end:
-        info0 = blob[pos]
-        count = info0 & 0x0F
-        if count > 4:
-            if pos + 20 > end:
-                raise ValueError(f'node at {pos}: truncated long record')
-            hands = blob[pos + 1]
-            info = blob[pos + 2]
-            slots = [struct.unpack_from('<H', blob, pos + 4 + 2 * k)[0]
-                     for k in range(8)]
-            step, delta = 20, 2
+def assign_nodes(blob: bytes, offset: int, size: int, segments: list[dict]) -> tuple[list[dict], int]:
+    """Walk the nodes section: each node lists the segments meeting there
+    and which end of each (`hands` bit set = right end); the segment's node
+    id for that end is set to the node. Short records (up to 4 slots) take
+    10 bytes and one node id, long ones 20 bytes and two. Returns the nodes
+    and the node id after the last one."""
+    nodes: list[dict] = []
+    p, stop = offset, offset + size
+    nid = 0
+    while p + 10 <= stop:
+        info = blob[p]
+        n = info & 0x0F
+        wide = n > 4
+        if wide:
+            if p + 20 > stop:
+                break
+            hands, meta, first, width, ids = blob[p + 1], blob[p + 2], p + 4, 20, 2
         else:
-            if pos + 10 > end:
-                raise ValueError(f'node at {pos}: truncated short record')
-            hands = info0 >> 4
-            info = blob[pos + 1]
-            slots = [struct.unpack_from('<H', blob, pos + 2 + 2 * k)[0]
-                     for k in range(count)]
-            step, delta = 10, 1
+            hands, meta, first, width, ids = info >> 4, blob[p + 1], p + 2, 10, 1
         refs = []
-        for i, slot in enumerate(slots[:count]):
-            seg_idx = slot & 0x0FFF
-            side = 'right' if (hands >> i) & 1 else 'left'
-            refs.append((seg_idx, side))
-            if seg_idx >= len(segments):
-                raise ValueError(
-                    f'node {node_id}: segment index {seg_idx} >= '
-                    f'{len(segments)}')
-            segments[seg_idx]['left_node' if side == 'left'
-                             else 'right_node'] = node_id
-        nodes.append({
-            'node': node_id,
-            'count': count,
-            'hands': hands,
-            # s/lRank: the coarsest road layer (0 = mp0 only .. 4 = mg4) that
-            # also has a node at this coordinate; s/lDepth: not established.
-            'rank': info & 7,
-            'depth': info >> 3,
-            'refs': refs,
-            'long': count > 4,
-        })
-        node_id += delta
-        pos += step
-    if pos != end:
-        raise ValueError(f'nodes: consumed {pos - offset} of {size} bytes')
-    return nodes, node_id
+        for slot in range(min(n, 8)):
+            si = struct.unpack_from('<H', blob, first + 2 * slot)[0] & 0x0FFF
+            end = 'right' if hands >> slot & 1 else 'left'
+            refs.append((si, end))
+            if si < len(segments):
+                segments[si][end + '_node'] = nid
+        nodes.append({'node': nid, 'count': n, 'hands': hands, 'rank': meta & 7, 'depth': meta >> 3,
+                      'refs': refs, 'long': wide})
+        nid += ids
+        p += width
+    return nodes, nid
 
 
-# ---------------------------------------------------------------------------
-# Shapes
-# ---------------------------------------------------------------------------
-def decode_shapes(blob: bytes, offset: int, count: int) -> list[list[tuple[int, int]]]:
-    """Decode `count` shapes; each is a list of cumulative `(dlon, dlat)`."""
-    if count == 0:
+def decode_shapes(blob: bytes, offset: int,
+                  count: int) -> list[list[tuple[int, int]]]:
+    """The shapes section: count + 1 u16 bounds (relative to the section,
+    low bit masked), then shape i = the i16 (dlon, dlat) pairs between
+    bounds i and i + 1."""
+    if count <= 0:
         return []
-    bounds = [struct.unpack_from('<H', blob, offset + 2 * i)[0]
-              for i in range(count + 1)]
-    expected_first = 2 * (count + 1)
-    if bounds[0] != expected_first:
-        raise ValueError(f'shapes: first bound {bounds[0]} != {expected_first}')
+    marks = struct.unpack_from('<%dH' % (count + 1), blob, offset)
     shapes = []
-    for i in range(count):
-        a = bounds[i] & 0xFFFE
-        b = bounds[i + 1] & 0xFFFE
-        if b < a or (b - a) % 4:
-            raise ValueError(f'shape {i}: bad bounds {a}..{b}')
-        pts = [struct.unpack_from('<hh', blob, offset + p)
-               for p in range(a, b, 4)]
-        shapes.append(pts)
-    return shapes
+    for a, b in zip(marks, marks[1:]):
+        lo, hi = offset + (a & ~1), offset + (b & ~1)
+        shapes.append(list(struct.iter_unpack('<hh', blob[lo:hi])) if hi > lo else [])
+    return shapes  # one list per shape
 
 
-# ---------------------------------------------------------------------------
-# Address lists
-# ---------------------------------------------------------------------------
-def decode_abs_addr(blob: bytes, table: Sequence[tuple],
-                    limit: int | None = None) -> list[dict]:
-    """Section 7: 7-byte `(seg_idx u16, name_info u8, road_id u32)`."""
-    off, count = table[TAB_ABS_ADDR]
-    if not count:
-        return []
+def _address_records(blob: bytes, table: Sequence[tuple], index: int, width: int,
+                     limit: int | None):
+    """(record start, record bytes) of a fixed-width address list."""
+    start, n = table[index]
+    if not n:
+        return
+    if limit is not None:
+        n = min(n, limit)
+    n = min(n, _section_size(blob, table, index) // width)
+    for k in range(n):
+        yield blob[start + k * width:start + (k + 1) * width]
+
+
+def decode_abs_addr(blob: bytes, table: Sequence[tuple], limit: int | None = None) -> list[dict]:
+    """abs_addr: 7-byte records, u16 segment, u8 name info, u32 eeu.rd road id."""
+    return [dict(zip(('seg', 'name_info', 'road_id'), struct.unpack('<HBI', r)))
+            for r in _address_records(blob, table, TAB_ABS_ADDR, 7, limit)]
+
+
+def decode_short_addr(blob: bytes, table: Sequence[tuple], limit: int | None = None) -> list[dict]:
+    """short_addr: 11-byte records, the abs_addr fields then a house-number
+    range: u8 flags (bit 6 is the count's ninth bit), u8 count, u16 first
+    number."""
     out = []
-    for k in range(count if limit is None else min(count, limit)):
-        p = off + 7 * k
-        if p + 7 > len(blob):
-            break
-        seg, ni, rid = struct.unpack_from('<HBI', blob, p)
-        out.append({'seg': seg, 'name_info': ni, 'road_id': rid})
+    for r in _address_records(blob, table, TAB_SHORT_ADDR, 11, limit):
+        seg, ni, rid, flags, cnt, base = struct.unpack('<HBIBBH', r)
+        out.append({'seg': seg, 'name_info': ni, 'road_id': rid, 'flags': flags,
+                    'number': base, 'count': cnt | (flags & 0x40) << 2})
     return out
 
 
-def decode_short_addr(blob: bytes, table: Sequence[tuple],
-                      limit: int | None = None) -> list[dict]:
-    """Section 8: first `count` 11-byte short addresses (partial).
-
-    The section can contain trailing data after these records; it is not
-    decoded here.
-    """
-    off, count = table[TAB_SHORT_ADDR]
-    if not count:
-        return []
+def decode_long_addr(blob: bytes, table: Sequence[tuple], limit: int | None = None) -> list[dict]:
+    """long_addr: 13-byte records, the abs_addr fields then u8 flags, u8 high
+    byte of the first number, u16 its low word, u16 count (as c / d / ext)."""
     out = []
-    for k in range(count if limit is None else min(count, limit)):
-        p = off + 11 * k
-        if p + 11 > len(blob):
-            break
-        seg, ni, rid, flags, n, number = struct.unpack_from('<HBIBBH',
-                                                            blob, p)
-        out.append({
-            'seg': seg, 'name_info': ni, 'road_id': rid, 'flags': flags,
-            'number': number | ((flags & 0x30) << 12),
-            'count': n | (((flags >> 6) & 1) << 8),
-        })
-    return out
-
-
-def decode_long_addr(blob: bytes, table: Sequence[tuple],
-                     limit: int | None = None) -> list[dict]:
-    """Section 9: first `count` 13-byte long addresses (partial)."""
-    off, count = table[TAB_LONG_ADDR]
-    if not count:
-        return []
-    out = []
-    for k in range(count if limit is None else min(count, limit)):
-        p = off + 13 * k
-        if p + 13 > len(blob):
-            break
-        seg, ni, rid, flags, ext, c, d = struct.unpack_from(
-            '<HBI B B H H', blob, p)
-        out.append({
-            'seg': seg, 'name_info': ni, 'road_id': rid, 'flags': flags,
-            'ext': ext, 'c': c, 'd': d,
-            'number': c | (ext << 16) | ((flags & 0x30) << 20),
-        })
+    for r in _address_records(blob, table, TAB_LONG_ADDR, 13, limit):
+        seg, ni, rid, flags, ext, c, d = struct.unpack('<HBIBBHH', r)
+        out.append(dict(seg=seg, name_info=ni, road_id=rid, flags=flags, ext=ext, c=c, d=d,
+                        number=c | (ext << 16) | ((flags & 0x30) << 20)))
     return out
 
 
@@ -1070,8 +844,8 @@ def node_slots(data: bytes) -> dict[int, list[tuple[int, str]]]:
     while pos + 10 <= end:
         info0 = data[pos]
         count = info0 & 0x0F
-        if count > 4:
-            if pos + 20 > end:
+        if count > 4:                   # a long node: 20 bytes, two ids
+            if end - pos < 20:
                 break
             hands, base, step, delta = data[pos + 1], pos + 4, 20, 2
         else:
@@ -1177,264 +951,210 @@ def banned_turns(parsed: dict, blob: bytes | None = None) -> list[dict]:
     return out
 
 
-# ---------------------------------------------------------------------------
-# Top-level
-# ---------------------------------------------------------------------------
-def parse_parcel(blob: bytes) -> dict:
-    """Decode one decompressed MP0/MG1..MG4 parcel into all core sections."""
-    hdr = read_header(blob)
-    t = hdr['table']
+# ===== whole parcel, polylines, files =====
+def parse_parcel(blob: bytes) -> dict:  # noqa: C901
+    """Every core section of one decompressed parcel: header, positions,
+    exc_positions, segments with
+    their end nodes, nodes, shapes, the bytes after the segment records,
+    the header counts and the three address lists."""
+    hdr, tab = read_header(blob), None
+    tab = hdr['table']
 
-    pos_off, pos_cnt = hdr['positions']
-    pos = decode_positions(blob, pos_off,
-                           _section_size(blob, t, TAB_POSITIONS), pos_cnt)
-    exc_off, exc_cnt = hdr['exc_positions']
-    exc = decode_positions(blob, exc_off,
-                           _section_size(blob, t, TAB_EXC_POSITIONS), exc_cnt)
-
-    seg_off, seg_cnt = hdr['segments']
-    segs, segs_tail = decode_segments(blob, seg_off,
-                                      _section_size(blob, t, TAB_SEGMENTS),
-                                      seg_cnt, hdr['shapes'][1])
-    nodes_off, node_cnt = hdr['nodes']
-    nodes, node_max = assign_nodes(blob, nodes_off,
-                                   _section_size(blob, t, TAB_NODES),
-                                   segs)
-    shapes = decode_shapes(blob, hdr['shapes'][0], hdr['shapes'][1])
-
-    return {
-        'header': hdr,
-        'positions': pos,
-        'exc_positions': exc,
-        'segments': segs,
-        'nodes': nodes,
-        'node_max': node_max,
-        'shapes': shapes,
-        'segments_tail': segs_tail,
-        'counts': {
-            'positions': pos_cnt,
-            'exc_positions': exc_cnt,
-            'segments': seg_cnt,
-            'nodes': node_cnt,
-            'shapes': hdr['shapes'][1],
-        },
-        'addresses': {
-            'abs': decode_abs_addr(blob, t),
-            'short': decode_short_addr(blob, t),
-            'long': decode_long_addr(blob, t),
-        },
-    }
+    def size(k):
+        return _section_size(blob, tab, k)
+    (p_off, p_cnt), (x_off, x_cnt) = tab[TAB_POSITIONS], tab[TAB_EXC_POSITIONS]
+    (n_off, n_cnt), (s_off, s_cnt), (sh_off, sh_cnt) = tab[TAB_NODES], tab[TAB_SEGMENTS], tab[TAB_SHAPES]
+    segs, tail = decode_segments(blob, s_off, size(TAB_SEGMENTS) if s_cnt else 0, s_cnt, sh_cnt)
+    nodes, node_max = assign_nodes(blob, n_off, size(TAB_NODES) if n_cnt else 0, segs)
+    return dict(
+        header=hdr,
+        positions=decode_positions(blob, p_off, size(TAB_POSITIONS) if p_cnt else 0, p_cnt),
+        exc_positions=decode_positions(blob, x_off, size(TAB_EXC_POSITIONS) if x_cnt else 0, x_cnt),
+        segments=segs, nodes=nodes, node_max=node_max,
+        shapes=decode_shapes(blob, sh_off, sh_cnt),
+        segments_tail=tail,
+        counts=dict(positions=p_cnt, exc_positions=x_cnt, segments=s_cnt, nodes=n_cnt, shapes=sh_cnt),
+        addresses=dict(abs=decode_abs_addr(blob, tab), short=decode_short_addr(blob, tab),
+                       long=decode_long_addr(blob, tab)),
+    )
 
 
-def node_coord(seg: dict, side: str, positions: list[tuple[int, int]],
-               exc_positions: list[tuple[int, int]]) -> tuple[int, int]:
-    """Coordinate of a segment endpoint, honoring the left/right marker."""
-    if side == 'left':
-        idx, marker = seg['left_node'], seg['marker'] & 1
-    else:
-        idx, marker = seg['right_node'], seg['marker'] & 2
-    arr = exc_positions if marker else positions
-    return arr[idx]
+def node_coord(seg: dict, side: str, positions: list[tuple[int, int]], exc_positions: list[tuple[int, int]]
+               ) -> tuple[int, int]:
+    """The coordinate of a segment's 'left' or 'right' end: from
+    exc_positions when that end's marker bit is set, else positions."""
+    bit = 1 if side == 'left' else 2
+    pool = exc_positions if seg['marker'] & bit else positions
+    return pool[seg[side + '_node']]
 
 
-def build_polylines(parsed: dict) -> list[dict]:
-    """Build real road polylines: left + shape deltas + right."""
-    out = []
-    positions = parsed['positions']
-    exc = parsed['exc_positions']
-    for seg in parsed['segments']:
-        left = node_coord(seg, 'left', positions, exc)
-        right = node_coord(seg, 'right', positions, exc)
-        pts = [left]
-        if seg['hasShape']:
-            lon, lat = left
-            for dlon, dlat in parsed['shapes'][seg['seg']]:
+def build_polylines(parsed: dict) -> list[dict]:  # noqa: C901
+    """One polyline per segment: its left end, the cumulative shape steps
+    (segments with a shape), its right end; in map units and degrees.
+    Segments whose ends don't resolve are left out."""
+    pos, exc, shapes = parsed['positions'], parsed['exc_positions'], parsed['shapes']
+    lines = []
+    for s in parsed['segments']:
+        try:
+            a = node_coord(s, 'left', pos, exc)
+            b = node_coord(s, 'right', pos, exc)
+        except (IndexError, TypeError):
+            continue
+        pts = [a]
+        if s['hasShape'] and s['seg'] < len(shapes):
+            lon, lat = a
+            for dlon, dlat in shapes[s['seg']]:
                 lon += dlon
                 lat += dlat
-                pts.append((lon, lat))
-        pts.append(right)
-        out.append({
-            'seg': seg['seg'],
-            'seginfo_index': seg['seginfo_index'],
-            'left_node': seg['left_node'],
-            'right_node': seg['right_node'],
-            'length': seg['length'],
-            'points': pts,
-            'points_deg': [(lon / 1e5, lat / 1e5) for lon, lat in pts],
-        })
-    return out
+                pts += [(lon, lat)]
+        pts.append(b)
+        lines.append({'seg': s['seg'], 'seginfo_index': s['seginfo_index'],
+                      'left_node': s['left_node'], 'right_node': s['right_node'], 'length': s['length'],
+                      'points': pts, 'points_deg': [(x / 1e5, y / 1e5) for x, y in pts]})
+    return lines
 
 
-def parcel_bbox(parsed: dict) -> tuple[int, int, int, int] | None:
-    """Bounding box of positions (1/100000 degree), or None if empty."""
-    pts = parsed['positions']
-    if not pts:
+def parcel_bbox(parsed: dict) -> tuple[int, int, int, int] | None:  # noqa: D401
+    """(min lon, min lat, max lon, max lat) of the parcel's positions."""
+    if not parsed['positions']:
         return None
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    return min(xs), min(ys), max(xs), max(ys)
+    xs, ys = zip(*parsed['positions'])
+    return (min(xs), min(ys), max(xs), max(ys))
 
 
-# ---------------------------------------------------------------------------
-# Container access (standalone; no pycdlib, no import from the GUI)
-# ---------------------------------------------------------------------------
-def _is_zlib(b0: int, b1: int) -> bool:
-    return (b0 & 0x0F) == 8 and ((b0 * 256 + b1) % 31) == 0
+def _is_zlib(b0: int, b1: int) -> bool:  # noqa: D401
+    """A zlib stream header: deflate method, and the 16-bit header a
+    multiple of 31."""
+    return (b0 & 0x0F) == 8 and (b0 >> 4) <= 7 and ((b0 << 8) | b1) % 31 == 0
 
 
-def find_first_tile(path: str, scan_bytes: int = 32 << 20,
-                    start: int = 80, window: int = 2 << 20):
-    """Find the first (offset, decompressed_len, compressed_len) tile entry."""
-    with open(path, 'rb') as f:
-        f.seek(start)
-        data = f.read(scan_bytes)
-    for i in range(len(data) - 1):
-        if not _is_zlib(data[i], data[i + 1]):
-            continue
-        do = zlib.decompressobj()
-        try:
-            out = do.decompress(data[i:i + window])
-        except zlib.error:
-            continue
-        if not do.eof or not out:
-            continue
-        consumed = window - len(do.unused_data)
-        # reject implausible expansion (same heuristic as the container reader)
-        if consumed <= len(out) * 1.3 + 32:
-            return start + i, len(out), consumed
-    return None
+def _zlib_tile_at(data: bytes, at: int):
+    """(decompressed size, compressed size) of a complete zlib stream at
+    data[at:], or None."""
+    d = zlib.decompressobj()
+    try:
+        out = d.decompress(data[at:at + 0x20000], 0x10000)
+    except zlib.error:  # not a stream here
+        return None
+    if not d.eof or not out:
+        return None
+    used = len(data[at:at + 0x20000]) - len(d.unused_data)
+    return len(out), used
 
 
-def find_catalog(path: str) -> int:
-    """Locate the 8-byte-entry directory table before the first tile."""
-    first = find_first_tile(path)
-    if first is None:
-        raise RuntimeError(f'could not locate first tile in {path}')
-    off, declen, complen = first
-    pat = TABLE_ENTRY.pack(off, declen, complen)
-    with open(path, 'rb') as f:
-        f.seek(80)
-        region = f.read(off - 80)
-    pos = region.find(pat)
-    if pos < 0:
-        raise RuntimeError(
-            f'could not locate directory table in {path} '
-            f'(first tile at {off}, declen={declen}, complen={complen})')
-    return 80 + pos
+def find_first_tile(path: str, scan_bytes: int = 32 << 20, start: int = 80,
+                    window: int = 2 << 20):
+    """(offset, decompressed size, compressed size) of the first tile of a
+    MAP_COMPRESSED file: the first complete zlib stream after the
+    directory that another stream follows directly."""
+    with open(path, mode='rb') as f:
+        pos = start
+        limit = start + scan_bytes
+        while pos < limit:
+            f.seek(pos)
+            data = f.read(window + 0x20000)
+            if len(data) < 2:
+                break
+            for i in range(min(window, len(data) - 1)):
+                if not _is_zlib(*data[i:i + 2]):
+                    continue
+                got = _zlib_tile_at(data, i)
+                if got is None:
+                    continue
+                nxt = i + got[1]
+                if nxt + 1 < len(data) and _is_zlib(data[nxt], data[nxt + 1]) and _zlib_tile_at(data, nxt):
+                    return pos + i, got[0], got[1]
+            pos += window
+    raise ValueError(f'no tile found in {path}')
 
 
-def read_catalog(path: str, catalog_offset: int | None = None) -> dict:
-    """Read the flat directory table; returns entries + table offset."""
-    if catalog_offset is None:
-        catalog_offset = find_catalog(path)
-    with open(path, 'rb') as f:
-        f.seek(catalog_offset)
-        first = f.read(8)
-        if len(first) != 8:
-            raise RuntimeError('truncated catalog')
-        first_off = TABLE_ENTRY.unpack(first)[0]
-        if first_off <= catalog_offset:
-            raise RuntimeError('bad first tile offset')
-        count = (first_off - catalog_offset) // 8
-        f.seek(catalog_offset)
-        raw = f.read(count * 8)
-    entries = [TABLE_ENTRY.unpack_from(raw, 8 * i) for i in range(count)]
-    return {'table_offset': catalog_offset, 'entries': entries,
-            'num_tiles': count, 'table_end': first_off}
+def find_catalog(path: str) -> int:  # noqa: C901
+    """The file offset of the directory table: the 8-byte records that end
+    where the first tile starts, the first of them pointing at it and each
+    next one at the end of the previous tile."""
+    first, _, _ = find_first_tile(path)
+    with open(path, mode='rb') as f:
+        head = f.read(first)
+    key = struct.pack('<I', first)
+    at = head.find(key)
+    while at != -1:
+        if (first - at) % TABLE_ENTRY.size == 0:
+            n = (first - at) // TABLE_ENTRY.size
+            ok = True
+            off_prev = None
+            for k in range(min(n, 64)):
+                off, _dl, cl = TABLE_ENTRY.unpack_from(head, at + k * TABLE_ENTRY.size)
+                if off_prev is not None and off != off_prev:
+                    ok = False
+                    break
+                off_prev = off + cl
+            if ok:
+                return at
+        at = head.find(key, at + 1)
+    raise ValueError(f'no directory table found in {path}')
 
 
-def read_parcel_blob(path: str, index: int,
-                     catalog_offset: int | None = None,
-                     catalog: dict | None = None) -> bytes:
-    """Decompress one tile by index (physical order, 0-based)."""
-    if catalog is None:
-        catalog = read_catalog(path, catalog_offset)
-    off, declen, complen = catalog['entries'][index]
-    with open(path, 'rb') as f:
+def read_catalog(path: str, catalog_offset: int | None = None) -> dict:  # noqa: D401
+    """The directory table: {'table_offset', 'entries' [(offset,
+    decompressed size, compressed size)], 'num_tiles', 'table_end' (the
+    first tile's offset)}."""
+    at = find_catalog(path) if catalog_offset is None else catalog_offset
+    with open(path, mode='rb') as f:
+        f.seek(at)
+        first = TABLE_ENTRY.unpack(f.read(TABLE_ENTRY.size))
+        n = (first[0] - at) // TABLE_ENTRY.size
+        f.seek(at)
+        raw = f.read(n * TABLE_ENTRY.size)
+    entries = list(TABLE_ENTRY.iter_unpack(raw))
+    return {'table_offset': at, 'entries': entries, 'num_tiles': len(entries), 'table_end': first[0]}
+
+
+def read_parcel_blob(path: str, index: int, catalog_offset: int | None = None, catalog: dict | None = None
+                     ) -> bytes:
+    """Tile `index` of a MAP_COMPRESSED file, decompressed."""
+    cat = catalog if catalog is not None else read_catalog(path, catalog_offset)
+    off, _dl, cl = cat['entries'][index]
+    with open(path, mode='rb') as f:
         f.seek(off)
-        raw = f.read(complen)
-    blob = zlib.decompress(raw)
-    if len(blob) != declen:
-        raise RuntimeError(f'tile {index}: declen {declen} != {len(blob)}')
-    return blob
+        return zlib.decompress(f.read(cl))
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-def _main(argv=None) -> int:
-    ap = argparse.ArgumentParser(
-        description='Decode the real sections of one MP0/MG tile/parcel.')
-    ap.add_argument('--file', help='eeuz.mp0 / eeuz.mg1..mg4')
-    ap.add_argument('--layer', type=int, choices=sorted(LAYER_CATALOGS),
-                    help='use the reference disc path/offset for this layer')
-    ap.add_argument('--index', type=int, default=0, help='tile index')
-    ap.add_argument('--catalog-offset', type=lambda x: int(x, 0),
-                    help='directory table offset (hex ok); default: auto')
-    ap.add_argument('--fixture', help='read an already decompressed blob')
-    ap.add_argument('--json', action='store_true')
-    ap.add_argument('--polylines', action='store_true')
-    ap.add_argument('--sections', action='store_true')
-    args = ap.parse_args(argv)
-
-    if args.fixture:
-        blob = open(args.fixture, 'rb').read()
-        path = args.fixture
+def _main(argv=None) -> int:  # noqa: C901
+    ap = argparse.ArgumentParser(description='Decode the sections of one MP0/MG tile (parcel).')
+    ap.add_argument('--file', help='a road layer file (eeuz.mp0, eeuz.mg1 .. mg4)')
+    ap.add_argument('--layer', type=int, choices=range(5), help="the reference disc's path and table for a layer")
+    ap.add_argument('--index', type=int, default=0, help='which tile (directory index)')
+    ap.add_argument('--catalog-offset', type=lambda v: int(v, 0), help='directory table offset (hex ok); default: found')
+    ap.add_argument('--fixture', help='an already decompressed tile')
+    ap.add_argument('--json', action='store_true', help='print the result as JSON')
+    ap.add_argument('--polylines', action='store_true', help='list the segment polylines')
+    ap.add_argument('--sections', action='store_true', help='list the header sections')
+    a = ap.parse_args(argv)
+    if a.fixture:
+        blob = open(a.fixture, 'rb').read()
     else:
-        path = args.file
-        if not path and args.layer is not None:
-            path = LAYER_CATALOGS[args.layer][0]
+        path, off = a.file, a.catalog_offset
+        if a.layer is not None:
+            path = path or LAYER_CATALOGS[a.layer][0]
+            off = off if off is not None else LAYER_CATALOGS[a.layer][1]
         if not path:
-            ap.error('need --file/--layer or --fixture')
-        cat_off = args.catalog_offset
-        if cat_off is None and args.layer is not None:
-            cat_off = LAYER_CATALOGS[args.layer][1]
-        blob = read_parcel_blob(path, args.index, cat_off)
-
-    parsed = parse_parcel(blob)
-    polys = build_polylines(parsed)
-    info = {
-        'path': path,
-        'bytes': len(blob),
-        'header_size': parsed['header']['header_size'],
-        'counts': parsed['counts'],
-        'bbox': parcel_bbox(parsed),
-        'node_max': parsed['node_max'],
-        'address_counts': {k: len(v)
-                           for k, v in parsed['addresses'].items()},
-        'polylines': len(polys),
-    }
-    if args.json:
-        out = dict(info)
-        if args.sections:
-            out['sections'] = parsed['header']['table']
-        if args.polylines:
-            out['polylines'] = polys
-        json.dump(out, sys.stdout, indent=2)
-        sys.stdout.write('\n')
+            ap.error('--file, --layer or --fixture is needed')
+        blob = read_parcel_blob(path, a.index, off)
+    p = parse_parcel(blob)
+    lines = build_polylines(p)
+    if a.json:
+        print(json.dumps({'counts': p['counts'], 'bbox': parcel_bbox(p),
+                          'polylines': [l['points'] for l in lines] if a.polylines else len(lines)}))
         return 0
-
-    print(f'{path}: {len(blob)} bytes, header {parsed["header"]["header_size"]}')
-    c = parsed['counts']
-    print(f'  positions {c["positions"]}, exc {c["exc_positions"]}, '
-          f'nodes {c["nodes"]} (max id {parsed["node_max"]}), '
-          f'segments {c["segments"]}, shapes {c["shapes"]}')
-    print(f'  bbox {parcel_bbox(parsed)} (1/100000 deg)')
-    print(f'  addresses: abs {len(parsed["addresses"]["abs"])}, '
-          f'short {len(parsed["addresses"]["short"])}, '
-          f'long {len(parsed["addresses"]["long"])}')
-    if args.sections:
-        print('  section table (offset, count):')
-        for i, (off, cnt) in enumerate(parsed['header']['table']):
-            print(f'    {i:2d}: {off:8d} {cnt:8d}')
-    if args.polylines:
-        for p in polys:
-            pts = p['points_deg']
-            print(f'  seg {p["seg"]:5d} si={p["seginfo_index"]:7d} '
-                  f'len={p["length"]:9d} pts={len(pts):4d} '
-                  f'first={pts[0]} last={pts[-1]}')
+    print('parcel: %d bytes, counts %s, bbox %s' % (len(blob), p['counts'], parcel_bbox(p)))
+    if a.sections:
+        for name, off, cnt in section_offsets(blob):
+            print('  %-36s offset %6d  count %d' % (name, off, cnt))
+    if a.polylines:
+        for l in lines:
+            print('  seg %4d  %d points  %s' % (l['seg'], len(l['points']), l['points_deg']))
     return 0
 
 
-if __name__ == '__main__':
-    raise SystemExit(_main())
+if __name__ == "__main__":
+    sys.exit(_main())
