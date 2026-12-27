@@ -328,10 +328,13 @@ def check_threshold_and_tmc(t):
     app.hmi_car_centre()
     t.settle()
 
-    # a highlighted TMC location -> the traffic-event screen
+    # a traffic message's TMC location -> the traffic-event screen
     lon, lat = SOFIA
-    app.tmc_highlight = [[(lon + 0.0012, lat + 0.0012), (lon + 0.0018, lat + 0.0012)]]
-    app.tmc_highlight_label = "TMC location 801 9999"
+    line = [(lon + 0.0012, lat + 0.0012), (lon + 0.0018, lat + 0.0012)]
+    saved_events = app.traffic_events
+    app.traffic_events = [{"cat": viewer.TRAFFIC_EVENTS[0][0], "text": "TEST EVENT", "code": 801, "number": 9999,
+                           "lines": [line], "lon": line[0][0], "lat": line[0][1], "keys": set(),
+                           "points": list(line), "on_route": False, "length": 50.0}]
     app.show_traffic_var.set(True)
     app._redraw()
     t.settle()
@@ -340,7 +343,7 @@ def check_threshold_and_tmc(t):
     assert t.screens()[-1] == "Menu_MAP_OBJECT_OPTIONS_TRAFFICEVENT_TMC", t.screens()
     assert "801 9999" in t.top().texts["Text_Area_1"]
     app.hmi_close_all()
-    app.tmc_highlight = []
+    app.traffic_events = saved_events
     app._redraw()
     t.settle()
     log("drag threshold: under 10 px is a tap and the map stays, past it a drag; TMC location -> "

@@ -254,6 +254,8 @@ import struct
 
 import numpy as np
 
+import native_core
+
 
 def _open(path):
     """Return a context-manager binary handle for `path` -- a plain
@@ -437,7 +439,7 @@ class CtyCache:
 
     __slots__ = (
         "body", "record_count", "lon_min", "lat_min", "lon_max", "lat_max",
-        "repr_lon", "repr_lat", "area", "country_tag",
+        "repr_lon", "repr_lat", "area", "country_tag", "_names", "_names_lower",
     )
 
     def __init__(self, cty_path):
@@ -464,6 +466,28 @@ class CtyCache:
         # update) -- see build_country_tag_map() below for the mapping to
         # real eeu.ctr countries and the validation numbers.
         self.country_tag = arr[:, 57:59].copy().view("<u2").reshape(-1)
+        self._names = None
+        self._names_lower = None
+
+    def names(self):
+        """Every record's name (UTF-8, else Latin-1, like cty_record()), in
+        record order; decoded once in the native core."""
+        if self._names is None:
+            self._names = native_core.fixed_names(self.body, self.record_count, CTY_RECORD_SIZE,
+                                                  CTY_NAME_OFFSET, CTY_NAME_SIZE, 1).to_list()
+        return self._names
+
+    def place_names(self, idxs=None):
+        """The "<place>" part (before the first comma) of the records
+        `idxs` (all when None), non-empty ones only."""
+        names = self.names()
+        it = names if idxs is None else (names[int(i)] for i in idxs)
+        out = []
+        for n in it:
+            part = n.split(",", 1)[0].strip()
+            if part:
+                out.append(part)
+        return out
 
     def query(self, lon_min, lon_max, lat_min, lat_max, min_area=0.0, limit=200, max_area=None):
         """Cities whose bounding box intersects the given viewport AND
@@ -507,8 +531,15 @@ class CtyCache:
 
     def search(self, query_str, limit=300):
         """Same contract as the module-level search_cty(), over the
-        already-resident body (no re-read)."""
-        return search_cty(self.body, query_str, limit=limit)
+        already-resident body (no re-read): a native search over the
+        lower-cased names (built once)."""
+        q = query_str.strip().lower()
+        if not q:
+            return [], 0
+        if self._names_lower is None:
+            self._names_lower = native_core.fold(native_core.blob_from_strings(self.names()), "lower")
+        idx, total = native_core.find(self._names_lower, q, limit=limit)
+        return [cty_record(self.body, int(i)) for i in idx], total
 
     def indices_for_tag(self, tag):
         """Record indices (numpy int array) whose country_tag field equals
@@ -527,13 +558,7 @@ class CtyCache:
         to build a country-SCOPED city_reader.PrefixNameIndex so the City
         speller only ever offers places inside the selected country (the
         explicit real-nav-UX correction this feature was built for)."""
-        names = []
-        for i in self.indices_for_tag(tag):
-            rec = cty_record(self.body, int(i))
-            part = rec.name.split(",", 1)[0].strip()
-            if part:
-                names.append(part)
-        return names
+        return self.place_names(self.indices_for_tag(tag))
 
 
 # ============================================================================
@@ -863,14 +888,15 @@ class PrefixNameIndex:
     sub-part of a name split on `,`/` `), then call `enabled_next_chars()`/
     `count_matches()`/`matches()` as often as needed per keystroke."""
 
-    __slots__ = ("_sorted",)
+    __slots__ = ("_sorted", "_native")
 
     def __init__(self, names):
-        seen = set()
-        for n in names:
-            if n:
-                seen.add(n.strip().upper())
-        self._sorted = sorted(seen)
+        """`names`: strings, or a native_core.Blob of them. Kept as
+        sorted({n.strip().upper() for n in names if n}), built in the
+        native core (C++)."""
+        blob = names if isinstance(names, native_core.Blob) else native_core.blob_from_strings(names)
+        self._native = native_core.upper_sorted_unique(blob)
+        self._sorted = self._native.to_list()
 
     def _bounds(self, prefix):
         prefix = prefix.upper()
@@ -893,10 +919,4 @@ class PrefixNameIndex:
         coverage gaps, unlike the `.rt`/`.ct` trie shards above, so a
         caller MAY safely disable any letter not in this set outright."""
         lo, hi = self._bounds(prefix)
-        plen = len(prefix)
-        out = set()
-        for i in range(lo, hi):
-            name = self._sorted[i]
-            if len(name) > plen:
-                out.add(name[plen])
-        return out
+        return native_core.next_chars(self._native, lo, hi, len(prefix))

@@ -44,21 +44,10 @@ can be proven to work without clicking through a UI:
   - real App._redraw() wall-clock timing on a dense real area, both before
     and after mp0 becomes available, to check multi-layer pooling doesn't
     make interactive redraws uncomfortably slow
-  - click-to-identify points (README §10 "v6 -> v7"): canvas_to_lonlat() is
-    the exact inverse of project_point()+App._to_canvas()'s centering
-    offset; find_nearest_point() correctly identifies a KNOWN real decoded
-    point (picked via canvas coordinates computed from that point's own
-    real (lon, lat) through the existing projection math) with the right
-    layer/tile_id/feature_index/point_index/lon/lat, returns None for a
-    click far from anything, and MapData.decode_tile() tags every decoded
-    feature with enough info to trace a pooled/named feature back to its
-    exact source tile; a real end-to-end App._on_point_pick() right-click
-    simulation against a live Tirana-area view: a hit places a marked/
-    numbered pick and appends a row to the picked-points panel, a miss
-    does neither; and panning (<ButtonPress-1>/<B1-Motion>/
-    <ButtonRelease-1>) is explicitly re-verified to still update
-    pan_x/pan_y exactly as before, proving the new <Button-3> binding
-    didn't disturb it
+  - canvas_to_lonlat() is the exact inverse of project_point()+
+    App._to_canvas()'s centering offset; panning (<ButtonPress-1>/
+    <B1-Motion>/<ButtonRelease-1>) updates pan_x/pan_y by the exact drag
+    delta
   - layer visibility checkboxes (README §10 "v8 -> v9"): MapData.ensure_area_loaded()'s
     new `allowed_layers` param, verified against the real ISO at the same
     Sofia bbox/scale sweep already used for v6's own reference numbers --
@@ -503,15 +492,9 @@ def main(shared=None):
         "mp0 must NOT be included at a low (zoomed-out) scale even if it IS available"
     log("layers_for_scale() cumulative-growth / mp0-gating checks passed")
 
-    # --- 1c. click-to-identify pure-function checks (README §10 "v6 -> v7"),
-    #         no ISO needed: canvas_to_lonlat() must be the exact inverse of
-    #         project_point()+App._to_canvas()'s centering/pan offset, and
-    #         find_nearest_point() must correctly pick the nearest point
-    #         within its pixel cutoff (and correctly return None past it) on
-    #         a small synthetic feature list carrying the same
-    #         layer/tile_id/tile_offset/tile_declen/feature_index/"offset"/
-    #         named_ranges tags MapData.decode_tile()/road_naming.name_features()
-    #         actually attach in the real pipeline. ------------------------
+    # --- 1c. canvas_to_lonlat() must be the exact inverse of
+    #         project_point()+App._to_canvas()'s centering/pan offset
+    #         (no ISO needed). -------------------------------------------
     c_lon, c_lat, c_scale = 23.4, 42.6, 5000.0
     canvas_w, canvas_h = 800, 600
     pan_x, pan_y = 13.0, -7.0
@@ -524,40 +507,6 @@ def main(shared=None):
             "(round-trip mismatch for (%.5f,%.5f) -> (%.5f,%.5f))" % (test_lon, test_lat, back_lon, back_lat)
     log("canvas_to_lonlat() exact-inverse round-trip checks passed")
 
-    synth_features = [
-        {
-            "points": [(23.4000, 42.6000), (23.4010, 42.6010), (23.4020, 42.6020)],
-            "layer": "mg3", "tile_id": 4187, "tile_offset": 999000, "tile_declen": 2276,
-            "feature_index": 2, "offset": 326,
-            "named_ranges": [(0, 1, "TESTROAD"), (2, 2, None)],
-        },
-        {
-            "points": [(23.6000, 42.8000)],
-            "layer": "mg4", "tile_id": 55, "tile_offset": 12345, "tile_declen": 900,
-            "feature_index": 0, "offset": 10,
-            "named_ranges": [(0, 0, "FARROAD")],
-        },
-    ]
-    hit = viewer.find_nearest_point(synth_features, 23.4010, 42.6010, c_lat, c_scale)
-    assert hit is not None, "a click exactly on a synthetic point must be picked"
-    assert hit["layer"] == "mg3" and hit["tile_id"] == 4187 and hit["tile_offset"] == 999000
-    assert hit["feature_index"] == 2 and hit["feature_byte_offset"] == 326 and hit["point_index"] == 1
-    assert abs(hit["lon"] - 23.4010) < 1e-9 and abs(hit["lat"] - 42.6010) < 1e-9
-    assert hit["name"] == "TESTROAD", "point_index 1 falls in the (0,1,'TESTROAD') named range"
-    hit_unnamed = viewer.find_nearest_point(synth_features, 23.4020, 42.6020, c_lat, c_scale)
-    assert hit_unnamed is not None and hit_unnamed["point_index"] == 2 and hit_unnamed["name"] is None, \
-        "point_index 2 falls in the (2,2,None) unnamed range -- must report name=None, not crash/omit it"
-    miss = viewer.find_nearest_point(synth_features, 30.0, 50.0, c_lat, c_scale)
-    assert miss is None, "a click far from every synthetic point must return None, not the nearest-anyway point"
-    # a click a few pixels off the exact point, but still within the default
-    # cutoff, must still resolve to that same point
-    near_x, near_y = viewer.project_point(23.4010, 42.6010, c_lon, c_lat, c_scale)
-    nudged_lon, nudged_lat = viewer.canvas_to_lonlat(
-        canvas_w / 2 + near_x + 4, canvas_h / 2 + near_y + 4, c_lon, c_lat, c_scale, 0, 0, canvas_w, canvas_h)
-    near_hit = viewer.find_nearest_point(synth_features, nudged_lon, nudged_lat, c_lat, c_scale)
-    assert near_hit is not None and near_hit["point_index"] == 1 and near_hit["tile_id"] == 4187, \
-        "a click a few pixels off an exact point (within POINT_PICK_RADIUS_PX) must still resolve to it"
-    log("find_nearest_point() synthetic-feature identification/cutoff checks passed")
 
     # --- 2. load the FAST layers (mg4/mg3/mg2/mg1) + road-name/city caches,
     #        WITHOUT touching mp0 -- this is the "opening starts fast,
@@ -1602,7 +1551,7 @@ def main(shared=None):
     assert global_idx is not None and len(global_idx._sorted) > 1_000_000, \
         "the global street index must be a real, large, exhaustive index over eeu.rd's own distinct names"
     log("MapData.street_name_index_global: first access built a %d-name exhaustive PrefixNameIndex in %.2fs "
-        "(one-time cost, dominated by RdCache.distinct_names()'s numpy.unique() pass over all %d eeu.rd "
+        "(one-time cost, RdCache.distinct_names_blob() in the native core, over all %d eeu.rd "
         "records) -- PASSED" % (len(global_idx._sorted), dt_build, data.rd_cache.record_count))
     t0 = time.time()
     global_idx_cached = data.street_name_index_global
@@ -1901,9 +1850,8 @@ def main(shared=None):
         app.connected_roads_var.set(was_connected_dotcheck)
         app._redraw()
         _finish_redraw(root, app)
-        # POI icons stay OFF through the ground-truth / edge-click / toggle
-        # checks below (same overlay reason, plus a POI hit is checked
-        # BEFORE road edges in _on_point_pick()) -- restored after them.
+        # POI icons stay OFF through the ground-truth / toggle checks below
+        # (same overlay reason) -- restored after them.
 
         # --- Connected-roads ground-truth RENDERED-PIXEL rendering check
         #     (README §10 "v9 -> v10", REWORKED a later session for the real
@@ -2056,113 +2004,11 @@ def main(shared=None):
             "from a real screen capture at exact correct locations, confirmed -- not just that the underlying "
             "connectivity data is right)")
 
-        # Plain event stand-in used by every simulated click below (both this
-        # edge-click block and the point click-to-identify block further
-        # down, which defines its own identical local `class FakeEvent` --
-        # harmless redefinition, same name, same shape).
+        # Plain event stand-in for the simulated drags below.
         class FakeEvent:
             pass
 
-        # --- Edge click-to-identify (README §10 "v16 -> v17"): right-
-        #     clicking ON (near) a rendered connected-road LINE must
-        #     identify which two points that specific edge connects, adding
-        #     BOTH as linked picks -- reusing the SAME human-verified
-        #     ground-truth tile (mg2 tile_id 20597, from section 8d/above)
-        #     for the same rigor as the existing point click-to-identify
-        #     test. REWORKED for the real segment model: pick a KNOWN real,
-        #     human-verified consecutive-node edge from mg2_nodes (resolved
-        #     to its own real decoded segment via _segment_for_edge()),
-        #     compute the EXACT canvas midpoint of its two endpoints,
-        #     simulate a real <Button-3> click there, and confirm BOTH
-        #     endpoints are identified with the correct layer/tile_id/
-        #     feature_index/point_index/lon/lat, plus the edge_partner
-        #     linkage.
-        #
-        #     Framing: zoom in TIGHTLY on just this one edge's own two
-        #     endpoints (not the whole tile), same real reason as before --
-        #     at a wide framing, a short edge's own midpoint can land
-        #     within POINT_PICK_RADIUS_PX of some OTHER nearby point/dot,
-        #     which resolves as an ordinary single-point pick and never
-        #     reaches the edge fallback at all. Framing tightly on the
-        #     target edge's own two points (picked as the human-verified
-        #     edge with the largest real-world span, for a comfortable
-        #     margin) pushes every other real point's projected screen
-        #     position far outside the pick radius, so the midpoint click
-        #     can only plausibly hit this one edge.
-        app.on_clear_points()
         mg2_edge_pairs = [(mg2_nodes[i], mg2_nodes[i + 1]) for i in range(len(mg2_nodes) - 1)]
-        mg2_edge_segs = [(na, nb, _segment_for_edge(mg2_kept, na, nb)) for na, nb in mg2_edge_pairs]
-        mg2_edge_segs = [(na, nb, seg) for na, nb, seg in mg2_edge_segs if seg is not None and len(seg["points"]) >= 2]
-        assert mg2_edge_segs, "expected at least one human-verified edge resolved to a real decoded segment"
-
-        # The clicked piece is the segment's own longest STRAIGHT sub-edge
-        # (consecutive points i, i+1) -- what GL actually draws and what
-        # the edge-pick fallback resolves to, so the expected picks are
-        # point_index i and i+1 (0 and 1 for a plain 2-point segment).
-        def _edge_span_deg(entry):
-            _, _, seg = entry
-            i = _longest_subedge(seg)
-            (lon_a, lat_a), (lon_b, lat_b) = seg["points"][i], seg["points"][i + 1]
-            return abs(lon_a - lon_b) + abs(lat_a - lat_b)
-
-        _, _, target_seg = max(mg2_edge_segs, key=_edge_span_deg)
-        a_idx = _longest_subedge(target_seg)
-        b_idx = a_idx + 1
-        lon_a, lat_a = target_seg["points"][a_idx]
-        lon_b, lat_b = target_seg["points"][b_idx]
-        _frame_subedge(root, app, lon_a, lat_a, lon_b, lat_b)
-        app.connected_roads_var.set(True)
-        app.features = mg2_kept
-        app._redraw()
-        _finish_redraw(root, app)
-
-        ax_mg2, ay_mg2 = app._to_canvas(*target_seg["points"][a_idx])
-        bx_mg2, by_mg2 = app._to_canvas(*target_seg["points"][b_idx])
-        mid_ev = FakeEvent()
-        mid_ev.x, mid_ev.y = (ax_mg2 + bx_mg2) / 2.0, (ay_mg2 + by_mg2) / 2.0
-        picks_before_edge = len(app.picked_points)
-        app._on_point_pick(mid_ev)
-        assert len(app.picked_points) == picks_before_edge + 2, \
-            "right-clicking the midpoint of a real rendered edge must add exactly TWO new picks (both endpoints)"
-        pick_a, pick_b = app.picked_points[-2], app.picked_points[-1]
-        picked_indices = {pick_a["point_index"], pick_b["point_index"]}
-        log("edge click-to-identify: clicked midpoint of real edge (points %d<->%d) -> picked point_index=%s" % (
-            a_idx, b_idx, picked_indices))
-        assert picked_indices == {a_idx, b_idx}, \
-            "edge click must identify EXACTLY the two real endpoint point_index values of the clicked edge " \
-            "(expected {%d, %d}, got %s)" % (a_idx, b_idx, picked_indices)
-        picked_by_idx = {pick_a["point_index"]: pick_a, pick_b["point_index"]: pick_b}
-        for expected_idx in (a_idx, b_idx):
-            p = picked_by_idx[expected_idx]
-            exp_lon, exp_lat = target_seg["points"][expected_idx]
-            assert abs(p["lon"] - exp_lon) < 1e-6 and abs(p["lat"] - exp_lat) < 1e-6, \
-                "picked edge endpoint (lon, lat) must match the real decoded point exactly"
-            assert p["layer"] == "mg2" and p["tile_id"] == MG2_TILE_ID and \
-                p["feature_index"] == target_seg["feature_index"], \
-                "picked edge endpoint must carry the correct real layer/tile_id/feature_index"
-        assert pick_a.get("edge_partner") == pick_b["number"] and pick_b.get("edge_partner") == pick_a["number"], \
-            "both picks from an edge click must record each other as their edge_partner -- so it's " \
-            "unambiguous these two points came from clicking a specific edge, not two independent clicks"
-        panel_text_edge = app.points_text.get("1.0", "end")
-        assert "edge pick" in panel_text_edge.lower() and "edge<->#" in panel_text_edge, \
-            "the picked-points panel must clearly indicate an edge-click pair (divider line + inline tag), " \
-            "not just two anonymous rows"
-        log("edge click-to-identify: midpoint click on a KNOWN real mg2 tile %d edge (points %d<->%d) correctly "
-            "identified BOTH endpoints, marked as edge-linked in the panel -- PASSED" % (MG2_TILE_ID, a_idx, b_idx))
-
-        # A click that lands on neither a point nor a rendered edge (with
-        # connected-roads mode on) must still be a harmless miss.
-        far_ev_edge = FakeEvent()
-        # Tens of degrees off-screen: a fixed few hundred pixels can land on
-        # an off-screen edge depending on the canvas size.
-        far_ev_edge.x, far_ev_edge.y = -10 ** 7, -10 ** 7
-        picks_before_edge_miss = len(app.picked_points)
-        app._on_point_pick(far_ev_edge)
-        assert len(app.picked_points) == picks_before_edge_miss, \
-            "a click far from every rendered point AND every rendered edge must add nothing"
-        log("edge-click miss case (empty space, connected-roads on) correctly added nothing -- PASSED")
-
-        app.on_clear_points()
         app.connected_roads_var.set(True)
 
         # --- Toggle OFF: must reproduce the exact pre-existing dot-only
@@ -2234,9 +2080,9 @@ def main(shared=None):
         app.show_sirius_var.set(was_sirius)
         # 'Land & water' stays off: later checks also sample plain background.
 
-        # Restore the Tirana-area view state for the click-to-identify tests
-        # that follow, which expect app.features/center/scale to still be
-        # the live Tirana-area load from earlier in this GUI section.
+        # Restore the Tirana-area view state for the checks that follow,
+        # which expect app.features/center/scale to still be the live
+        # Tirana-area load from earlier in this GUI section.
         app.center_lon, app.center_lat = saved_center
         app.pan_x, app.pan_y = saved_pan
         app.scale = saved_scale
@@ -2244,196 +2090,9 @@ def main(shared=None):
         app._redraw()
         _finish_redraw(root, app)
 
-        # --- Click-to-identify, end to end against real decoded/named data
-        #     (README §10 "v6 -> v7"): pick a KNOWN real point (the first
-        #     vertex of the first named feature in the currently-loaded
-        #     Tirana-area `app.features`) by computing the EXACT canvas (x,y)
-        #     that point projects to (via the same project_point()+centering
-        #     math _to_canvas() uses), simulating a real <Button-3> event at
-        #     that pixel, and checking App._on_point_pick()'s result against
-        #     the feature dict's own real layer/tile_id/feature_index/
-        #     point_index/lon/lat/name -- not just that SOME pick occurred.
-        assert app.features, "expected at least one real decoded feature near Tirana to test picking against"
-        # Pick a coordinate that is PROVABLY UNIQUE across the whole pooled
-        # `app.features` set (all 5 layers, since mp0 already finished
-        # loading by this point in the test) before using it as the pick
-        # target -- coarser and finer generalization levels of the SAME
-        # real road legitimately share exact anchor/shape points (that's
-        # the whole point of v4->v5's multi-layer pooling), so a coordinate
-        # that happens to be duplicated across layers would make
-        # find_nearest_point()'s result depend on pooling order, not a bug
-        # in the picker. A point known to be unique removes that ambiguity
-        # so this test can assert an exact layer/tile/feature/point match.
-        from collections import Counter
-        coord_counts = Counter()
-        for f in app.features:
-            for lon, lat in f["points"]:
-                coord_counts[(round(lon, 6), round(lat, 6))] += 1
-        cw, ch = app.canvas.winfo_width(), app.canvas.winfo_height()
-        target_feat = target_pt_idx = None
-        for f in app.features:
-            if f.get("layer") is None:
-                continue
-            for idx, (lon, lat) in enumerate(f["points"]):
-                if coord_counts[(round(lon, 6), round(lat, 6))] != 1:
-                    continue
-                # Also require it to be on-screen at the current view, same
-                # requirement the old fixed-index-0 target needed -- picked
-                # here rather than asserted separately so an off-screen
-                # unique point doesn't abort the whole check.
-                tpx, tpy = app._to_canvas(lon, lat)
-                if 0 <= tpx <= cw and 0 <= tpy <= ch:
-                    target_feat, target_pt_idx = f, idx
-                    break
-            if target_feat is not None:
-                break
-        assert target_feat is not None, \
-            "expected at least one on-screen decoded point with a coordinate unique across the whole pooled " \
-            "feature set"
-        target_lon, target_lat = target_feat["points"][target_pt_idx]
-        expected_name = None
-        for start, end, nm in target_feat.get("named_ranges") or ():
-            if start <= target_pt_idx <= end:
-                expected_name = nm
-                break
-        log("click-to-identify target: layer=%s tile_id=%s feature_index=%s point_index=%d (%.6f, %.6f) name=%r" % (
-            target_feat.get("layer"), target_feat.get("tile_id"), target_feat.get("feature_index"),
-            target_pt_idx, target_lon, target_lat, expected_name))
-        # Every decode_tile()-produced feature must carry these tags now --
-        # confirms MapData.decode_tile()'s tagging (not just the pure
-        # find_nearest_point() logic tested in section 1c) actually ran on
-        # real ISO data.
-        assert target_feat.get("layer") in viewer.ALL_LAYERS, "real decoded feature missing a valid 'layer' tag"
-        assert target_feat.get("tile_id") is not None, "real decoded feature missing a 'tile_id' tag"
-        assert target_feat.get("tile_offset") is not None and target_feat.get("tile_declen") is not None, \
-            "real decoded feature missing tile_offset/tile_declen tags"
-        assert target_feat.get("feature_index") is not None, "real decoded feature missing a 'feature_index' tag"
 
-        px, py = app._to_canvas(target_lon, target_lat)
-        assert 0 <= px <= cw and 0 <= py <= ch, \
-            "test setup check: the target point must actually be on-screen at the current view"
-
-        class FakeEvent:
-            pass
-
-        ev = FakeEvent()
-        ev.x, ev.y = px, py
-        picks_before = len(app.picked_points)
-        app._on_point_pick(ev)
-        assert len(app.picked_points) == picks_before + 1, \
-            "a right-click exactly on a real rendered point must add exactly one new pick"
-        picked = app.picked_points[-1]
-        log("click-to-identify result: %r" % picked)
-        assert picked["number"] == 1, "first pick this session must be numbered #1"
-        assert picked["layer"] == target_feat["layer"]
-        assert picked["tile_id"] == target_feat["tile_id"]
-        assert picked["tile_offset"] == target_feat["tile_offset"]
-        assert picked["tile_declen"] == target_feat["tile_declen"]
-        assert picked["feature_index"] == target_feat["feature_index"]
-        assert picked["point_index"] == target_pt_idx
-        assert abs(picked["lon"] - target_lon) < 1e-6 and abs(picked["lat"] - target_lat) < 1e-6, \
-            "picked (lon, lat) must match the real decoded point to within float tolerance"
-        assert picked["name"] == expected_name, "picked name must match road_naming's own named_ranges result"
-
-        panel_text = app.points_text.get("1.0", "end")
-        assert "#" in panel_text and "1  |" in panel_text, \
-            "the picked-points text panel must contain a row for pick #1"
-        assert (target_feat["layer"] or "") in panel_text and str(target_feat["tile_id"]) in panel_text, \
-            "the picked-points panel row must show the real layer/tile_id, readable/copyable as plain text"
-        if expected_name:
-            assert expected_name in panel_text, "the picked-points panel row must show the real matched name"
-        log("real click-to-identify: known point correctly identified end to end, panel row confirmed -- PASSED")
-
-        # --- Connecting line + undo-last-point (README §10 "v7 -> v8") ----
-        # Find a SECOND on-screen point with a coordinate unique across the
-        # whole pooled feature set (same reasoning as the first target
-        # above), pick it, and confirm: (a) a dashed connecting line now
-        # exists on the canvas (none did with only one pick), (b)
-        # on_undo_last_point() removes exactly the second pick (not the
-        # first), restores the pick count/panel/line to their one-pick
-        # state, and rewinds the running counter so the NEXT pick reuses
-        # the undone point's number rather than skipping it.
-        target_feat2 = target_pt_idx2 = None
-        for f in app.features:
-            if f.get("layer") is None:
-                continue
-            for idx, (lon, lat) in enumerate(f["points"]):
-                if (f is target_feat and idx == target_pt_idx) or coord_counts[(round(lon, 6), round(lat, 6))] != 1:
-                    continue
-                tpx, tpy = app._to_canvas(lon, lat)
-                if 0 <= tpx <= cw and 0 <= tpy <= ch:
-                    target_feat2, target_pt_idx2 = f, idx
-                    break
-            if target_feat2 is not None:
-                break
-        assert target_feat2 is not None, "expected a second distinct on-screen unique point to test the connecting line/undo"
-        lon2, lat2 = target_feat2["points"][target_pt_idx2]
-        px2, py2 = app._to_canvas(lon2, lat2)
-
-        # GL-era replacement: there's no per-item canvas line to count any
-        # more. The connecting line between consecutive picks goes into the
-        # PICK_MARK_COLOR+width-2 GL bucket in `app.canvas._render_data
-        # ["lines"]` -- the SAME bucket each pick's own ring circle uses --
-        # while the PICK_MARK_HALO+width-4 bucket holds exactly those ring
-        # vertices and nothing else, so the difference is the connecting
-        # line(s) alone (4 floats per segment). Real code also draws it
-        # "Solid, not dashed" -- the "dashed" wording above is stale.
-        pick_line_key = viewer._hex_to_rgb01(viewer.PICK_MARK_COLOR) + (2,)
-        pick_halo_key = viewer._hex_to_rgb01(viewer.PICK_MARK_HALO) + (4,)
-
-        def n_lines_in_picks_area():
-            _finish_redraw(root, app)
-            buckets = app.canvas._render_data.get("lines", {})
-            return (len(buckets.get(pick_line_key, [])) - len(buckets.get(pick_halo_key, []))) // 4
-
-        assert n_lines_in_picks_area() == 0, "with only 1 pick, no connecting line should exist yet"
-
-        ev2 = FakeEvent()
-        ev2.x, ev2.y = px2, py2
-        app._on_point_pick(ev2)
-        assert len(app.picked_points) == 2, "second real click must add a second pick"
-        assert app.picked_points[-1]["number"] == 2, "second pick this session must be numbered #2"
-        assert n_lines_in_picks_area() >= 1, "with 2+ picks, a connecting line must be drawn between them"
-        log("connecting line drawn after 2nd pick -- PASSED")
-
-        app.on_undo_last_point()
-        assert len(app.picked_points) == 1, "on_undo_last_point() must remove exactly one (the most recent) pick"
-        assert app.picked_points[0]["point_index"] == target_pt_idx, \
-            "on_undo_last_point() must leave the FIRST pick untouched, not remove the wrong one"
-        assert n_lines_in_picks_area() == 0, "back to 1 pick, the connecting line must be gone again"
-        panel_after_undo = app.points_text.get("1.0", "end")
-        assert panel_after_undo.count("\n") < panel_text.count("\n") + 2, \
-            "on_undo_last_point() must actually remove the undone row from the panel, not just the in-memory list"
-
-        # Rewound counter: the NEXT pick must reuse #2, not jump to #3.
-        app._on_point_pick(ev2)
-        assert app.picked_points[-1]["number"] == 2, \
-            "on_undo_last_point() must rewind the pick counter so the next new pick reuses the undone number"
-        log("on_undo_last_point() correctly removed only the last pick and rewound the counter -- PASSED")
-
-        # A click far from any rendered point must be a harmless no-op: no
-        # new pick, no crash, just an (implicit) status message.
-        far_ev = FakeEvent()
-        far_ev.x, far_ev.y = -500, -500  # off in unrendered space, no point anywhere near here
-        picks_before2 = len(app.picked_points)
-        app._on_point_pick(far_ev)
-        assert len(app.picked_points) == picks_before2, "a click far from every rendered point must not add a pick"
-        log("click-to-identify miss case (empty space) correctly added nothing -- PASSED")
-
-        # "Clear points" must reset both the in-memory list and the panel.
-        app.on_clear_points()
-        assert app.picked_points == [], "on_clear_points() must empty the picked-points list"
-        cleared_text = app.points_text.get("1.0", "end")
-        assert (target_feat["layer"] or "") not in cleared_text or "layer" in cleared_text, \
-            "on_clear_points() must remove previously-picked rows (only the header may remain)"
-        log("on_clear_points() correctly reset the picked-points list/panel -- PASSED")
-
-        # --- Panning explicitly re-verified after adding the <Button-3>
-        #     click-to-identify binding (README §10 "v6 -> v7"): drag a
-        #     known pixel distance and confirm pan_x/pan_y update by exactly
-        #     that delta, exactly as before this session's changes. This is
-        #     the concrete "didn't break panning" proof the task asked for,
-        #     not just an assertion that the old bindings are still attached.
+        # --- Panning: drag a known pixel distance and confirm pan_x/pan_y
+        #     update by exactly that delta.
         app.pan_x = app.pan_y = 0.0328  # arbitrary non-zero starting pan, to catch an accidental reset-to-0 bug
         start_pan_x, start_pan_y = app.pan_x, app.pan_y
         press_ev = FakeEvent()
@@ -2443,16 +2102,15 @@ def main(shared=None):
         move_ev.x, move_ev.y = 340, 175  # +40 x, -25 y
         app._on_drag_move(move_ev)
         assert app.pan_x == start_pan_x + 40 and app.pan_y == start_pan_y - 25, \
-            "dragging must update pan_x/pan_y by exactly the mouse delta -- click-to-identify must not have " \
-            "disturbed panning (pan_x=%.4f pan_y=%.4f)" % (app.pan_x, app.pan_y)
+            "dragging must update pan_x/pan_y by exactly the mouse delta (pan_x=%.4f pan_y=%.4f)" % (
+                app.pan_x, app.pan_y)
         release_ev = FakeEvent()
         release_ev.x, release_ev.y = 340, 175
         app._on_drag_end(release_ev)
         assert app.pan_x == start_pan_x + 40 and app.pan_y == start_pan_y - 25, \
             "pan_x/pan_y must be unchanged by the final _redraw() a drag-release triggers"
         assert app._drag_start is None, "drag state must be cleared on release, same as before this session"
-        log("panning explicitly re-verified working (pan_x/pan_y updated by exact drag delta) after adding "
-            "the <Button-3> click-to-identify binding -- PASSED")
+        log("panning: pan_x/pan_y updated by the exact drag delta -- PASSED")
 
         # --- Discrete real-hardware-style zoom steps (README §10
         #     "v17 -> v18", user's explicit request): the mouse wheel must

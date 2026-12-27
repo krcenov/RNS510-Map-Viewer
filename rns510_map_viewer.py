@@ -9,7 +9,6 @@ tmc_reader, il_reader, ...). Formats and every finding behind this tool: the
 GitHub wiki (Map Viewer Tool page and the per-file pages).
 """
 
-import array
 import bisect
 import collections.abc
 import io
@@ -54,6 +53,7 @@ import flat_compressed_reader as fcr
 import iof_reader as iofr
 import poi_db_reader as poidb
 import swl_5238_reader as swlfw
+import native_core
 import rns510_hmi as hmi
 import rns510_route as rroute
 import rns510_fwmenus as fwm
@@ -214,8 +214,6 @@ FEA_ISO_PATH = "/DB/EEUZ.FEA"
 # chains start at an eeuz.mp0 segment, so a picked mp0 road shows the
 # ALERT-C locations that start on it.
 TMC_ISO_PATH = "/DB/EEU.TMC"
-TMC_HIGHLIGHT_COLOR = "#00b8d9"   # highlighted TMC location roads
-TMC_HIGHLIGHT_WIDTH = 5
 POSITION_COLOR = "#e8461e"        # current-position ring
 # Driving simulation (arrow keys): acceleration / braking / rolling
 # deceleration in km/h per second, speed limits, steering rate, the tick, how
@@ -501,41 +499,9 @@ CITY_STREET_PAD_DEG = 0.15
 # its OWN tile's anchor coordinate before rendering.
 MAX_FEATURE_DRIFT_DEG = 3.0
 
-# Click-to-identify a point (README §10 "v6 -> v7"): a right-click within
-# this many SCREEN PIXELS of a currently-rendered point picks it -- see
-# find_nearest_point() below. 10px is comfortably bigger than the ~1-1.6px
-# road dot radius _redraw() draws (so an imprecise click still lands it)
-# while still being tight enough not to grab an unrelated nearby point in a
-# dense mp0-level view.
-POINT_PICK_RADIUS_PX = 10.0
-
-# Click-to-identify a real POI icon (README §10 "v21 -> v22"): bigger than
-# POINT_PICK_RADIUS_PX since a real icon is a 34x39px image, not a 1-2px dot
-# -- half its own width/height comfortably covers a click anywhere on the
-# visible icon, not just its exact hotspot pixel.
+# Touching a POI icon on the map (App.hmi_map_objects()): a real icon is a
+# 34x39px image, so half its width/height covers a touch anywhere on it.
 POI_PICK_RADIUS_PX = 18.0
-
-# Click-to-identify a rendered connected-road EDGE (README §10 "v16 -> v17"):
-# a right-click that misses every point (see POINT_PICK_RADIUS_PX above)
-# falls back to checking whether it landed within this many SCREEN PIXELS of
-# a rendered connected-roads canvas.create_line() segment (point-to-segment
-# distance, not just distance to either endpoint) -- see
-# find_nearest_line_segment() below. Same value as POINT_PICK_RADIUS_PX: a
-# line is visually thin (1.0-1.6px), so the same generous pick radius used
-# for a dot works just as well for a line, and having one number instead of
-# two is simpler for anyone tuning it later.
-LINE_PICK_RADIUS_PX = POINT_PICK_RADIUS_PX
-
-# Header row for the picked-points text panel -- re-inserted by
-# App.on_clear_points() after clearing, so the panel always shows the
-# column layout even with zero picks. Plain "|"-separated key=value-ish
-# columns, not a real table widget, so it's trivially copy/pasteable as
-# plain text into a chat message.
-POINTS_PANEL_HEADER = (
-    "#  | layer | tile_id | tile_offset | feature_idx | feature_byte_off | point_idx | lon        | lat       | "
-    "rank | class | divided | paved | name\n"
-    + "-" * 148 + "\n"
-)
 
 # ---------------------------------------------------------------------------
 # Visual theme -- restyled (this session) to evoke the REAL RNS510 unit's
@@ -882,8 +848,6 @@ def road_bucket_order():
     outlines = [_rgb_key(o, ow) for _, o, (fw, ow) in tiers if o]
     fills = [_rgb_key(c, fw) for c, _, (fw, ow) in tiers]
     return outlines + fills
-PICK_MARK_COLOR = "#c2185b"      # magenta ring/number for click-to-identify picks (v6 -> v7) -- distinct
-PICK_MARK_HALO = "#ffffff"       # from every other on-map color (gold roads, navy cities, orange marker)
 # Real POI markers (README §10 "v19 -> v20", EDB/POI/POI.DB3) -- Material
 # Design "purple 700", chosen to be visually distinct from every other
 # on-map color already in use (red road dots, gold road lines, navy city
@@ -1065,11 +1029,8 @@ def canvas_to_lonlat(cx, cy, center_lon, center_lat, scale, pan_x, pan_y, width,
 def _name_at_point(named_ranges, point_index):
     """Look up the road name (or None) covering `point_index` in a
     feature's own `named_ranges` list (`[(start, end, name), ...]`, as
-    road_naming.name_features() attaches it). Shared between
-    find_nearest_point() and App._redraw()'s connected-roads line-color
-    logic (README §10 "v9 -> v10") so both use exactly the same "which
-    named run is this point part of" rule instead of two independently-
-    maintained copies of the same loop."""
+    road_naming.name_features() attaches it). Used by App._redraw()'s
+    connected-roads line-color logic (README §10 "v9 -> v10")."""
     for start, end, name in named_ranges or ():
         if start <= point_index <= end:
             return name
@@ -1606,55 +1567,6 @@ def _feat_xy(feat):
     return xy
 
 
-def find_nearest_point(features, click_lon, click_lat, center_lat, scale, max_px=POINT_PICK_RADIUS_PX):
-    """Click-to-identify core lookup (README §10 "v6 -> v7"): scan every
-    point of every feature in `features` (the same flat, already-decoded/
-    already-named list App.features holds -- one element per
-    map_compressed_reader.decode_features() feature dict, each tagged by
-    MapData.decode_tile() with "layer"/"tile_id"/"tile_offset"/
-    "tile_declen"/"feature_index" and, after road_naming.name_features(),
-    "named_ranges") and return identifying info for whichever point is
-    closest to (click_lon, click_lat), IF it's within `max_px` screen
-    pixels at the given view `scale` -- otherwise None (deliberately not an
-    error: clicking empty map space is an expected, ordinary case).
-
-    Distance is measured in the SAME pixel-space metric project_point()
-    uses (longitude distance scaled by cos(center_lat) before multiplying
-    by `scale`, exactly like project_point()'s own x term), not raw
-    degrees -- this is what makes a flat pixel-radius cutoff meaningful
-    regardless of latitude or zoom level, and it's a one-line reuse of the
-    existing projection math rather than a new distance model. This is a
-    brute-force numpy scan over every in-memory point (no spatial index) --
-    a pick happens once per click, not once per redraw.
-
-    Returns a dict (WITHOUT a "number" key -- the caller, App._on_point_pick,
-    assigns that on a successful pick) with every field a future session
-    would need to locate this exact point's raw bytes again -- see
-    _point_info()'s own docstring for the exact key set -- or None if
-    nothing is within `max_px` pixels."""
-    cos_lat = math.cos(math.radians(center_lat))
-    if abs(cos_lat) < 1e-9:
-        cos_lat = 1e-9 if cos_lat >= 0 else -1e-9
-    # Vectorized over every point at once. Same arithmetic, same order as
-    # the old per-point loop (so the same float results), and the same tie
-    # rule: the old loop's `<=` kept the LAST point at the minimum
-    # distance, hence `[-1]` below.
-    packed = _packed_points(features)
-    if packed is None:
-        return None
-    xy_all, starts, owners = packed
-    dx = (xy_all[:, 0] - click_lon) * cos_lat * scale
-    dy = (xy_all[:, 1] - click_lat) * scale
-    d2 = dx * dx + dy * dy
-    d2_min = d2.min()
-    if not d2_min <= max_px * max_px:
-        return None
-    flat = int(np.flatnonzero(d2 == d2_min)[-1])
-    # Map the flat index back to (feature, point-within-feature).
-    part = int(np.searchsorted(starts, flat, side="right")) - 1
-    return _point_info(features[owners[part]], flat - int(starts[part]))
-
-
 # One-entry cache for _packed_points(): the App replaces self.features with
 # a NEW list whenever the loaded area changes, so "same list object, same
 # length" means "same points". Holding the list itself (not its id())
@@ -1701,189 +1613,6 @@ def _packed_points(features):
         packed = None
     c["features"], c["n"], c["packed"] = features, len(features), packed
     return packed
-
-
-def find_nearest_poi(pois, click_lon, click_lat, center_lat, scale, max_px=POI_PICK_RADIUS_PX):
-    """Click-to-identify for real POIs (README §10 "v21 -> v22") -- same
-    pixel-distance metric and "nearest within max_px, else None" contract
-    as find_nearest_point() above, just over `pois` (a list of dicts with
-    "lon"/"lat"/"name"/"category_name"/"partition_id" -- see
-    App._rendered_pois, the exact set the last _redraw() actually drew
-    after decluttering, NOT the full pois_for_bbox() result, so a click
-    can only ever hit an icon the user could actually see). Returns the
-    matching POI dict, or None."""
-    cos_lat = math.cos(math.radians(center_lat))
-    if abs(cos_lat) < 1e-9:
-        cos_lat = 1e-9 if cos_lat >= 0 else -1e-9
-    best = None
-    best_d2 = max_px * max_px
-    for poi in pois:
-        dx = (poi["lon"] - click_lon) * cos_lat * scale
-        dy = (poi["lat"] - click_lat) * scale
-        d2 = dx * dx + dy * dy
-        if d2 <= best_d2:
-            best_d2 = d2
-            best = poi
-    return best
-
-
-def _iter_high_confidence_edges(features, topo_caches):
-    """Yield (feat, a_idx, b_idx) for every edge App._redraw() would
-    actually draw as a real connected-roads canvas.create_line(): each
-    `feat` is now one real road SEGMENT (decode_tile()'s own parcel
-    model, see its docstring) whose own point chain is ALWAYS a genuine,
-    directly-connected real road run -- so every CONSECUTIVE pair of its
-    own points is a real edge, except for a rare "topology_unresolved"
-    fallback feature (the old model, used only when a tile's real
-    parcel fails to parse), which gets no lines at all, same as
-    _redraw()'s own connected-roads block. `topo_caches` is accepted
-    (not used) purely for call-site signature stability -- real
-    connectivity no longer needs a separate cache lookup to iterate,
-    only the feature's own "topology_unresolved" tag. This is the
-    shared "what edges are actually visible on screen right now"
-    iterator used both by _redraw() (implicitly, via the same
-    per-feature walk inlined there) and by find_nearest_line_segment()
-    below, so an edge pick can never identify an edge that isn't
-    actually drawn."""
-    del topo_caches  # unused -- see docstring
-    for feat in features:
-        if feat.get("topology_unresolved"):
-            continue
-        pts = feat.get("points") or ()
-        for a in range(len(pts) - 1):
-            yield feat, a, a + 1
-
-
-def _point_segment_dist2(px, py, ax, ay, bx, by):
-    """Squared distance from point (px,py) to the line SEGMENT (not
-    infinite line) from (ax,ay) to (bx,by), in whatever 2D unit the
-    caller's coordinates are already in (this module always calls it in the
-    same "pixel-space" metric project_point()/find_nearest_point() use, not
-    raw canvas pixels -- see find_nearest_line_segment())."""
-    dx, dy = bx - ax, by - ay
-    seg_len2 = dx * dx + dy * dy
-    if seg_len2 <= 1e-12:
-        ex, ey = px - ax, py - ay
-        return ex * ex + ey * ey
-    t = ((px - ax) * dx + (py - ay) * dy) / seg_len2
-    t = max(0.0, min(1.0, t))
-    cx, cy = ax + t * dx, ay + t * dy
-    ex, ey = px - cx, py - cy
-    return ex * ex + ey * ey
-
-
-def _point_info(feat, pt_idx):
-    """Build the SAME identifying-info dict shape find_nearest_point()
-    returns (layer/tile_id/tile_offset/tile_declen/feature_index/
-    feature_byte_offset/point_index/lon/lat/name/seginfo_index), for one
-    specific known point of `feat` -- shared by find_nearest_line_
-    segment() below so an edge pick's two endpoints carry exactly the
-    same identifying information a direct point pick would.
-    "seginfo_index" is the raw, unresolved index (App._seginfo_for_pick()
-    is what actually looks it up against eeu.si -- this module-level
-    function has no MapData/self.data to resolve it against)."""
-    lon, lat = feat["points"][pt_idx]
-    speed, speed_lr, speed_rl, conditions = _speed_limits(feat)
-    return {
-        "speed_limit": speed,
-        "speed_limit_lr": speed_lr,
-        "speed_limit_rl": speed_rl,
-        "speed_conditions": conditions,
-        "turn_bans": feat.tile.turn_bans_for(feat.i) if isinstance(feat, Segment) else None,
-        "signposts": feat.tile.signposts.get(feat.i) if isinstance(feat, Segment) else None,
-        "traffic_signs": feat.tile.traffic_signs.get(feat.i) if isinstance(feat, Segment) else None,
-        "lanes": _lane_lines(feat.tile, feat.i) if isinstance(feat, Segment) else None,
-        "end_levels": feat.tile.end_levels(feat.i) if isinstance(feat, Segment) else None,
-        "time_restrictions": feat.tile.time_restrictions.get(feat.i) if isinstance(feat, Segment) else None,
-        "seg_index": feat.i if isinstance(feat, Segment) else None,
-        "seg_ends": (tuple(feat["points"][0]), tuple(feat["points"][-1])) if isinstance(feat, Segment) else None,
-        "layer": feat.get("layer"),
-        "tile_id": feat.get("tile_id"),
-        "tile_offset": feat.get("tile_offset"),
-        "tile_declen": feat.get("tile_declen"),
-        "feature_index": feat.get("feature_index"),
-        "feature_byte_offset": feat.get("offset"),
-        "point_index": pt_idx,
-        "lon": lon,
-        "lat": lat,
-        "name": _name_at_point(feat.get("named_ranges"), pt_idx),
-        "seginfo_index": feat.get("seginfo_index"),
-    }
-
-
-def find_nearest_line_segment(features, topo_caches, click_lon, click_lat, center_lat, scale,
-                               max_px=LINE_PICK_RADIUS_PX):
-    """Click-to-identify-an-EDGE core lookup (README §10 "v16 -> v17"): the
-    line-segment counterpart to find_nearest_point() above, for debugging
-    the still-unsolved topology/connectivity resolution (§3.6) -- lets the
-    user right-click a specific DRAWN connected-roads line and get back
-    exactly which two real points it connects, to report back whether that
-    connection is correct.
-
-    Scans every edge _iter_high_confidence_edges() yields (i.e. exactly the
-    edges App._redraw() actually draws as real canvas.create_line() segments
-    when "Draw connected roads" is on -- never a guessed/low-confidence
-    edge, since those never reach this iterator either) and returns the
-    IDENTIFYING-INFO PAIR (find_nearest_point()'s own dict shape, for each
-    endpoint) of whichever edge's SEGMENT (point-to-segment distance, not
-    just distance to an endpoint -- clicking the middle of a long edge must
-    still hit it) is closest to (click_lon, click_lat), if within `max_px`
-    screen pixels at the given view `scale` -- otherwise None.
-
-    Distance is measured in the exact same pixel-space metric
-    find_nearest_point() uses (longitude scaled by cos(center_lat) before
-    multiplying by `scale`), for the same reason: a flat pixel-radius cutoff
-    stays meaningful regardless of latitude/zoom. Plain, dependency-free
-    scan (no spatial index) -- same "once per click, not once per redraw"
-    reasoning find_nearest_point() already documents.
-
-    Returns `(info_a, info_b)` or `None`."""
-    cos_lat = math.cos(math.radians(center_lat))
-    if abs(cos_lat) < 1e-9:
-        cos_lat = 1e-9 if cos_lat >= 0 else -1e-9
-
-    del topo_caches  # unused -- see _iter_high_confidence_edges()
-    # Vectorized over every drawn edge at once: the same edges
-    # _iter_high_confidence_edges() yields, the same arithmetic in the same
-    # order as _point_segment_dist2() (so the same float results), and the
-    # same tie rule (its `<=` kept the LAST edge at the minimum distance).
-    packed = _packed_points(features)
-    if packed is None:
-        return None
-    xy_all, starts, owners = packed
-    tiles = _tiles_of(features)
-    if tiles is not None:
-        unresolved = np.concatenate([np.full(len(t), bool(t.unresolved)) for t in tiles])
-    else:
-        unresolved = np.array([bool(features[o].get("topology_unresolved")) for o in owners], dtype=bool)
-    lens = np.diff(starts)
-    n_edges = np.where(unresolved, 0, np.maximum(lens - 1, 0))
-    a = _ranges_to_index(np.stack((starts[:-1], starts[:-1] + n_edges), axis=1).ravel())
-    if not len(a):
-        return None
-    ax = (xy_all[a, 0] - click_lon) * cos_lat * scale
-    ay = (xy_all[a, 1] - click_lat) * scale
-    bx = (xy_all[a + 1, 0] - click_lon) * cos_lat * scale
-    by = (xy_all[a + 1, 1] - click_lat) * scale
-    dx, dy = bx - ax, by - ay
-    seg_len2 = dx * dx + dy * dy
-    degenerate = seg_len2 <= 1e-12
-    with np.errstate(divide="ignore", invalid="ignore"):
-        t = ((0.0 - ax) * dx + (0.0 - ay) * dy) / np.where(degenerate, 1.0, seg_len2)
-    t = np.maximum(0.0, np.minimum(1.0, t))
-    cx, cy = ax + t * dx, ay + t * dy
-    ex = np.where(degenerate, 0.0 - ax, 0.0 - cx)
-    ey = np.where(degenerate, 0.0 - ay, 0.0 - cy)
-    d2 = ex * ex + ey * ey
-    hits = np.flatnonzero(d2 <= max_px * max_px)
-    if not len(hits):
-        return None
-    d2_min = d2[hits].min()
-    flat = int(a[hits[d2[hits] == d2_min][-1]])
-    part = int(np.searchsorted(starts, flat, side="right")) - 1
-    feat = features[owners[part]]
-    a_idx = flat - int(starts[part])
-    return _point_info(feat, a_idx), _point_info(feat, a_idx + 1)
 
 
 def bbox_contains(outer, inner, tol=1e-9):
@@ -2154,7 +1883,7 @@ class MapData:
         self._tmc_graph = None       # tmc_reader.RoadGraph over eeuz.mp0, built on first use
         self._il = None              # il_reader.IntersectionList, loaded on first use
         self._il_owners = None       # _il_entry_owners() cache
-        self._tmc_lock = threading.Lock()  # lookups run on a worker thread (App._append_tmc_row())
+        self._tmc_lock = threading.Lock()  # TMC lookups may run on a worker thread
         self.si_records = None      # list[si_reader.SegInfo], set by load() -- index == a feature's own "seginfo_index"
         self._si_arrays = None      # si_arrays() cache: (si_records, rank, divided, paved)
 
@@ -2712,8 +2441,8 @@ class MapData:
 
             if progress:
                 progress("Decoding 4.7 million real POI coordinates...")
-            self.poi_cache = poidb.load_poi_cache(self.poi_path)
-            self.poi_icons = poidb.load_poi_icons(self.poi_path)
+            # one read of the database for the points and the icons
+            self.poi_cache, self.poi_icons = poidb.load_poi_cache_and_icons(self.poi_path)
             if progress:
                 progress("POI data ready: %d real points of interest." % len(self.poi_cache["poi_id"]))
             self.poi_ready = True
@@ -2777,8 +2506,7 @@ class MapData:
             self.sirius_path = path
             if progress:
                 progress("Decoding Sirius TravelLink POIs...")
-            self.sirius_cache = poidb.load_poi_cache(path)
-            self.sirius_icons = poidb.load_poi_icons(path)
+            self.sirius_cache, self.sirius_icons = poidb.load_poi_cache_and_icons(path)
             if progress:
                 progress("Sirius POI data ready: %d real points of interest." % len(self.sirius_cache["poi_id"]))
             self.sirius_ready = True
@@ -3105,7 +2833,7 @@ class MapData:
         (tile_id, seg), and the segment's stored length (feet on disc) (eeu.il
         entries are tied to junctions by vnodeID = tile << 12 | node). None
         until mp0's tile boxes and the road-name search data are loaded.
-        Runs on a worker thread (App._append_junction_row())."""
+        May run on a worker thread."""
         with self._tmc_lock:
             graph = self._mp0_graph()
             if graph is None or self.search_project is None:
@@ -4050,17 +3778,11 @@ class MapData:
         if progress:
             progress("Indexing city names for live search...")
         if self.cty_cache is not None:
-            names = []
-            for i in range(self.cty_cache.record_count):
-                rec = cty.cty_record(self.cty_cache.body, i)
-                # Index just the specific place (the part before the first
-                # comma) -- eeu.cty's own "<place>, <parent place>" format
-                # (README §3.8) -- so typing "SOFIA" matches the place, not
-                # a random "..., SOFIA" suburb entry's own literal string.
-                part = rec.name.split(",", 1)[0].strip()
-                if part:
-                    names.append(part)
-            self.city_name_index = cty.PrefixNameIndex(names)
+            # Index just the specific place (the part before the first
+            # comma) -- eeu.cty's own "<place>, <parent place>" format
+            # (README §3.8) -- so typing "SOFIA" matches the place, not
+            # a random "..., SOFIA" suburb entry's own literal string.
+            self.city_name_index = cty.PrefixNameIndex(self.cty_cache.place_names())
 
             if progress:
                 progress("Building country->city scoping map (eeu.cty country_tag)...")
@@ -4211,7 +3933,7 @@ class MapData:
 
         Details: wiki Map Viewer Tool."""
         if self._street_name_index_global is None and self.rd_cache is not None:
-            self._street_name_index_global = cty.PrefixNameIndex(self.rd_cache.distinct_names())
+            self._street_name_index_global = cty.PrefixNameIndex(self.rd_cache.distinct_names_blob())
         return self._street_name_index_global
 
     @property
@@ -4246,11 +3968,11 @@ class MapData:
     def load_house_numbers(self, progress=None):
         """House-number ranges per eeu.rd record from eeuz.prd (phRoad
         minNumber / maxNumber; research/prd_reader.py): sorted unique road
-        ids with their (min, max). ~30 s (572 MB decompressed, 12 M
-        records), so loaded on first use. Idempotent."""
+        ids with their (min, max). 572 MB decompressed (on several threads),
+        12 M records walked in the native core; loaded on first use.
+        Idempotent."""
         if self.house_numbers_ready:
             return
-        import struct as _struct
         if progress:
             progress("Locating house numbers (eeuz.prd) in the ISO...")
         iso = riso.open_tolerant(self.iso_path)
@@ -4260,28 +3982,15 @@ class MapData:
             iso.close()
         if progress:
             progress("Decompressing house numbers (eeuz.prd)...")
-        body = bytes(fcr.decompress_all(fcr.open_flat(ref)))
+        body = fcr.decompress_all(fcr.open_flat(ref))
         if progress:
             progress("Reading house-number ranges...")
-        unpack = _struct.Struct("<III").unpack_from
-        ids, lo, hi = array.array("I"), array.array("I"), array.array("I")
-        pos, n = 94, len(body)
-        while pos < n:
-            pos += 1 + body[pos]
-            pos += 1 + body[pos]
-            r, a, b = unpack(body, pos)
-            pos += 12
-            if b:
-                ids.append(r)
-                lo.append(a)
-                hi.append(b)
+        ids, lo, hi = native_core.prd_ranges(body)       # the record walk, in the native core
         del body
-        ids = np.frombuffer(ids, dtype=np.uint32)
         # a road's entries (name variants) all carry the same range
         ids, first = np.unique(ids, return_index=True)
-        self.hn_ids = ids
-        self.hn_lo = np.frombuffer(lo, dtype=np.uint32)[first]
-        self.hn_hi = np.frombuffer(hi, dtype=np.uint32)[first]
+        lo, hi = lo[first], hi[first]
+        self.hn_ids, self.hn_lo, self.hn_hi = ids, lo, hi
         self.house_numbers_ready = True
 
     def house_number_ranges(self, country_name, city_name, street_name):
@@ -5048,19 +4757,7 @@ class App:
         # PIL TrueType font from disk on every single redraw.
         self._label_tex_id = None
         self._area_tex_id = None    # "Land & water" texture (_build_area_layer())
-        # Highlighted TMC location roads: [[(lon, lat), ...], ...] polylines
-        # (_append_tmc_row() / TMC-code search), drawn on top of the roads.
-        self.tmc_highlight = []
         self._gl_font_cache = {}
-
-        # Click-to-identify picks (README §10 "v6 -> v7"): a running,
-        # numbered list of points the user has right-clicked, each an
-        # identifying-info dict from find_nearest_point() plus a "number".
-        # Independent of self.features/self.data -- once picked, a point's
-        # recorded (lon, lat) is used to redraw its mark on every future
-        # _redraw() regardless of what tiles are currently pooled/loaded.
-        self.picked_points = []
-        self._point_pick_counter = 0
 
         # Per-layer visibility checkboxes (README §10 "v8 -> v9"): all
         # CHECKED by default so a fresh app instance behaves EXACTLY like
@@ -5647,19 +5344,6 @@ class App:
         self.canvas.bind("<ButtonRelease-1>", self._on_drag_end)
         # Zoom is on the right hardware knob (on_knob_zoom()); the mouse
         # wheel is deliberately not bound.
-        # Click-to-identify a point (README §10 "v6 -> v7"): RIGHT-click,
-        # not left-click -- left-click (<ButtonPress-1>/<B1-Motion>/
-        # <ButtonRelease-1> above) is already the pan-drag gesture, and
-        # <Button-3> is otherwise completely unused by this canvas, so this
-        # is a zero-conflict binding that leaves panning byte-for-byte
-        # unchanged (verified explicitly in test_map_viewer.py: a simulated
-        # drag still updates pan_x/pan_y exactly as before). A "hold still
-        # enough while left-clicking" distance-based alternative was
-        # considered but rejected -- it would need an arbitrary movement
-        # threshold and could still occasionally misfire as a tiny pan on a
-        # real trackpad/mouse, where a dedicated button has none of that
-        # ambiguity.
-        self.canvas.bind("<Button-3>", self._on_point_pick)
         # Driving simulation: the arrow keys drive the car (_sim_key()).
         for key in ("Up", "Down", "Left", "Right"):
             self.root.bind_all("<KeyPress-%s>" % key, self._sim_key_press, add="+")
@@ -5740,49 +5424,7 @@ class App:
         self.progress = ttk.Progressbar(self.root, mode="indeterminate")
         self.progress.pack(fill="x", side="bottom")
 
-        # ---- click-to-identify picked-points panel (README §10 "v6 -> v7") ----
-        # Right-click a rendered point on the map (see the <Button-3> binding
-        # above) to add a numbered row here with everything a future session
-        # needs to locate that exact point's raw bytes again -- see
-        # find_nearest_point()/App._on_point_pick(). Packed with
-        # side="bottom" AFTER the progress bar above, so it lands just above
-        # it, not below it.
-        points_panel = tk.Frame(self.root, bg=SEARCH_PANEL_BG)
-        points_panel.pack(fill="x", side="bottom")
-        self.points_panel = points_panel
-
-        points_header = tk.Frame(points_panel, bg=SEARCH_PANEL_BG)
-        points_header.pack(fill="x", padx=10, pady=(4, 0))
-        tk.Label(
-            points_header,
-            text="Picked points -- right-click a point on the map to identify it. "
-                 "Select/copy rows below to report which points connect in real life:",
-            bg=SEARCH_PANEL_BG, fg=SEARCH_PANEL_FG_DIM, font=("Segoe UI", 8),
-        ).pack(side="left")
-        clear_points_btn = self._make_pill_button(points_header, "Clear points", self.on_clear_points)
-        clear_points_btn.pack(side="right")
-        undo_point_btn = self._make_pill_button(points_header, "Undo last point", self.on_undo_last_point)
-        undo_point_btn.pack(side="right", padx=(0, 6))
-
-        points_text_frame = tk.Frame(points_panel, bg=SEARCH_PANEL_BG)
-        points_text_frame.pack(fill="x", padx=10, pady=(2, 6))
-        # Plain tk.Text, left in normal (editable) state deliberately: Tk's
-        # DISABLED state also blocks mouse-drag text selection in some Tk
-        # versions, and the task only needs ordinary select/copy (Ctrl+C),
-        # not read-only enforcement -- this is a scratch reporting panel the
-        # user copies FROM, not a source of truth the app reads back.
-        self.points_text = tk.Text(
-            points_text_frame, height=6, bg="#0f2130", fg=SEARCH_PANEL_FG,
-            insertbackground=SEARCH_PANEL_FG, relief="flat", highlightthickness=1,
-            highlightbackground="#3a5a72", font=("Consolas", 9), wrap="none")
-        points_scroll = tk.Scrollbar(points_text_frame, command=self.points_text.yview)
-        self.points_text.configure(yscrollcommand=points_scroll.set)
-        self.points_text.pack(side="left", fill="both", expand=True)
-        points_scroll.pack(side="left", fill="y")
-        self.points_text.insert("end", POINTS_PANEL_HEADER)
-
-        self._controls = [clear_points_btn]
-        self._controls.extend(self._layer_checkbuttons.values())
+        self._controls = list(self._layer_checkbuttons.values())
         self._controls.append(self.connected_roads_cb)
         self._tick_clock()
 
@@ -5885,11 +5527,9 @@ class App:
         if self._is_fullscreen:
             self.search_panel.pack_forget()
             self.progress.pack_forget()
-            self.points_panel.pack_forget()
         else:
             self.search_panel.pack(fill="x", side="top", before=self.bezel_outer)
             self.progress.pack(fill="x", side="bottom")
-            self.points_panel.pack(fill="x", side="bottom")
 
     def _bezel_hotspot_at(self, x, y):
         """Which (box, label, command) in self._bezel_hotspots (if any)
@@ -6216,9 +5856,6 @@ class App:
                 found.append((d2, kind, {"type": kind, "name": e.get("name") or category or "POI",
                                          "lon": e["lon"], "lat": e["lat"], "category": category}))
         order = {"tmc": 0, "dest": 0, "fav": 1, "poi": 2}
-        if self.tmc_highlight and self.show_traffic_var.get():
-            lon, lat = self.tmc_highlight[0][0]
-            add("tmc", {"name": getattr(self, "tmc_highlight_label", "TMC"), "lon": lon, "lat": lat}, 15, 22)
         if self.show_traffic_var.get():
             for ev in self.traffic_events:
                 add("tmc", {"name": "%s (%s %d)" % (ev["text"], ev["code"], ev["number"]),
@@ -7616,11 +7253,6 @@ class App:
         if self.data is not None:
             self.data.close()
         self.data = MapData(path)
-        # A previous ISO's picked points reference layer/tile_id numbering
-        # from a completely different disc -- clear them on a fresh Open,
-        # same reasoning as why tile_caches/covered_bbox aren't carried
-        # over either.
-        self.on_clear_points()
         self._begin_busy("Loading %s ..." % path)
 
         def do_load(progress):
@@ -8614,9 +8246,6 @@ class App:
         sel = getattr(self, "hmi_poi_selected", None)
         if sel:
             put("google_blue", "google_blue_shadow", sel["lon"], sel["lat"], centred=True)
-        if self.tmc_highlight and self.show_traffic_var.get():
-            lon, lat = self.tmc_highlight[0][0]
-            put("DEFAULT_G", "TMC_SHADOW_TYPE1_2D", lon, lat)
         if self.show_traffic_var.get():
             for ev in self.traffic_events:
                 icon = self.traffic_icon_name(ev)
@@ -9763,16 +9392,6 @@ class App:
                 vv[0::4], vv[1::4], vv[2::4], vv[3::4] = bx[:-1], by[:-1], bx[1:], by[1:]
                 lines.setdefault(bkey, []).extend(vv.tolist())
 
-        # Highlighted TMC location (tmc_highlight): a wide bright line over
-        # the roads, added last so it draws on top of them.
-        if self.tmc_highlight and self.show_traffic_var.get():
-            key = _hex_to_rgb01(TMC_HIGHLIGHT_COLOR) + (TMC_HIGHLIGHT_WIDTH,)
-            buf = lines.setdefault(key, [])
-            for pts in self.tmc_highlight:
-                xy = [self._to_canvas_nopan(lon, lat) for lon, lat in pts]
-                for (x0, y0), (x1, y1) in zip(xy, xy[1:]):
-                    buf.extend((x0, y0, x1, y1))
-
         # Current position (the point the map was last centred on): a red
         # ring with a red arrow, as the head unit's map engine draws it (it
         # is not one of the firmware's images).
@@ -9784,39 +9403,6 @@ class App:
             self.canvas._car = None
         self.canvas._preview_rot = None
         self._apply_view_tilt()
-
-        # Click-to-identify picks (README §10 "v6 -> v7", connecting line
-        # added in "v7 -> v8") -- positioned from each pick's own stored
-        # (lon, lat), not from self.features, so a mark/line stays
-        # correctly placed across every future pan/zoom/reload regardless
-        # of what tiles happen to be pooled at redraw time.
-        #
-        # Connecting line: drawn between CONSECUTIVE picks in the order the
-        # user clicked them (self.picked_points' own list order, i.e. by
-        # pick number), as immediate visual feedback for the ground-truth
-        # connectivity workflow. Solid, not dashed -- see this method's own
-        # docstring.
-        if len(self.picked_points) >= 2:
-            key = _hex_to_rgb01(PICK_MARK_COLOR) + (2,)
-            buf = lines.setdefault(key, [])
-            pick_pts = [self._to_canvas_nopan(p["lon"], p["lat"]) for p in self.picked_points]
-            for i in range(len(pick_pts) - 1):
-                buf.extend((pick_pts[i][0], pick_pts[i][1], pick_pts[i + 1][0], pick_pts[i + 1][1]))
-
-        halo_key = _hex_to_rgb01(PICK_MARK_HALO) + (4,)
-        pick_key = _hex_to_rgb01(PICK_MARK_COLOR) + (2,)
-        for p in self.picked_points:
-            px, py = self._to_canvas_nopan(p["lon"], p["lat"])
-            if not (-30 <= px <= w + 30 and -30 <= py <= h + 30):
-                continue  # off-screen -- still in the panel/list, just not drawn
-            ring_r = 6
-            lines.setdefault(halo_key, []).extend(self._circle_line_verts(px, py, ring_r, 12))
-            lines.setdefault(pick_key, []).extend(self._circle_line_verts(px, py, ring_r, 12))
-            label = str(p["number"])
-            label_entries.append((px + ring_r + 3, py - ring_r - 3, label, PICK_MARK_HALO,
-                                   self._gl_font(9, bold=True), "lm"))
-            label_entries.append((px + ring_r + 2, py - ring_r - 4, label, PICK_MARK_COLOR,
-                                   self._gl_font(9, bold=True), "lm"))
 
         # Real bug caught after this migration first shipped (user-reported
         # "very laggy" dragging + "missing street names"):
@@ -10084,660 +9670,6 @@ class App:
         self._zoom_redraw_after_id = None
         if self.center_lon is not None:
             self._redraw()
-
-    # ------------------------------------------- click-to-identify (v6 -> v7)
-
-    def _on_point_pick(self, event):
-        """Right-click handler (<Button-3>, see _build_widgets): convert the
-        click to (lon, lat) via canvas_to_lonlat() (the exact inverse of
-        _to_canvas()), then look up the nearest currently-rendered point
-        via find_nearest_point() (a pure function -- see its own docstring
-        for the pixel-distance metric and cutoff). On a hit: assign it the
-        next running pick number, remember it in self.picked_points (so its
-        mark survives future pans/zooms/redraws), append a row to the
-        picked-points text panel, and redraw so the new ring+number shows
-        immediately.
-
-        Details: wiki Map Viewer Tool."""
-        if self.data is None or self.center_lon is None:
-            self._set_status("No map loaded -- nothing to identify yet.")
-            return
-        w = self.canvas.winfo_width()
-        h = self.canvas.winfo_height()
-        click_lon, click_lat = self._canvas_to_lonlat(event.x, event.y)
-
-        # POI click-to-identify (README §10 "v21 -> v22") -- checked FIRST,
-        # not as a road-point fallback: a real icon is the visually obvious
-        # "target" at its own screen position, and POI_PICK_RADIUS_PX (18px)
-        # is deliberately wider than a road dot's own pick radius, so a
-        # click meant for an icon should never accidentally fall through to
-        # road-point/edge picking instead. find_nearest_poi() searches
-        # self._rendered_pois -- exactly what the LAST redraw actually drew
-        # after decluttering, so this can only ever hit something visible.
-        poi = find_nearest_poi(self._rendered_pois, click_lon, click_lat, self.center_lat, self.scale)
-        if poi is not None:
-            self._set_status(
-                "POI identified: %s%s (%.6f, %.6f)." % (
-                    poi["name"] or "(unnamed)",
-                    " -- %s" % poi["category_name"] if poi["category_name"] else "",
-                    poi["lon"], poi["lat"]))
-            return
-
-        info = find_nearest_point(self.features, click_lon, click_lat, self.center_lat, self.scale)
-        if info is not None:
-            self._point_pick_counter += 1
-            info = dict(info)
-            info["number"] = self._point_pick_counter
-            info.update(self._seginfo_for_pick(info.get("seginfo_index")))
-            self.picked_points.append(info)
-            self._append_picked_point_row(info)
-            self._append_speed_limit_row(info)
-            nearby_summary = self._append_nearby_streets_row(info["lon"], info["lat"])
-            district_summary = self._append_signpost_rows(info)
-            self._append_traffic_sign_rows(info)
-            self._append_lane_rows(info)
-            self._append_time_restriction_rows(info)
-            self._append_area_row(info["lon"], info["lat"])
-            self._append_tmc_row(info)
-            self._append_junction_row(info)
-            pron_summary = self._append_pronunciation_row(info["layer"], info["tile_id"])
-            zone2_summary = self._append_seg_zone2_row(info["layer"], info["tile_id"])
-            zone3a_summary = self._append_seg_zone3a_row(info["layer"], info["tile_id"])
-            self._redraw()
-            self._set_status(
-                "Point #%d identified: layer=%s tile_id=%s feature=%s point=%s (%.6f, %.6f)%s -- "
-                "see the picked-points panel below to copy its full info.%s%s%s%s%s" % (
-                    info["number"], info["layer"], info["tile_id"], info["feature_index"], info["point_index"],
-                    info["lon"], info["lat"], (" name=%s" % info["name"]) if info["name"] else "",
-                    (" " + nearby_summary) if nearby_summary else "",
-                    (" " + district_summary) if district_summary else "",
-                    (" " + pron_summary) if pron_summary else "",
-                    (" " + zone2_summary) if zone2_summary else "",
-                    (" " + zone3a_summary) if zone3a_summary else ""))
-            return
-
-        if self.connected_roads_var.get():
-            edge = find_nearest_line_segment(
-                self.features, self.data.topo_caches, click_lon, click_lat, self.center_lat, self.scale)
-            if edge is not None:
-                self._add_edge_pick(*edge)
-                return
-
-        areas = self.data.fea_areas_at(click_lon, click_lat) if self.show_land_water_var.get() else []
-        if areas:
-            self._set_status("Area at (%.6f, %.6f): %s." % (click_lon, click_lat, "; ".join(areas)))
-            return
-        self._set_status(
-            "No rendered point or road segment within %dpx of that click -- try clicking closer to a dot "
-            "or a connected-roads line." % int(POINT_PICK_RADIUS_PX))
-
-    def _add_edge_pick(self, info_a, info_b):
-        """Record a picked EDGE (README §10 "v16 -> v17", find_nearest_
-        line_segment()'s result): adds BOTH endpoints as two new, normally-
-        numbered picks (so they appear in the picked-points panel/canvas
-        exactly like any other pick, reusing all the existing pick
-        infrastructure -- rings, the pick-order connecting line, undo,
-        clear), but tags each with the OTHER one's pick number as
-        "edge_partner" and inserts a divider row in the panel -- so it's
-        unambiguous, both on screen and in the copy/paste panel text, that
-        these two specific points came from clicking one specific drawn
-        road segment, not two independent point-clicks."""
-        self._point_pick_counter += 1
-        a = dict(info_a)
-        a["number"] = self._point_pick_counter
-        a.update(self._seginfo_for_pick(a.get("seginfo_index")))
-        self._point_pick_counter += 1
-        b = dict(info_b)
-        b["number"] = self._point_pick_counter
-        b.update(self._seginfo_for_pick(b.get("seginfo_index")))
-        a["edge_partner"] = b["number"]
-        b["edge_partner"] = a["number"]
-        self.picked_points.append(a)
-        self.picked_points.append(b)
-        self.points_text.insert(
-            "end", "-- edge pick: point #%d <-> point #%d (clicked a connected-road segment) --\n" % (
-                a["number"], b["number"]))
-        self._append_picked_point_row(a)
-        self._append_picked_point_row(b)
-        self._append_speed_limit_row(a)
-        self._append_signpost_rows(a)
-        self._append_traffic_sign_rows(a)
-        self._append_lane_rows(a)
-        self._append_time_restriction_rows(a)
-        self._append_area_row(a["lon"], a["lat"])
-        self._append_tmc_row(a)
-        self._append_tmc_row(b)
-        self._append_junction_row(a)
-        self._append_pronunciation_row(a["layer"], a["tile_id"])
-        self._append_seg_zone2_row(a["layer"], a["tile_id"])
-        self._append_seg_zone3a_row(a["layer"], a["tile_id"])
-        self._redraw()
-        self._set_status(
-            "Edge identified: connects point #%d (layer=%s tile_id=%s point=%s, %.6f, %.6f) <-> "
-            "point #%d (layer=%s tile_id=%s point=%s, %.6f, %.6f) -- these two points are LINKED by a "
-            "specific drawn road segment (not two independent clicks); see the picked-points panel." % (
-                a["number"], a["layer"], a["tile_id"], a["point_index"], a["lon"], a["lat"],
-                b["number"], b["layer"], b["tile_id"], b["point_index"], b["lon"], b["lat"]))
-
-    @staticmethod
-    def _format_picked_point_row(info):
-        """Format one plain-text row for `info` (an identifying-info dict
-        from find_nearest_point()/find_nearest_line_segment(), plus
-        "number") -- kept as a single "|"-separated line per pick so the
-        whole panel is easy to select/copy/paste verbatim into a chat
-        message. README §10 "v16 -> v17": if `info` came from an edge click
-        (carries an "edge_partner" pick number), the name column also shows
-        which other pick number it's linked to, so a row stays
-        self-explanatory even if it's copied out of context from the
-        "-- edge pick: ... --" divider line _add_edge_pick() inserts above
-        it."""
-        name_field = info["name"] or "-"
-        partner = info.get("edge_partner")
-        if partner is not None:
-            name_field = "%s [edge<->#%d]" % (name_field, partner)
-        rank = info.get("si_rank")
-        klass = info.get("si_class")
-        divided = info.get("si_divided")
-        paved = info.get("si_paved")
-        return "%-2d | %-5s | %-7s | %-11s | %-11s | %-16s | %-9s | %-10.6f | %-9.6f | %-4s | %-5s | %-7s | %-5s | %s\n" % (
-            info["number"],
-            info["layer"] or "-",
-            info["tile_id"] if info["tile_id"] is not None else "-",
-            info["tile_offset"] if info["tile_offset"] is not None else "-",
-            info["feature_index"] if info["feature_index"] is not None else "-",
-            info["feature_byte_offset"] if info["feature_byte_offset"] is not None else "-",
-            info["point_index"],
-            info["lon"], info["lat"],
-            rank if rank is not None else "-",
-            klass if klass is not None else "-",
-            ("yes" if divided else "no") if divided is not None else "-",
-            ("yes" if paved else "no") if paved is not None else "-",
-            name_field,
-        )
-
-    def _seginfo_for_pick(self, seginfo_index):
-        """Real eeu.si rank/class/divided/paved for a picked-points panel
-        row -- a later session's user's explicit request to surface the
-        same real classification App._redraw_process_chunk() uses for
-        road styling (see that method's own "Motorway tier" comment) in
-        the click-to-identify workflow too, both so a pick's full real
-        attributes are visible, and so this is now the natural way to
-        gather more ground truth on `divided` specifically (its own
-        bulk-vs-ground-truth tension is still an open question, see the
-        wiki's eeu.si page).  Resolved ONCE, here, at pick time (same
-        bounds-checked lookup against `self.data.si_records` the render
-        path uses) -- not re-resolved later, so a picked point's panel
-        row stays stable even if the map is reloaded/panned away
-        afterward. Returns plain display values, not a SegInfo
-        namedtuple, so _format_picked_point_row() stays a pure string
-        formatter with no `self.data` dependency of its own."""
-        seginfo = None
-        if self.data is not None and self.data.si_records is not None and seginfo_index is not None:
-            if 0 <= seginfo_index < len(self.data.si_records):
-                seginfo = self.data.si_records[seginfo_index]
-        if seginfo is None:
-            return {"si_rank": None, "si_class": None, "si_divided": None, "si_paved": None}
-        return {
-            "si_rank": seginfo.rank,
-            "si_class": seginfo.klass,
-            "si_divided": seginfo.divided,
-            "si_paved": seginfo.paved,
-        }
-
-    def _append_picked_point_row(self, info):
-        """Append one row (see _format_picked_point_row()) to the
-        picked-points panel and scroll to show it."""
-        self.points_text.insert("end", self._format_picked_point_row(info))
-        self.points_text.see("end")
-
-    @staticmethod
-    def _format_speed_limit(info):
-        """"50 km/h", "90 km/h left->right, 60 km/h right->left", or "" if
-        the picked segment has no ADAS speed limit."""
-        both = info.get("speed_limit")
-        lr, rl = info.get("speed_limit_lr"), info.get("speed_limit_rl")
-        parts = []
-        if both:
-            parts.append("%d km/h" % both)
-        if lr:
-            parts.append("%d km/h left->right" % lr)
-        if rl:
-            parts.append("%d km/h right->left" % rl)
-        return ", ".join(parts)
-
-    def _append_speed_limit_row(self, info):
-        """Panel lines with the picked segment's road class (eeu.si class,
-        named by si_reader.ROAD_CLASSES), ADAS speed limit, conditional
-        limits and turn restrictions, if any."""
-        klass = info.get("si_class")
-        if klass is not None:
-            self.points_text.insert("end", "      road class: %s (eeu.si class %d)\n" % (
-                sir.ROAD_CLASSES.get(klass, "unnamed").lower().replace("_", " "), klass))
-        text = self._format_speed_limit(info)
-        if text:
-            self.points_text.insert("end", "      speed limit (ADAS): %s\n" % text)
-        for c in info.get("speed_conditions") or ():
-            self.points_text.insert("end", "      conditional limit: %s\n" % _format_speed_condition(c))
-        bans = info.get("turn_bans") or ()
-        for line in bans[:10]:
-            self.points_text.insert("end", "      turn restriction: %s\n" % line)
-        if len(bans) > 10:
-            self.points_text.insert("end", "      turn restriction: (+%d more)\n" % (len(bans) - 10))
-        self.points_text.see("end")
-
-    def _append_nearby_streets_row(self, lon, lat):
-        """"Nearby streets" feature (eeu.iof/.il, see MapData.
-        nearby_streets_for_point()): after a normal point pick, look up
-        the nearest real eeu.iof anchor to the picked point and, if one
-        exists within range, append a summary line to the picked-points
-        panel listing the real street names from that anchor's own
-        "nearby street names" list. Silent no-op (no panel line) if no
-        data is loaded or no anchor is within range -- this is a bonus
-        enrichment on top of an ordinary pick, never a required part of
-        it. Returns a short one-line summary string for the status bar
-        (empty string if nothing was found/added)."""
-        if self.data is None:
-            return ""
-        try:
-            result = self.data.nearby_streets_for_point(lon, lat)
-        except Exception:
-            return ""  # best-effort enrichment -- never blocks an ordinary pick
-        if not result or not result["names"]:
-            return ""
-        names = result["names"]
-        shown = names[:12]
-        more = "" if len(names) <= 12 else " (+%d more)" % (len(names) - 12)
-        self.points_text.insert(
-            "end", "      nearby streets (via eeu.iof anchor %r, %.0fm away): %s%s\n" % (
-                result["anchor_name"] or "?", result["distance_m"], ", ".join(shown), more))
-        self.points_text.see("end")
-        return "Nearby streets: %s%s." % (", ".join(shown), more)
-
-    def _format_signpost(self, sign):
-        """One signpost as text, e.g. "left->right: BEZHETSK / KIMRY
-        (destinations, exit 3)". Each destination shows its first
-        non-phonetic language variant (eeu.abc), else its first variant."""
-        langs = self.data.language_table() if self.data is not None else {}
-        names = []
-        for variants in pr.split_sign_text(sign["text"]):
-            shown = [s for code, s in variants if not langs.get(code, ("", False))[1]]
-            names.append((shown or [variants[0][1]])[0])
-        kind = {pr.SIGN_TYPE_DESTINATION: "destinations", pr.SIGN_TYPE_ROUTE: "route"}.get(
-            sign["type"], "type %d" % sign["type"])
-        extra = ", exit %s" % sign["exit"] if sign["exit"] else ""
-        direction = "left->right" if sign["level"] == 1 else "right->left"
-        return "%s: %s (%s%s)" % (direction, " / ".join(names) or "-", kind, extra)
-
-    @staticmethod
-    def _format_traffic_sign(sign):
-        """One traffic sign as text, e.g. "left->right: curve to the right,
-        in 100M(ITA)" or "right->left: warning type 14"."""
-        name = TRAFFIC_SIGN_TYPES.get(sign["type"])
-        if name is None:
-            name = "%s type %d" % (TRAFFIC_SIGN_CATEGORIES.get(sign["category"], "category %d" % sign["category"]),
-                                   sign["type"])
-        parts = [name]
-        if sign.get("duration_text"):
-            parts.append("for %s" % sign["duration_text"])
-        if sign.get("prewarning_text"):
-            parts.append("in %s" % sign["prewarning_text"])
-        if sign.get("vehicles"):
-            parts.append("vehicles %d" % sign["vehicles"])
-        direction = {1: "left->right", 2: "right->left"}.get(sign.get("direction"), "both")
-        return "%s: %s" % (direction, ", ".join(parts))
-
-    @staticmethod
-    def _format_time_restriction(r):
-        """One time-dependent access restriction as text."""
-        if r["type"] == 1:
-            l2r, r2l = r["drivable_l2r"], r["drivable_r2l"]
-            what = {(0, 0): "closed both ways", (1, 0): "only left->right",
-                    (0, 1): "only right->left", (1, 1): "open both ways"}[(l2r, r2l)]
-            when = _format_times(r["times"]) if r["times"] else "-"
-            return "%s %s (traffic type %d)" % (what, when, r["traffic_type"])
-        return "restriction class %d, time info #%d" % (r["restclass"], r["time_info_id"])
-
-    def _append_tmc_row(self, info):
-        """Panel line with the TMC (ALERT-C) locations covering the picked
-        mp0 segment, e.g. "TMC location: 801 3686 (positive direction)"."""
-        if self.data is None or info.get("layer") != HEAVY_LAYER or info.get("seg_index") is None:
-            return
-        data, tile_id, seg, number = self.data, info["tile_id"], info["seg_index"], info.get("number")
-
-        # Walking the chains takes up to ~1 s on a cold tile cache, so it
-        # runs on a worker thread; the line lands when it finishes, tagged
-        # with its pick number.
-        def lookup(progress=None):
-            locs, walked = data.tmc_locations_covering(tile_id, seg)
-            lines = []
-            if walked:
-                for code, num, d in locs[:6]:
-                    lines.extend(data.tmc_location_polylines(code, num, d))
-            return locs, walked, lines
-
-        def done(result, error):
-            if error is not None or not result or not result[0]:
-                return
-            locs, walked, lines = result
-            if lines:
-                self.tmc_highlight = lines
-                self.tmc_highlight_label = "TMC location " + ", ".join("%s %d" % (c, n) for c, n, _d in locs[:3])
-                self._redraw()
-            words = {"p": "positive", "n": "negative"}
-            text = "; ".join("%s %d (%s direction)" % (code, num, words[d]) for code, num, d in locs[:6])
-            if len(locs) > 6:
-                text += "; (+%d more)" % (len(locs) - 6)
-            label = "TMC location" if walked else "TMC location starts here"
-            self.points_text.insert("end", "      %s (point #%s): %s\n" % (label, number, text))
-            self.points_text.see("end")
-
-        BackgroundTask(self.root, lookup, lambda msg: None, done).start()
-
-    def _append_junction_row(self, info):
-        """Panel line naming the roads met at each end of the picked mp0
-        segment (eeu.il entries at the end junctions), e.g. "junctions: left
-        end: VITOSHA; right end: PATRIARH EVTIMIY". Looked up on a worker
-        thread; the clicked road's own name is left out."""
-        if self.data is None or info.get("seg_index") is None:
-            return
-        data, tile_id, seg, number = self.data, info["tile_id"], info["seg_index"], info.get("number")
-        own = info.get("name")
-        mp0 = info.get("layer") == HEAVY_LAYER
-        ends = info.get("seg_ends")
-        if not mp0 and not ends:
-            return
-
-        def lookup(progress=None):
-            # Coarse layers: junctions found by coordinate on mp0 (no length).
-            return data.junction_roads(tile_id, seg) if mp0 else data.junction_roads_at(ends)
-
-        def done(result, error):
-            if error is not None or not result:
-                return
-            if result.get("length_m") is not None:
-                self.points_text.insert("end", "      length (point #%s): %.0f m\n" % (number, result["length_m"]))
-            parts = []
-            for side in ("left", "right"):
-                names = [n for n in result.get(side) or () if n != own]
-                if names:
-                    parts.append("%s end: %s" % (side, " / ".join(names[:5])))
-            if parts:
-                self.points_text.insert("end", "      junctions (point #%s): %s\n" % (number, "; ".join(parts)))
-                self.points_text.see("end")
-
-        BackgroundTask(self.root, lookup, lambda msg: None, done).start()
-
-    def _append_area_row(self, lon, lat):
-        """Panel line naming the eeuz.fea areas (park, lake, built-up area,
-        ...) the picked point lies in, when "Land & water" is on."""
-        if self.data is None or not self.show_land_water_var.get():
-            return
-        areas = self.data.fea_areas_at(lon, lat)
-        if areas:
-            self.points_text.insert("end", "      in area: %s\n" % "; ".join(areas))
-            self.points_text.see("end")
-
-    def _append_time_restriction_rows(self, info):
-        """Panel lines with the picked segment's time-dependent access
-        restrictions (e.g. night or school-hours closures)."""
-        recs = info.get("time_restrictions") or ()
-        for r in recs[:8]:
-            self.points_text.insert("end", "      time restriction: %s\n" % self._format_time_restriction(r))
-        if len(recs) > 8:
-            self.points_text.insert("end", "      time restriction: (+%d more)\n" % (len(recs) - 8))
-        if recs:
-            self.points_text.see("end")
-
-    def _append_lane_rows(self, info):
-        """Panel lines with the picked segment's lanes (arrows per travel
-        direction) and lane connections at its junctions."""
-        lv = info.get("end_levels")
-        if lv and any(lv):
-            word = lambda z: "%+d (%s)" % (z, "over" if z > 0 else "under") if z else "0"
-            self.points_text.insert("end", "      level (grade separation): left end %s, right end %s\n" % (
-                word(lv[0]), word(lv[1])))
-        lines = info.get("lanes") or ()
-        for line in lines[:12]:
-            self.points_text.insert("end", "      %s\n" % line)
-        if len(lines) > 12:
-            self.points_text.insert("end", "      (+%d more lane lines)\n" % (len(lines) - 12))
-        if lines:
-            self.points_text.see("end")
-
-    def _append_traffic_sign_rows(self, info):
-        """Panel lines with the picked segment's traffic signs."""
-        signs = info.get("traffic_signs") or ()
-        for s in signs[:8]:
-            self.points_text.insert("end", "      traffic sign: %s\n" % self._format_traffic_sign(s))
-        if len(signs) > 8:
-            self.points_text.insert("end", "      traffic sign: (+%d more)\n" % (len(signs) - 8))
-        if signs:
-            self.points_text.see("end")
-
-    def _append_signpost_rows(self, info):
-        """Panel lines with the picked segment's signposts (the parcel's
-        `attr` section: route numbers and destinations, per travel
-        direction). Returns a short status-bar summary ('' if none)."""
-        signs = info.get("signposts") or ()
-        lines = []
-        for s in signs[:8]:
-            try:
-                lines.append(self._format_signpost(s))
-            except Exception:
-                continue  # best-effort enrichment -- never blocks a pick
-        for line in lines:
-            self.points_text.insert("end", "      signpost: %s\n" % line)
-        if len(signs) > 8:
-            self.points_text.insert("end", "      signpost: (+%d more)\n" % (len(signs) - 8))
-        if lines:
-            self.points_text.see("end")
-            return "Signpost: %s." % lines[0]
-        return ""
-
-    def _append_district_names_row(self, layer, tile_id):
-        """District/neighborhood name-table feature (later session,
-        partially cracked -- see map_compressed_reader.extract_
-        district_names()'s own docstring): after a normal point pick on
-        an `mp0` point, look up that tile's own embedded district-name
-        entries and, if any exist, append a summary line to the picked-
-        points panel. TILE-LEVEL, not attributed to the specific picked
-        point/street -- there is no known way yet to tell which entry
-        (if any) belongs to which segment, so this is shown as "this
-        tile's own area label(s)", not a property of the picked point
-        itself.
-
-        Groups entries via `mcr.group_district_name_signs()` (a later
-        session's own real find: paired entries sharing a `Y` value are
-        very likely a highway-sign route<->destination pair, e.g.
-        "9/E87 -> BURGAS/SOFIA" -- 84.7% validated, not perfectly clean)
-        so a route/destination pair shows as ONE readable arrow-joined
-        label instead of 2 unrelated-looking strings.
-
-        Silent no-op for any other layer or if none are found. Returns
-        a short one-line summary string for the status bar (empty
-        string if nothing was found/added)."""
-        if self.data is None or layer != "mp0":
-            return ""
-        try:
-            entries = self.data.get_tile_district_names(layer, tile_id)
-        except Exception:
-            return ""  # best-effort enrichment -- never blocks an ordinary pick
-        if not entries:
-            return ""
-        try:
-            groups = mcr.group_district_name_signs(entries)
-            shown = [g["label"] for g in groups[:8]]
-            n_total = len(groups)
-        except Exception:
-            shown = [e["text"] for e in entries[:8]]
-            n_total = len(entries)
-        more = "" if n_total <= 8 else " (+%d more)" % (n_total - 8)
-        self.points_text.insert(
-            "end", "      tile area label(s) (EXPERIMENTAL, mp0 only, not attributed to this "
-            "specific point; \"A -> B\" = a route/destination sign pairing, itself "
-            "experimental): %s%s\n" % (", ".join(shown), more))
-        self.points_text.see("end")
-        return "Tile area label(s): %s%s." % (", ".join(shown), more)
-
-    def _append_pronunciation_row(self, layer, tile_id):
-        """Pronunciation-guide feature (later session -- see
-        map_compressed_reader.extract_pronunciations()'s own docstring):
-        after a normal point pick on an `mp0` point, look up that
-        tile's own embedded name+phonetic-transcription pairs and, if
-        any exist, append them to the picked-points panel. This is
-        REAL, CONFIRMED data (cross-referenced against `eeu.abc`'s own
-        language table, unlike most of this session's other `mp0`
-        finds) -- exactly the kind of pronunciation-guide data a real
-        GPS unit uses for voice announcements, which is why it's shown
-        here even though (like the district-name table) it's TILE-LEVEL
-        and not attributed to the specific picked point. Silent no-op
-        for any other layer or if none are found. Returns a short
-        one-line summary string for the status bar (empty string if
-        nothing was found/added)."""
-        if self.data is None or layer != "mp0":
-            return ""
-        try:
-            prons = self.data.get_tile_pronunciations(layer, tile_id)
-        except Exception:
-            return ""  # best-effort enrichment -- never blocks an ordinary pick
-        if not prons:
-            return ""
-        shown = []
-        for p in prons[:6]:
-            if p["name"]:
-                shown.append("%s -> /%s/" % (p["name"], p["pronunciation"]))
-            else:
-                shown.append("/%s/" % p["pronunciation"])
-        more = "" if len(prons) <= 6 else " (+%d more)" % (len(prons) - 6)
-        self.points_text.insert(
-            "end", "      pronunciation guide(s) (real, eeu.abc-confirmed TTS phonetic data, "
-            "not attributed to this specific point): %s%s\n" % (", ".join(shown), more))
-        self.points_text.see("end")
-        return "Pronunciation guide(s) found: %s%s." % (", ".join(shown), more)
-
-    def _append_seg_zone2_row(self, layer, tile_id):
-        """`mp0` "zone 2" seg_list record-structure feature (later
-        session, EXPERIMENTAL, partially cracked -- see
-        map_compressed_reader.decode_mp0_zone2()/zone2_categorical_
-        slots()'s own docstrings): after a normal point pick on an
-        `mp0` point, look up that tile's own zone-2 record run (feature
-        0 only) and, if a real run was found, append the most
-        CATEGORICAL attribute slot(s) as a candidate flag/enum. TILE-
-        LEVEL, not attributed to the specific picked point/street --
-        the tag byte this format uses is PER-STREET, not a fixed
-        attribute-type code (see decode_mp0_zone2()'s own docstring),
-        and what any slot's value means in the real world is NOT known
-        -- shown as a raw structural candidate, never a named property.
-        Silent no-op for any other layer or if nothing was found.
-        Returns a short one-line summary string for the status bar
-        (empty string if nothing was found/added)."""
-        if self.data is None or layer != "mp0":
-            return ""
-        try:
-            summary = self.data.get_tile_seg_zone2_summary(layer, tile_id)
-        except Exception:
-            return ""  # best-effort enrichment -- never blocks an ordinary pick
-        if not summary or not summary["top_slots"]:
-            return ""
-        shown = []
-        for s in summary["top_slots"][:3]:
-            vals = ",".join("0x%02x(x%d)" % (v, c) for v, c in sorted(s["values"].items()))
-            shown.append("tag=0x%02x/sub=%d: %s" % (s["tag"], s["subidx"], vals))
-        self.points_text.insert(
-            "end", "      zone-2 candidate flag slot(s) (EXPERIMENTAL, mp0 only, structure "
-            "validated / meaning NOT known, %d records this tile): %s\n" % (
-                summary["n_records"], "; ".join(shown)))
-        self.points_text.see("end")
-        return "Zone-2 candidate flag slot(s) found (see panel)."
-
-    def _append_seg_zone3a_row(self, layer, tile_id):
-        """`mp0` "zone 3a" speed-limit-SHAPED record feature (later
-        session, EXPERIMENTAL -- see map_compressed_reader.
-        decode_mp0_zone3a()/zone3a_speed_distribution()'s own
-        docstrings): after a normal point pick on an `mp0` point, look
-        up that tile's own zone-3a record run (feature 0 only, chained
-        right after zone 2) and, if found, append its speed-byte
-        distribution. TILE-LEVEL, not attributed to the specific picked
-        point/street. The candidate values (30/40/50/80 km/h on the
-        original Vladimir Bashev tile) are REAL, standard speed limits,
-        but this is NOT ground-truth-confirmed on any tile -- shown as a
-        raw candidate distribution, never a confirmed speed limit. Not
-        every tile has this sub-structure (found on 4 of 5 additional
-        tiles tested). Silent no-op for any other layer or if nothing
-        was found. Returns a short one-line summary string for the
-        status bar (empty string if nothing was found/added)."""
-        if self.data is None or layer != "mp0":
-            return ""
-        try:
-            summary = self.data.get_tile_seg_zone3a_summary(layer, tile_id)
-        except Exception:
-            return ""  # best-effort enrichment -- never blocks an ordinary pick
-        if not summary or not summary["speed_distribution"]:
-            return ""
-        dist = summary["speed_distribution"]
-        shown = ", ".join("0x%02x(x%d)" % (v, c) for v, c in sorted(dist.items()))
-        self.points_text.insert(
-            "end", "      zone-3a candidate speed-limit-shaped value(s) (EXPERIMENTAL, mp0 "
-            "only, NOT ground-truth-confirmed, %d records this tile): %s\n" % (
-                summary["n_records"], shown))
-        self.points_text.see("end")
-        return "Zone-3a candidate speed-limit value(s) found (see panel)."
-
-    def _rebuild_points_panel(self):
-        """Fully redraw the picked-points text panel from self.picked_points
-        -- used by on_undo_last_point() (and reusable for any future bulk
-        edit) instead of trying to surgically delete one line from a Text
-        widget, since the pick list is always small (tens of rows at most)
-        and a full rebuild is simple and can't get the line indexing wrong.
-        README §10 "v16 -> v17": re-inserts the "-- edge pick: ... --"
-        divider line in front of the FIRST of an edge-linked pair (detected
-        via each pick's own "edge_partner" tag), so the edge-click
-        indication survives a rebuild (e.g. after an unrelated undo),
-        not just the initial insert."""
-        self.points_text.delete("1.0", "end")
-        self.points_text.insert("end", POINTS_PANEL_HEADER)
-        for i, p in enumerate(self.picked_points):
-            partner = p.get("edge_partner")
-            # Print the divider once, right before the FIRST of a pair --
-            # i.e. skip it when the immediately-preceding row IS this pick's
-            # own partner (that means we're at the SECOND half, already
-            # introduced by the divider printed just above it).
-            prev_number = self.picked_points[i - 1]["number"] if i > 0 else None
-            if partner is not None and prev_number != partner:
-                self.points_text.insert(
-                    "end", "-- edge pick: point #%d <-> point #%d (clicked a connected-road segment) --\n" % (
-                        p["number"], partner))
-            self.points_text.insert("end", self._format_picked_point_row(p))
-        self.points_text.see("end")
-
-    def on_clear_points(self):
-        """"Clear points" button: reset the running pick list/counter and
-        the text panel back to just its header, and redraw so the marks
-        (and the connecting line) disappear from the canvas immediately."""
-        self.picked_points = []
-        self._point_pick_counter = 0
-        self.tmc_highlight = []
-        self.points_text.delete("1.0", "end")
-        self.points_text.insert("end", POINTS_PANEL_HEADER)
-        self._redraw()
-        self._set_status("Cleared all picked points.")
-
-    def on_undo_last_point(self):
-        """"Undo last point" button: remove only the most recently picked
-        point (not the whole set) -- for correcting a single mis-click
-        without having to re-click everything from scratch. Also rewinds
-        the running pick-number counter, so the next new pick reuses the
-        removed point's number rather than leaving a gap (e.g. undo #7,
-        then the next click becomes #7 again, not #8)."""
-        if not self.picked_points:
-            self._set_status("No picked points to undo.")
-            return
-        removed = self.picked_points.pop()
-        self._point_pick_counter = self.picked_points[-1]["number"] if self.picked_points else 0
-        self._rebuild_points_panel()
-        self._redraw()
-        self._set_status("Undid point #%d (layer=%s point=%s) -- %d point(s) remaining." % (
-            removed["number"], removed["layer"], removed["point_index"], len(self.picked_points)))
 
     # ------------------------------------------------- layer visibility (v8 -> v9)
 

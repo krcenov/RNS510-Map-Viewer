@@ -240,6 +240,8 @@ def decode_coordinate(coordinate):
 import sqlite3
 import numpy as np
 
+import native_core
+
 
 def _connect(db_path):
     """Open a sqlite3 connection to `db_path` -- a plain filesystem path
@@ -390,7 +392,17 @@ def load_poi_partitions(db_path):
         conn.close()
 
 
+# group_concat columns: fields separated by \x01, a NULL name is \x02.
+_SEP = "\x01"
+_NULL = "\x02"
+
+
 def load_poi_cache(db_path):
+    """See load_poi_cache_and_icons() (the cache alone)."""
+    return load_poi_cache_and_icons(db_path, icons=False)[0]
+
+
+def load_poi_cache_and_icons(db_path, icons=True, image_set_id=1):
     """Load and decode EVERY real POI in `Poi_BaseAttributes` at once --
     the bulk counterpart to decode_coordinate(), meant for a caller (the
     map viewer) that wants an in-memory, numpy-filterable POI set, the
@@ -403,8 +415,8 @@ def load_poi_cache(db_path):
     "partition_id": int32 array, "zoom_level_m": int32 array (each POI's
     own partition's MapZoomLevel, precomputed/aligned for fast viewport
     masking -- see load_poi_partitions()), "name": list[str],
-    "name_upper": list[str or None] (precomputed uppercase, for
-    case-insensitive substring search -- see search_pois()), "phone":
+    "name_upper_blob": the names upper-cased as a native_core.Blob (for
+    search_pois()), "phone":
     int64 array (PhoneNumber's digits, country code first; 0 = none),
     "partitions":
     {..., see load_poi_partitions()}, "categories": the category tree
@@ -423,10 +435,20 @@ def load_poi_cache(db_path):
     conn = _connect(db_path)
     try:
         cur = conn.cursor()
-        cur.execute("SELECT Poi_ID, Coordinate, PoiPartition_ID, Name, PhoneNumber FROM Poi_BaseAttributes")
-        rows = cur.fetchall()
+        # One table scan (NOT INDEXED: every column in row order), each
+        # column as one group_concat string parsed in the native core --
+        # instead of 4.7M Python row tuples.
+        cur.execute(
+            "SELECT count(*), group_concat(Poi_ID, char(1)), group_concat(ifnull(Coordinate, ''), char(1)), "
+            "group_concat(ifnull(PoiPartition_ID, -1), char(1)), group_concat(ifnull(Name, char(2)), char(1)), "
+            "group_concat(ifnull(PhoneNumber, ''), char(1)) FROM Poi_BaseAttributes NOT INDEXED")
+        n_rows, ids_t, coord_t, part_t, name_t, phone_t = cur.fetchone()
         partitions = _load_poi_partitions_from_conn(conn)
-        categories = _load_poi_categories_from_conn(conn)
+        try:
+            categories = _load_poi_categories_from_conn(conn)
+        except sqlite3.Error:
+            categories = {}
+        icon_map = _load_poi_icons_from_conn(conn, image_set_id) if icons else None
         # Poi_Relation: Related_Poi_ID (a link or entry point) -> Poi_ID
         # (the POI it belongs to); sorted by the point for searchsorted.
         cur.execute("SELECT Related_Poi_ID, Poi_ID FROM Poi_Relation")
@@ -445,13 +467,18 @@ def load_poi_cache(db_path):
         conn.close()
     order = np.argsort(rel[:, 0], kind="stable")
     rel_point, rel_parent = rel[order, 0], rel[order, 1]
-    poi_id = np.array([r[0] for r in rows], dtype=np.int64)
-    coord = np.array([r[1] for r in rows], dtype=np.int64)
-    partition_id = np.array([r[2] if r[2] is not None else -1 for r in rows], dtype=np.int32)
-    name = [r[3] for r in rows]
-    name_upper = [n.upper() if n else None for n in name]
-    phone = np.array([int(r[4]) if r[4] and r[4].isdigit() and len(r[4]) <= 18 else 0 for r in rows],
-                     dtype=np.int64)
+    n_rows = n_rows or 0
+    poi_id = native_core.parse_ints(ids_t or "", _SEP, count=n_rows)
+    coord = native_core.parse_ints(coord_t or "", _SEP, count=n_rows)
+    partition_id = native_core.parse_ints(part_t or "", _SEP, missing=-1, count=n_rows).astype(np.int32)
+    phone = native_core.parse_phones(phone_t or "", _SEP, count=n_rows)
+    name_t = name_t or ""
+    name = [None if x == _NULL else x for x in name_t.split(_SEP)] if n_rows else []
+    if len(name) != n_rows or len(poi_id) != n_rows:
+        raise ValueError("POI columns do not line up (%d names, %d ids, %d rows)" % (len(name), len(poi_id), n_rows))
+    # upper-cased names for search_pois() (a NULL name stays \x02: never matches)
+    name_upper_blob = native_core.fold(native_core.blob_from_text(name_t, _SEP), "upper") if n_rows else \
+        native_core.blob_from_strings([])
     lon, lat = decode_coordinates_np(coord)
     # Precompute each POI's own partition zoom threshold, aligned 1:1 with
     # the POI arrays above -- avoids a per-partition dict lookup on every
@@ -478,14 +505,14 @@ def load_poi_cache(db_path):
         "partition_id": partition_id,
         "zoom_level_m": zoom_level_m,
         "name": name,
-        "name_upper": name_upper,
+        "name_upper_blob": name_upper_blob,
         "phone": phone,
         "partitions": partitions,
         "categories": categories,
         "rel_point": rel_point,
         "rel_parent": rel_parent,
         "id_order": np.argsort(poi_id, kind="stable"),
-    }
+    }, icon_map
 
 
 def poi_parent_index(cache, poi_id):
@@ -507,9 +534,8 @@ def poi_parent_index(cache, poi_id):
 
 def search_pois(cache, query, limit=40):
     """Case-insensitive substring search over a load_poi_cache() result's
-    own real POI names -- a plain linear scan (no index), using the
-    precomputed `name_upper` list so repeated searches never re-uppercase
-    4.7M strings. Measured on the reference disc: ~0.24s per search
+    own real POI names: a native scan over the upper-cased names
+    (`name_upper_blob`, built once at load). Measured on the reference disc: ~0.24s per search
     (e.g. `"MCDONALD"` -> 4,781 real matches) -- acceptable for an
     explicit "press Enter/click Search" interaction (this project's own
     map viewer already runs every search in a background task), not
@@ -522,28 +548,19 @@ def search_pois(cache, query, limit=40):
     q = query.strip().upper()
     if not q:
         return [], 0
-    names_upper = cache["name_upper"]
-    poi_id = cache["poi_id"]
-    lon = cache["lon"]
-    lat = cache["lat"]
-    partition_id = cache["partition_id"]
-    partitions = cache["partitions"]
+    idx, total = native_core.find(cache["name_upper_blob"], q, limit=limit)
+    poi_id, lon, lat = cache["poi_id"], cache["lon"], cache["lat"]
+    partition_id, partitions = cache["partition_id"], cache["partitions"]
     hits = []
-    total = 0
-    for i, nu in enumerate(names_upper):
-        if nu is None or q not in nu:
-            continue
-        total += 1
-        if len(hits) < limit:
-            pid = int(partition_id[i])
-            meta = partitions.get(pid)
-            hits.append({
-                "poi_id": int(poi_id[i]),
-                "lon": float(lon[i]),
-                "lat": float(lat[i]),
-                "name": cache["name"][i],
-                "category_name": meta["category_name"] if meta else None,
-            })
+    for i in idx.tolist():
+        meta = partitions.get(int(partition_id[i]))
+        hits.append({
+            "poi_id": int(poi_id[i]),
+            "lon": float(lon[i]),
+            "lat": float(lat[i]),
+            "name": cache["name"][i],
+            "category_name": meta["category_name"] if meta else None,
+        })
     return hits, total
 
 
@@ -586,21 +603,26 @@ def load_poi_icons(db_path, image_set_id=1):
     reference disc, but not assumed impossible) are simply omitted."""
     conn = _connect(db_path)
     try:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT p.PoiPartition_ID, b.X, b.Y, b.W, b.H, b.HotSpotX, b.HotSpotY, b.ImageData
-            FROM PoiPartition_BaseAttributes p
-            JOIN Image_ImageBlob_Relation rel
-                ON rel.Image_ID = p.Icon_ID AND rel.ImageSet_ID = ?
-            JOIN ImageBlob_BaseAttributes b ON b.ImageBlob_ID = rel.ImageBlob_ID
-        """, (image_set_id,))
-        icons = {}
-        for partition_id, x, y, w, h, hotspot_x, hotspot_y, image_data in cur.fetchall():
-            icons[partition_id] = {
-                "png_bytes": bytes(image_data),
-                "w": w, "h": h,
-                "hotspot_x": hotspot_x, "hotspot_y": hotspot_y,
-            }
-        return icons
+        return _load_poi_icons_from_conn(conn, image_set_id)
     finally:
         conn.close()
+
+
+def _load_poi_icons_from_conn(conn, image_set_id=1):
+    """load_poi_icons() on an open connection."""
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT p.PoiPartition_ID, b.X, b.Y, b.W, b.H, b.HotSpotX, b.HotSpotY, b.ImageData
+        FROM PoiPartition_BaseAttributes p
+        JOIN Image_ImageBlob_Relation rel
+            ON rel.Image_ID = p.Icon_ID AND rel.ImageSet_ID = ?
+        JOIN ImageBlob_BaseAttributes b ON b.ImageBlob_ID = rel.ImageBlob_ID
+    """, (image_set_id,))
+    icons = {}
+    for partition_id, x, y, w, h, hotspot_x, hotspot_y, image_data in cur.fetchall():
+        icons[partition_id] = {
+            "png_bytes": bytes(image_data),
+            "w": w, "h": h,
+            "hotspot_x": hotspot_x, "hotspot_y": hotspot_y,
+        }
+    return icons

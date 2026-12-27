@@ -1,12 +1,13 @@
 """Run every test suite in one go and print one summary.
 
     python run_all_tests.py            # all suites
-    python run_all_tests.py fw parcel  # only some (parcel, viewer, fw)
+    python run_all_tests.py fw parcel  # only some (parcel, native, viewer, fw)
 
 The suites run one after another in this one process, in one window and
 on one load of the disc (the firmware-menu part starts a fresh viewer in the
 same window):
   parcel  test_parcel_reader  readers and firmware decoding, no window
+  native  test_native         the native core (C++) against the Python it replaced
   viewer  test_map_viewer     map data, map drawing, address entry
   fw      test_fw_menus       the firmware menus
 A failing suite does not stop the others.
@@ -20,6 +21,11 @@ import traceback
 def _parcel(shared):
     import test_parcel_reader
     test_parcel_reader.main([])
+
+
+def _native(shared):
+    import test_native
+    test_native.main([])
 
 
 def _viewer(shared):
@@ -84,7 +90,7 @@ def _open_window(shared):
     return _StatusWindow(sys.stdout, root, label)
 
 
-SUITES = [("parcel", _parcel), ("viewer", _viewer), ("fw", _fw)]
+SUITES = [("parcel", _parcel), ("native", _native), ("viewer", _viewer), ("fw", _fw)]
 
 
 def main(argv=None):

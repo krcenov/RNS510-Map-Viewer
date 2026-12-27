@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "res
 
 import rns510_iso as riso  # noqa: E402
 import dbal  # noqa: E402
+import native_core  # noqa: E402
 
 HEADER_SIZE = 94
 
@@ -120,6 +121,7 @@ class MapProject:
         self.read_only = True
         self.rd_path = self.il_path = self.iof_path = None
         self._loaded = False
+        self._il_lower = None   # eeu.il names, lower-cased (native_core.Blob, aux = record)
 
     # ---------------------------------------------------------------- load
 
@@ -176,36 +178,22 @@ class MapProject:
         query = query.strip().lower()
         if not query:
             return [], 0
-
+        if self._il_lower is None:
+            with riso.open_ref_or_path(self.il_path) as ilf:
+                ilf.seek(HEADER_SIZE)
+                body = ilf.read()
+            # parsed and lower-cased once, in the native core
+            self._il_lower = native_core.fold(native_core.il_entries(body), "lower")
+            self._il_records = self._il_lower.aux()
+        idx, total = native_core.find(self._il_lower, query, limit=limit)
         results = []
-        total = 0
-        with riso.open_ref_or_path(self.il_path) as ilf:
-            ilf.seek(HEADER_SIZE)
-            body = ilf.read()
-
-        pos = 0
-        blen = len(body)
+        n = self.record_count()
         with riso.open_ref_or_path(self.rd_path) as rdf:
-            while pos < blen:
-                if pos + 11 > blen:
-                    break
-                prefix = body[pos:pos + 11]
-                pos += 11
-                end = body.find(b"\x00", pos)
-                if end == -1:
-                    break
-                name_bytes = body[pos:end]
-                pos = end + 1
-                if query not in name_bytes.decode("latin-1").lower():
-                    continue
-                total += 1
-                if len(results) < limit:
-                    record_index = struct.unpack_from("<I", prefix, 0)[0]
-                    n = self.record_count()
-                    if record_index < n:
-                        rdf.seek(HEADER_SIZE + record_index * RD_RECORD_SIZE)
-                        data = rdf.read(RD_RECORD_SIZE)
-                        results.append(_decode_rd_record(record_index, data))
+            for i in idx.tolist():
+                record_index = int(self._il_records[i])
+                if record_index < n:
+                    rdf.seek(HEADER_SIZE + record_index * RD_RECORD_SIZE)
+                    results.append(_decode_rd_record(record_index, rdf.read(RD_RECORD_SIZE)))
         return results, total
 
     def close(self):

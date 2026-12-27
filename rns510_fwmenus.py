@@ -17,6 +17,7 @@ import tkinter as tk
 from PIL import Image, ImageTk
 
 import hmi_firmware as hfw
+import native_core
 import rns510_hmi as hmi
 
 T = hmi.T
@@ -1268,9 +1269,8 @@ def poi_find(app, lon, lat, name=None, phone=None):
     near = np.nonzero((np.abs(c["lat"] - lat) <= d_deg) &
                       (np.abs(c["lon"] - lon) <= d_deg / max(math.cos(math.radians(lat)), 0.1)))[0]
     if name:
-        q = name.upper()
-        uppers = c["name_upper"]
-        near = np.array([i for i in near.tolist() if uppers[i] and q in uppers[i]], dtype=np.int64)
+        hits, _total = native_core.find(c["name_upper_blob"], name.strip().upper())
+        near = np.intersect1d(near, hits)
     elif phone:
         digits = "".join(ch for ch in phone if ch.isdigit())
         nums = c.get("phone")

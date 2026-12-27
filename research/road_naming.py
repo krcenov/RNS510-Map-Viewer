@@ -113,6 +113,7 @@ import struct
 import numpy as np
 
 import dbal
+import native_core
 
 
 def _open(path):
@@ -482,21 +483,21 @@ class RdCache:
         """Distinct real road names (same garbage-byte-clearing + void-type
         numpy.unique() dedup as distinct_names(), filtered to self.highway
         first) that have at least one record with the real, firmware-
-        confirmed `highway` bit set. Returns a Python set of str."""
+        confirmed `highway` bit set. Returns a Python set of str. Built in
+        the native core over the highway records only."""
         n = self.record_count
         arr = np.frombuffer(self.body, dtype=np.uint8, count=n * RD_RECORD_SIZE).reshape(n, RD_RECORD_SIZE)
-        name_cols = np.array(arr[self.highway, RD_NAME_OFFSET:RD_NAME_OFFSET + RD_NAME_SIZE])
-        is_zero = (name_cols == 0)
-        after_first_nul = np.cumsum(is_zero, axis=1) > 0
-        name_cols[after_first_nul] = 0
-        packed = np.ascontiguousarray(name_cols).view(np.dtype((np.void, RD_NAME_SIZE))).reshape(-1)
-        uniq_rows = np.unique(packed)
-        names = set()
-        for row in uniq_rows:
-            raw = row.tobytes().split(b"\x00", 1)[0]
-            if raw:
-                names.add(raw.decode("latin-1"))
-        return names
+        rows = np.ascontiguousarray(arr[self.highway])
+        names = native_core.distinct(native_core.fixed_names(
+            rows, len(rows), RD_RECORD_SIZE, RD_NAME_OFFSET, RD_NAME_SIZE, 0))
+        return set(names.to_list())
+
+    def distinct_names_blob(self):
+        """distinct_names() as a native_core.Blob (no Python strings), cut at
+        each record's first NUL so trailing garbage never matters; built in
+        the native core (C++)."""
+        return native_core.distinct(native_core.fixed_names(
+            self.body, self.record_count, RD_RECORD_SIZE, RD_NAME_OFFSET, RD_NAME_SIZE, 0))
 
     def index_for_bbox(self, lon_min, lon_max, lat_min, lat_max, cell_deg=0.001):
         """Same contract/return type as build_rd_index(), but filters the
@@ -563,26 +564,14 @@ class RdCache:
         disc but not proven impossible) is left untouched rather than
         assumed to have a safe truncation point.
 
+        The work is done in the native core (`distinct_names_blob()`): the
+        earlier numpy version's `cumsum` over the 8.8M x 43 byte mask made a
+        3 GB int64 array and took ~55 s on its own.
+
         Measured cost and the eager-vs-lazy load-timing decision this
         informed: see `MapData.street_name_index_global`'s own docstring
         in rns510_map_viewer.py."""
-        n = self.record_count
-        arr = np.frombuffer(self.body, dtype=np.uint8, count=n * RD_RECORD_SIZE).reshape(n, RD_RECORD_SIZE)
-        name_cols = np.array(arr[:, RD_NAME_OFFSET:RD_NAME_OFFSET + RD_NAME_SIZE])  # copy, mutated below
-        is_zero = (name_cols == 0)
-        # cumsum > 0 marks every column at or after each row's OWN first
-        # zero byte (inclusive) -- rows with no zero byte at all get an
-        # all-zero cumsum (nothing cleared), the safe no-op for that case.
-        after_first_nul = np.cumsum(is_zero, axis=1) > 0
-        name_cols[after_first_nul] = 0
-        packed = np.ascontiguousarray(name_cols).view(np.dtype((np.void, RD_NAME_SIZE))).reshape(-1)
-        uniq_rows = np.unique(packed)
-        names = []
-        for row in uniq_rows:
-            raw = row.tobytes().split(b"\x00", 1)[0]
-            if raw:
-                names.append(raw.decode("latin-1"))
-        return names
+        return self.distinct_names_blob().to_list()
 
 
 def _tol_deg_for_meters(tol_m):

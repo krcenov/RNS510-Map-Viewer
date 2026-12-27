@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.16)
+project(rns510core CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+add_library(rns510core SHARED src/rns510core.cpp)
+target_include_directories(rns510core PRIVATE src)
+target_compile_definitions(rns510core PRIVATE RNS510CORE_BUILD)
+if(MSVC)
+  target_compile_options(rns510core PRIVATE /O2 /W3 /utf-8 /EHsc)
+else()
+  target_compile_options(rns510core PRIVATE -O2 -Wall)
+  set_target_properties(rns510core PROPERTIES PREFIX "lib")
+endif()

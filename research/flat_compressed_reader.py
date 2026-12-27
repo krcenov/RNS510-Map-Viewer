@@ -36,6 +36,7 @@ Usage:
     block = fcr.decompress_block(doc, 5)    # just block 5
 """
 
+import os
 import struct
 import zlib
 from dataclasses import dataclass
@@ -119,10 +120,28 @@ def decompress_range(doc: FlatDoc, start_block: int, end_block: int) -> bytes:
     return b"".join(decompress_block(doc, i) for i in range(start_block, end_block))
 
 
-def decompress_all(doc: FlatDoc) -> bytes:
+def decompress_all(doc: FlatDoc, threads: int | None = None) -> bytes:
+    """The whole logical file. Blocks are inflated on several threads
+    (zlib releases the interpreter lock), in chunks of consecutive blocks."""
     n_blocks = len(doc.offsets) - 1
-    out = decompress_range(doc, 0, n_blocks)
-    return out[:doc.total_size]
+    workers = threads or min(8, os.cpu_count() or 1)
+    if workers <= 1 or n_blocks < 64:
+        return decompress_range(doc, 0, n_blocks)[:doc.total_size]
+    import gc
+    from concurrent.futures import ThreadPoolExecutor
+    step = -(-n_blocks // (workers * 4))
+    chunks = [(a, min(a + step, n_blocks)) for a in range(0, n_blocks, step)]
+    # No garbage collection on the worker threads: it could free objects
+    # that may only be freed on the main thread (Tk variables of a GUI).
+    gc_was_on = gc.isenabled()
+    gc.disable()
+    try:
+        with ThreadPoolExecutor(workers) as pool:
+            parts = list(pool.map(lambda r: decompress_range(doc, r[0], r[1]), chunks))
+    finally:
+        if gc_was_on:
+            gc.enable()
+    return b"".join(parts)[:doc.total_size]
 
 
 def byte_offset_to_block(doc: FlatDoc, logical_offset: int):

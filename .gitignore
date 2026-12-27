@@ -7,6 +7,9 @@ viewer_config.json
 readme.txt
 version.txt
 __pycache__/
+# native core build output (python native/build.py)
+native/build/
+native/bin/
 *.pyc
 .claude/
 
