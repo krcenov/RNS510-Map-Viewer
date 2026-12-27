@@ -336,6 +336,30 @@ def _load_poi_partitions_from_conn(conn):
     return partitions
 
 
+def _load_poi_categories_from_conn(conn):
+    """The category tree: {Category_ID: {"name", "icon_id", "sortorder",
+    "brand" (bit mask: 1 SEAT, 2 Skoda, 4 VW, 8 Bentley; 255 = all),
+    "children": [ids by sortorder], "parents": [ids],
+    "partitions": [PoiPartition_ID, ...]}}. A category sits under several
+    parents (each brand's tree, and "all <brand>" lists every category)."""
+    cats = {}
+    for cid, name, icon, sortorder, brand in conn.execute(
+            "SELECT c.Category_ID, s.Value, c.Icon_ID, c.sortorder, c.brand FROM Category_BaseAttributes c "
+            "LEFT JOIN String_BaseAttributes s ON s.String_ID = c.Name_String_ID"):
+        cats[cid] = {"name": name, "icon_id": icon, "sortorder": sortorder or 0, "brand": brand,
+                     "children": [], "parents": [], "partitions": []}
+    for cid, parent in conn.execute("SELECT Category_ID, Parent_Category_ID FROM Category_ParentCategory_Relation"):
+        if cid in cats and parent in cats:
+            cats[parent]["children"].append(cid)
+            cats[cid]["parents"].append(parent)
+    for pid, cid in conn.execute("SELECT PoiPartition_ID, Category_ID FROM PoiPartition_Category_Relation"):
+        if cid in cats:
+            cats[cid]["partitions"].append(pid)
+    for c in cats.values():
+        c["children"].sort(key=lambda k: (cats[k]["sortorder"], cats[k]["name"] or ""))
+    return cats
+
+
 def load_poi_partitions(db_path):
     """Load `PoiPartition_BaseAttributes`'s real per-partition metadata,
     joined to its own category name (via `PoiPartition_Category_Relation`
@@ -383,7 +407,8 @@ def load_poi_cache(db_path):
     case-insensitive substring search -- see search_pois()), "phone":
     int64 array (PhoneNumber's digits, country code first; 0 = none),
     "partitions":
-    {..., see load_poi_partitions()}}.
+    {..., see load_poi_partitions()}, "categories": the category tree
+    (see _load_poi_categories_from_conn())}.
 
     **UPDATE, a later session, perf fix**: this used to call
     `load_poi_partitions(db_path)` below, which reconnected from scratch
@@ -401,6 +426,7 @@ def load_poi_cache(db_path):
         cur.execute("SELECT Poi_ID, Coordinate, PoiPartition_ID, Name, PhoneNumber FROM Poi_BaseAttributes")
         rows = cur.fetchall()
         partitions = _load_poi_partitions_from_conn(conn)
+        categories = _load_poi_categories_from_conn(conn)
         # Poi_Relation: Related_Poi_ID (a link or entry point) -> Poi_ID
         # (the POI it belongs to); sorted by the point for searchsorted.
         cur.execute("SELECT Related_Poi_ID, Poi_ID FROM Poi_Relation")
@@ -455,6 +481,7 @@ def load_poi_cache(db_path):
         "name_upper": name_upper,
         "phone": phone,
         "partitions": partitions,
+        "categories": categories,
         "rel_point": rel_point,
         "rel_parent": rel_parent,
         "id_order": np.argsort(poi_id, kind="stable"),

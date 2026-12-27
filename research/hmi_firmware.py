@@ -963,12 +963,13 @@ class HmiSkin:
             px, py = (pm.get("Bounds") or [0, 0])[:2]
             ax, ay = pm.get("AnchorsX") or [], pm.get("AnchorsY") or []
             rows, tpls, off = spec.get("rows", []), spec.get("templates", []), spec.get("offset", 0)
+            row_tpls = spec.get("row_templates")      # one template per row (browsers: group / item)
             draw_thumb(node, X, Y, len(rows), off, min(len(ax), len(ay)))
             for k in range(min(len(ax), len(ay))):
                 r = off + k
-                if r >= len(rows) or not tpls:
+                if r >= len(rows) or not (tpls or row_tpls):
                     break
-                tpl = tpls[k] if len(tpls) > 1 else tpls[0]
+                tpl = row_tpls[r] if row_tpls else (tpls[k] if len(tpls) > 1 else tpls[0])
                 if tpl is None:
                     continue
                 row = rows[r]
@@ -1040,7 +1041,15 @@ class HmiSkin:
                     icon_swap = {node.get("AppearanceUnchecked"): node.get("AppearanceChecked")}
                 else:
                     icon_swap = None
-            if isinstance(img_id, int) and img_id != -1:
+            pic = texts.get(node.get("name"))
+            if cls == "WImage" and pic is not None and not isinstance(pic, str):
+                # a picture from the caller (a POI category icon in a canvas):
+                # centred in the box
+                p_ = pic if pic.width <= w and pic.height <= h else pic.copy()
+                if p_ is not pic:
+                    p_.thumbnail((w, h))
+                img.alpha_composite(p_.convert("RGBA"), (X + (w - p_.width) // 2, Y + (h - p_.height) // 2))
+            elif isinstance(img_id, int) and img_id != -1:
                 im = self.scaled(img_id, w, h)
                 if im is not None:
                     if im.size != (w, h) and img_id >= 0:
@@ -1060,7 +1069,7 @@ class HmiSkin:
             spec = lists.get(node.get("name"))
             kids = node.get("children", [])
             if spec is not None:
-                kids = [c for c in kids if c.get("cls") != "VWListItemContainer" and
+                kids = [c for c in kids if c.get("cls") not in ("VWListItemContainer", "VWBrowserItemContainer") and
                         not (spec.get("rows") and c.get("name", "").startswith("EmptyList"))]
             for c in reversed(kids):
                 walk(c, X, Y, slot_color, icon_swap)

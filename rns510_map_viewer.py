@@ -9,6 +9,7 @@ tmc_reader, il_reader, ...). Formats and every finding behind this tool: the
 GitHub wiki (Map Viewer Tool page and the per-file pages).
 """
 
+import array
 import bisect
 import collections.abc
 import io
@@ -280,6 +281,7 @@ TMC_MIN_ZOOM_SPAN_M = 600         # ... and zooms to fit it, no closer than this
 # despite being a confirmed real eeuz.cl entry).
 RT_ISO_PATH = "/DB/EEUZ.RT"
 CTR_ISO_PATH = "/DB/EEU.CTR"
+PRD_ISO_PATH = "/DB/EEUZ.PRD"
 
 # Real POI database (README §10 "v19 -> v20"): a disc-root file, NOT under
 # /DB/ like everything else extracted above -- research/poi_db_reader.py.
@@ -2337,6 +2339,7 @@ class MapData:
         # bezel button, not at "Open Map ISO" time, since decompressing the
         # full 245MB eeuz.rt body is real extra work not everyone needs.
         self.address_data_ready = False
+        self.house_numbers_ready = False   # load_house_numbers()
         self.rt_body = None              # decompressed eeuz.rt body (data[94:])
         self.countries = []              # list[ctr_reader.CountryRecord]
         self.country_name_index = None   # city_reader.PrefixNameIndex over country names
@@ -4240,6 +4243,87 @@ class MapData:
             return set(), False
         return rir.rt_enabled_next_chars(self.rt_body, prefix)
 
+    def load_house_numbers(self, progress=None):
+        """House-number ranges per eeu.rd record from eeuz.prd (phRoad
+        minNumber / maxNumber; research/prd_reader.py): sorted unique road
+        ids with their (min, max). ~30 s (572 MB decompressed, 12 M
+        records), so loaded on first use. Idempotent."""
+        if self.house_numbers_ready:
+            return
+        import struct as _struct
+        if progress:
+            progress("Locating house numbers (eeuz.prd) in the ISO...")
+        iso = riso.open_tolerant(self.iso_path)
+        try:
+            ref = riso.open_file_ref(iso, PRD_ISO_PATH, self.iso_path)
+        finally:
+            iso.close()
+        if progress:
+            progress("Decompressing house numbers (eeuz.prd)...")
+        body = bytes(fcr.decompress_all(fcr.open_flat(ref)))
+        if progress:
+            progress("Reading house-number ranges...")
+        unpack = _struct.Struct("<III").unpack_from
+        ids, lo, hi = array.array("I"), array.array("I"), array.array("I")
+        pos, n = 94, len(body)
+        while pos < n:
+            pos += 1 + body[pos]
+            pos += 1 + body[pos]
+            r, a, b = unpack(body, pos)
+            pos += 12
+            if b:
+                ids.append(r)
+                lo.append(a)
+                hi.append(b)
+        del body
+        ids = np.frombuffer(ids, dtype=np.uint32)
+        # a road's entries (name variants) all carry the same range
+        ids, first = np.unique(ids, return_index=True)
+        self.hn_ids = ids
+        self.hn_lo = np.frombuffer(lo, dtype=np.uint32)[first]
+        self.hn_hi = np.frombuffer(hi, dtype=np.uint32)[first]
+        self.house_numbers_ready = True
+
+    def house_number_ranges(self, country_name, city_name, street_name):
+        """The house-number ranges of `street_name`'s eeu.rd records in the
+        city: [(min, max, lon, lat)] sorted by min; [] if none (or the
+        house numbers are not loaded)."""
+        if not self.house_numbers_ready or self.rd_cache is None or not street_name.strip():
+            return []
+        street = street_name.strip().upper()
+        country_rec = self.resolve_country(country_name) if country_name else None
+        city_rec = self.resolve_city_record(city_name, country_rec=country_rec) if city_name else None
+        if city_rec is None:
+            return []
+        x0, y0, x1, y1 = city_rec.bbox
+        pad = 0.05
+        lon, lat = self.rd_cache.lon, self.rd_cache.lat
+        cand = np.nonzero((lon >= x0 - pad) & (lon <= x1 + pad) & (lat >= y0 - pad) & (lat <= y1 + pad))[0]
+        k = np.searchsorted(self.hn_ids, cand)
+        k = np.minimum(k, len(self.hn_ids) - 1)
+        has = self.hn_ids[k] == cand
+        out = []
+        for rd, j in zip(cand[has].tolist(), k[has].tolist()):
+            name = self._rd_name(rd).upper()
+            if name == street or street.endswith(" " + name) or name.endswith(" " + street):
+                out.append((int(self.hn_lo[j]), int(self.hn_hi[j]), float(lon[rd]), float(lat[rd])))
+        out.sort()
+        return out
+
+    @staticmethod
+    def house_number_point(ranges, number):
+        """(lon, lat) of the segment whose range holds `number` (else the
+        nearest range), or None."""
+        try:
+            n = int("".join(ch for ch in str(number) if ch.isdigit()) or "x")
+        except ValueError:
+            return None
+        if not ranges:
+            return None
+        best = min(ranges, key=lambda r: (0 if r[0] <= n <= r[1] else min(abs(n - r[0]), abs(n - r[1])),
+                                          r[1] - r[0]))
+        return best[2], best[3]
+
     def resolve_address(self, country_name, city_name, street_name, number, limit=200):
         """Resolve a typed Country/City/Street/Number address to a real
         (lon, lat) using the SAME already-proven search infrastructure this
@@ -4271,9 +4355,13 @@ class MapData:
                 else:
                     road_rec = hits[0]
 
+        point = None
+        if road_rec is not None and number and str(number).strip():
+            point = self.house_number_point(self.house_number_ranges(country_name, city_name, street_name), number)
         if road_rec is not None:
-            lon, lat = road_rec.lon, road_rec.lat
-            label = road_rec.name if city_rec is None else "%s, %s" % (road_rec.name, city_rec.name)
+            lon, lat = point or (road_rec.lon, road_rec.lat)
+            street_label = "%s %s" % (road_rec.name, str(number).strip()) if point else road_rec.name
+            label = street_label if city_rec is None else "%s, %s" % (street_label, city_rec.name)
         elif city_rec is not None:
             lon, lat = city_rec.repr_point
             label = city_rec.name
@@ -5964,6 +6052,33 @@ class App:
 
         BackgroundTask(self.root, do_load, self._set_status, done).start()
 
+    def _hmi_load_house_numbers(self, then=None):
+        """eeuz.prd's house-number ranges on a worker thread; `then` runs
+        once they are in (also when they already are)."""
+        if self.data.house_numbers_ready:
+            if then:
+                then()
+            return
+        waiting = self.__dict__.setdefault("_house_numbers_then", [])
+        if then:
+            waiting.append(then)
+        if getattr(self, "_house_numbers_loading", False):
+            return
+        self._house_numbers_loading = True
+
+        def done(result, error):
+            self._house_numbers_loading = False
+            calls, self._house_numbers_then = list(self._house_numbers_then), []
+            if error:
+                self._set_status("NAV: failed to load house numbers (%s)." % error)
+                return
+            self._set_status("NAV: house numbers ready.")
+            for fn in calls:
+                fn()
+
+        BackgroundTask(self.root, lambda progress: self.data.load_house_numbers(progress=progress),
+                       self._set_status, done).start()
+
     def on_bezel_traffic(self):
         """"TRAFFIC" key: traffic messages (none without a TMC broadcast)."""
         if self._firmware_missing("TRAFFIC"):
@@ -6418,19 +6533,27 @@ class App:
 
     # ------------------------------------------------------ waypoint tours
 
-    def wp_start_recording(self):
-        """Start recording a waypoint tour from the car's position."""
+    def wp_start_recording(self, base=None, manual=False):
+        """Start recording a waypoint tour from the car's position: a new
+        one, or extending tour `base`; `manual`: waypoints only by "Add
+        waypoint" (Menu_NAV_WP_START_REC_SEL_MODE)."""
         lon, lat = self.car_position()
-        self.wp_recording = {"points": [{"lon": round(lon, 6), "lat": round(lat, 6)}]}
+        pts = [dict(q) for q in base["points"]] if base else []
+        pts.append({"lon": round(lon, 6), "lat": round(lat, 6)})
+        self.wp_recording = {"points": pts, "manual": manual, "base": base["name"] if base else None}
         self.wp_guiding = False
         self._set_status("NAV: recording a waypoint tour.")
 
-    def wp_add_point(self):
-        """Save current position as waypoint (while recording)."""
+    def wp_add_point(self, name=None):
+        """Save current position as waypoint (while recording), `name`d if
+        given."""
         if self.wp_recording is None:
             return
         lon, lat = self.car_position()
-        self.wp_recording["points"].append({"lon": round(lon, 6), "lat": round(lat, 6)})
+        q = {"lon": round(lon, 6), "lat": round(lat, 6)}
+        if name:
+            q["name"] = name
+        self.wp_recording["points"].append(q)
 
     def wp_stop_recording(self, name):
         """Stop recording: store the tour under `name`."""
@@ -6447,7 +6570,7 @@ class App:
 
     def _wp_record_step(self):
         rec = self.wp_recording
-        if rec is None:
+        if rec is None or rec.get("manual"):
             return
         lon, lat = self.car_position()
         last = rec["points"][-1]
@@ -6583,6 +6706,76 @@ class App:
         if self._sim_pos is not None:
             return tuple(self._sim_pos)
         return self.center_lon, self.center_lat
+
+    # Split-screen maps (Splitscreen_Container PositionMap_1 / OverallMap_1):
+    # the position map's visible height in metres; the overview frames the
+    # route (or this around the car without one).
+    SPLIT_POSITION_SPAN_M = 1500.0
+    SPLIT_OVERVIEW_SPAN_M = 20000.0
+
+    def split_map_image(self, kind, w, h, view="2D"):
+        """A small map for the split screen (`kind` "position": around the
+        car, north up; "overview": the whole route) as a PIL RGBA image:
+        roads of the decoded tiles in the palette's colours, the route and
+        the car. None before a map is open."""
+        if self.data is None or self.center_lon is None:
+            return None
+        car = self.car_position()
+        pts = self.route.np_pts if getattr(self, "route", None) is not None else None
+        if kind == "overview" and pts is not None and len(pts):
+            lon0, lat0 = pts[:, 0].min(), pts[:, 1].min()
+            lon1, lat1 = pts[:, 0].max(), pts[:, 1].max()
+            clon, clat = (lon0 + lon1) / 2.0, (lat0 + lat1) / 2.0
+            k = math.cos(math.radians(clat))
+            span_m = max((lat1 - lat0) * 111320.0 * 1.15, (lon1 - lon0) * 111320.0 * k * 1.15 * h / w, 1000.0)
+        else:
+            clon, clat = car
+            span_m = self.SPLIT_POSITION_SPAN_M if kind == "position" else self.SPLIT_OVERVIEW_SPAN_M
+        k = math.cos(math.radians(clat))
+        dlat = span_m / 111320.0 / 2.0
+        dlon = dlat * w / h / max(k, 0.1)
+        scale = scale_for_zoom_span_m(span_m, w, h)
+        layers = {ROAD_LAYER_BY_LEVEL[map_scale_step(scale, w, h)[2]]} & set(self.data.available_layers())
+        try:
+            area = self.data.ensure_area_loaded(clon - dlon, clon + dlon, clat - dlat, clat + dlat, scale,
+                                                allowed_layers=layers or None, want_adjacency=False)
+            feats = area["features"]
+        except Exception:
+            feats = []
+        img = Image.new("RGBA", (w, h), BG_COLOR)
+        d = ImageDraw.Draw(img)
+
+        def px(lon, lat):
+            return ((lon - (clon - dlon)) / (2 * dlon) * w, (clat + dlat - lat) / (2 * dlat) * h)
+        for feat in feats:
+            try:
+                xy = _feat_xy(feat)
+            except Exception:
+                continue
+            if len(xy) < 2:
+                continue
+            sx = (xy[:, 0] - (clon - dlon)) / (2 * dlon) * w
+            sy = (clat + dlat - xy[:, 1]) / (2 * dlat) * h
+            if sx.max() < 0 or sx.min() > w or sy.max() < 0 or sy.min() > h:
+                continue
+            line = list(zip(sx.tolist(), sy.tolist()))
+            if ROAD_OUTLINE_MAJOR:
+                d.line(line, fill=ROAD_OUTLINE_MAJOR, width=3)
+            d.line(line, fill=ROAD_COLOR_MAJOR, width=1)
+        if pts is not None and len(pts) > 1:
+            d.line([px(lo, la) for lo, la in pts[:, :2].tolist()], fill=ROUTE_COLOR, width=4)
+        x, y = px(*car)
+        hd = math.radians(getattr(self, "car_heading", 0.0) or 0.0)
+        tip = (x + 9 * math.sin(hd), y - 9 * math.cos(hd))
+        left = (x + 6 * math.sin(hd - 2.5), y - 6 * math.cos(hd - 2.5))
+        right = (x + 6 * math.sin(hd + 2.5), y - 6 * math.cos(hd + 2.5))
+        d.polygon([tip, left, (x, y), right], fill=POSITION_COLOR, outline="#ffffff")
+        if view == "3D":
+            # tilted: the far edge narrower (the split map's 3D perspective)
+            m = int(w * 0.22)
+            img = img.transform((w, h), Image.QUAD, (-m, 0, 0, h, w, h, w + m, 0), Image.BILINEAR,
+                                fillcolor=BG_COLOR)
+        return img
 
     def route_along(self):
         return self._route_along
@@ -9233,7 +9426,11 @@ class App:
                 # session -- see "what remains open" below).
                 occupied_cells = set()
                 poi_dot_key = _hex_to_rgb01(POI_DOT_COLOR) + (4.4,)
+                # Setup Map "Select map details": only the chosen categories
+                shown_parts = fwm.poi_partition_filter(self)
                 for poi in self.data.pois_for_bbox(lon_min, lon_max, lat_min, lat_max, max_span_m):
+                    if shown_parts is not None and poi["partition_id"] not in shown_parts:
+                        continue
                     px, py = self._to_canvas_nopan(poi["lon"], poi["lat"])
                     if not (-10 <= px <= w + 10 and -10 <= py <= h + 10):
                         continue
@@ -10891,10 +11088,14 @@ class AddressEntryDialog(tk.Frame):
         def on_confirm(text):
             self.values[field_key] = text
             self.value_vars[field_key].set(text)
-            if field_key != "number" and self.intersection is not None:
+            if field_key != "number" and (self.intersection is not None or field_key != "country"):
+                # a new city / street: its house number no longer applies
                 self.intersection = None
                 self.values["number"] = ""
                 self.value_vars["number"].set("")
+            if field_key in ("city", "street") and text.strip():
+                # the unit's OK: Menu_NAV_DEST_INPUT_<CITY|STREET>_FOLLOWUP_EU
+                self.app.root.after_idle(lambda: self.winfo_exists() and fwm.address_followup(self, field_key))
 
         # Stored on self (not just a local variable) so tests can reach the
         # live panel without relying on Tk widget-tree introspection, and ...
@@ -11038,8 +11239,8 @@ class SpellerDialog(tk.Frame):
         return None
 
     def _on_key(self, key):
-        if key in ("Ö", "ÃÄÆ"):
-            self.status_var.set("Accented/Cyrillic input is decorative in this build (see README §10).")
+        if key == "ÃÄÆ":
+            # the firmware speller's accent key (speller_panel): its pop-ups type accented letters
             return
         if key == "-":
             self.text_var.set(self.text_var.get() + "-")

@@ -1595,6 +1595,465 @@ def check_extras_and_lanes(t):
         "tap -> 'Switch off lane guidance?' -- OK")
 
 
+def check_poi_select(t):
+    """Menu_MAP_SETUP_POI_SELECT: POI.DB3's VW category tree as a browser
+    (groups open, categories tick), at most 10, the map draws only them."""
+    app = t.app
+    app.hmi_close_all()
+    t.settle()
+    st = app.hmi.settings
+    st.pop("poi_categories", None)
+    cats, root = fwm.poi_category_tree(app)
+    assert cats[root]["name"] == "main vw", cats[root]
+    assert fwm.poi_partition_filter(app) is None, "never changed: every category drawn"
+    # Setup Map "Select map details" is a push row (VWPushButton template) opening it
+    sp = fwm.setup_map(app)
+    t.settle()
+    t.press(sp, ("List_1", 2))
+    p = t.top()
+    assert p.screen == "Menu_MAP_SETUP_POI_SELECT", t.screens()
+    names = [r.get("LabelText_2") or r.get("LabelText_3") for r in p.lists["Browser_1"]["rows"]]
+    assert names[:3] == ["all vw", "car and travel vw", "dining and shopping"], names
+    assert "search in all" not in names, "a search entry, not a map category"
+    assert p.states["Up_Button_1"] == "disabled", "the root has no Up"
+    empty_icons = p.render_image().crop((30, 412, 64, 451))
+    t.press(p, "Button_DeselectAll_1")
+    assert st["poi_categories"] == [] and fwm.poi_partition_filter(app) == set()
+    app._redraw()
+    t.settle()
+    assert not app._rendered_pois, "nothing selected: no POIs on the map"
+    # into "car and travel vw", tick gas station
+    t.press(p, ("Browser_1", names.index("car and travel vw")))
+    assert p.states["Up_Button_1"] == "normal"
+    rows = p.lists["Browser_1"]["rows"]
+    k = next(r for r, row in enumerate(rows) if row.get("LabelText_3") == "gas station")
+    assert rows[k]["LabelCanvas_2"] is not None, "the category's POI icon"
+    t.press(p, ("Browser_1", k))
+    gas = next(c for c, v in cats.items() if v["name"] == "gas station")
+    assert st["poi_categories"] == [gas] and p.lists["Browser_1"]["states"].get(k) == "checked"
+    assert fwm.poi_partition_filter(app) == set(cats[gas]["partitions"])
+    assert len(p.lists["ListIcon_1"]["rows"]) == 1
+    assert p.render_image().crop((30, 412, 64, 451)).tobytes() != empty_icons.tobytes(), "its icon in the row"
+    app._redraw()
+    t.settle()
+    assert all(q["partition_id"] in cats[gas]["partitions"] for q in app._rendered_pois)
+    # nine more from "all vw", then the 11th: the firmware's "maximum reached"
+    t.press(p, "Up_Button_1")
+    t.press(p, ("Browser_1", 0))
+    rows = p.lists["Browser_1"]["rows"]
+    free = [r for r, row in enumerate(rows) if row.get("LabelText_3") != "gas station"]
+    for r in free[:9]:
+        p.set_content(lists={"Browser_1": dict(p.lists["Browser_1"], offset=(r // 4) * 4)})
+        t.press(p, ("Browser_1", r))
+    assert len(st["poi_categories"]) == fwm.POI_SELECT_MAX
+    r = free[9]
+    p.set_content(lists={"Browser_1": dict(p.lists["Browser_1"], offset=(r // 4) * 4)})
+    t.press(p, ("Browser_1", r))
+    assert t.screens()[-1] == "Overlay_PO_MAP_SETUP_POI_SELECT_FULL", t.screens()
+    assert len(st["poi_categories"]) == fwm.POI_SELECT_MAX
+    t.press(t.top(), "Button1_1")
+    p.set_content(lists={"Browser_1": dict(p.lists["Browser_1"], offset=(free[0] // 4) * 4)})
+    t.press(p, ("Browser_1", free[0]))      # untick one: room again
+    assert len(st["poi_categories"]) == fwm.POI_SELECT_MAX - 1
+    t.press(p, "Close_Button_1")
+    assert not p.winfo_exists()
+    app.hmi_close_all()
+    # Extras "POI" opens the same browser
+    end = time.time() + 10
+    while not fwm.map_bar_open(app) and time.time() < end:
+        t.settle(5)
+    pu = fwm.map_extras(app)
+    t.settle()
+    spot = next(h for h in pu.hotspots if h[1] == "MAP_ControlBar_XTRA_POI")
+    pu.dispatch(spot[2] + spot[4] / 2.0, spot[3] + spot[5] / 2.0)
+    t.settle(3)
+    assert t.top().screen == "Menu_MAP_SETUP_POI_SELECT", t.screens()
+    app.hmi_close_all()
+    st.pop("poi_categories", None)
+    app.hmi.save()
+    app._redraw()
+    t.settle()
+    log("POI selection: VW category tree browser (groups / ticked categories with icons, Up, Deselect all), "
+        "10 at most -> 'maximum number of categories' pop-up, the map draws only the chosen ones; "
+        "from Setup Map and Extras -- OK")
+
+
+def check_house_numbers(t):
+    """City / street follow-up screens after the speller's OK, house numbers
+    from eeuz.prd (list for 5 or fewer, else a speller with only possible
+    digits), the number placing the destination on its segment."""
+    app = t.app
+    data = app.data
+    app.hmi_close_all()
+    t.settle()
+
+    def wait(cond, what, timeout=180):
+        end = time.time() + timeout
+        while not cond():
+            assert time.time() < end, "timed out: " + what
+            t.settle(5)
+    if not data.address_data_ready:
+        app._hmi_load_address_data()
+        wait(lambda: data.address_data_ready, "address data")
+    dlg = viewer.AddressEntryDialog(app)
+    t.settle()
+    dlg.values["country"] = "BALGARIA"
+    dlg.value_vars["country"].set("BALGARIA")
+    sp = dlg._open_speller("city")
+    t.settle()
+    for ch in "SOFIA":
+        sp._on_key(ch)
+    sp._on_ok()
+    t.settle(10)
+    top = t.top()
+    assert top.screen == "Menu_NAV_DEST_INPUT_CITY_FOLLOWUP_EU", t.screens()
+    assert top.texts["LabelText_1"] == "SOFIA"
+    t.press(top, "Button_4_1")                # Finish destination entry
+    assert not top.winfo_exists() and t.top().screen == fwm.ADDRESS_SCREEN, t.screens()
+    sp = dlg._open_speller("street")
+    t.settle()
+    for ch in "VITOSHA":
+        sp._on_key(ch)
+    sp._on_ok()
+    t.settle(10)
+    fu = t.top()
+    assert fu.screen == "Menu_NAV_DEST_INPUT_STREET_FOLLOWUP_EU", t.screens()
+    assert fu.texts["LabelText_1"] == "VITOSHA"
+    wait(lambda: data.house_numbers_ready, "eeuz.prd house numbers", timeout=300)
+    ranges = data.house_number_ranges("BALGARIA", "SOFIA", "VITOSHA")
+    nums = fwm.house_numbers(app, dlg.values)
+    assert ranges and len(nums) > fwm.HOUSE_NUMBER_LIST_MAX, (ranges[:5], len(nums))
+    t.press(fu, "Button_1_1")                 # Enter house number
+    t.settle(10)
+    sp = t.top()
+    assert sp.tree.get("name") == "Menu_NAV_DEST_INPUT_HOUSENUMBER_SPELLER", sp.tree.get("name")
+    keys = fwm._keyboard(app, "Numbers")
+    key_of = {k["value"]: "Key_%d" % i for i, k in enumerate(keys) if k["value"]}
+    ok_key = next("Key_%d" % i for i, k in enumerate(keys) if k["template"].startswith("ButtonOK"))
+    assert sp.states[key_of["0"]] == "disabled", "no house number starts with 0"
+    assert sp.states[ok_key] == "disabled", "OK only on a house number"
+    lo, hi, lon, lat = max(ranges, key=lambda r: r[1] - r[0])
+    target = str((lo + hi) // 2)
+    for ch in target:
+        assert sp.states[key_of[ch]] == "normal", (target, ch)
+        t.press(sp, key_of[ch])
+    assert sp.states[ok_key] == "normal"
+    t.press(sp, ok_key)
+    assert dlg.values["number"] == target and t.top().screen == fwm.ADDRESS_SCREEN, t.screens()
+    r = data.resolve_address("BALGARIA", "SOFIA", "VITOSHA", target)
+    assert r["label"].startswith("VITOSHA %s" % target), r
+    hold = [x for x in ranges if x[0] <= int(target) <= x[1]]
+    assert (r["lon"], r["lat"]) in [(x[2], x[3]) for x in hold], (r, hold[:3])
+    # a street with 5 or fewer numbers: the list
+    picked = []
+    lp = fwm.house_number_list(app, ["1", "3", "5"], picked.append)
+    t.settle()
+    assert lp.screen == "Menu_NAV_DEST_INPUT_HOUSENUMBER_LIST"
+    t.press(lp, ("List_1", 1))
+    assert picked == ["3"] and not lp.winfo_exists()
+    dlg.destroy()
+    app.hmi_close_all()
+    log("house numbers: city / street follow-up after OK (Finish back to Address entry), eeuz.prd ranges for "
+        "VITOSHA (%d numbers) in the speller with only possible digits, %s placed on its segment; "
+        "list for 5 or fewer -- OK" % (len(nums), target))
+
+
+def check_list_search(t):
+    """Dest. memory (more than 5 entries) and SD vCards: Search -> the list's
+    speller, the matching rows, "Show all" / "All"; no match: NOTFOUND."""
+    app = t.app
+    app.hmi_close_all()
+    t.settle()
+    saved = list(app.hmi.memory)
+    names = ["ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT", "GOLF ALPHA"]
+    app.hmi.memory = [hmi.HmiState.entry(n, SOFIA[0] + 0.001 * k, SOFIA[1]) for k, n in enumerate(names)]
+    tx = app.hmi_fw.text
+
+    def type_ok(text):
+        sp = t.top()
+        keys = fwm._keyboard(app, sp.keyboard if hasattr(sp, "keyboard") else "Free_Upper_Latin")
+        for ch in text:
+            t.press(sp, "Key_%d" % next(i for i, k in enumerate(keys) if k["value"] == ch))
+        t.press(sp, "Key_%d" % next(i for i, k in enumerate(keys) if k["template"].startswith("ButtonOK")))
+    lst = fwm.dest_list(app, "memory")
+    t.settle()
+    lab = fwm._label_of(lst.tree, "Search_Button_1")
+    assert "Search_Button_1" not in lst.hidden and lst.texts[lab] == tx(775)
+    rows = lst.lists["List_1"]["rows"]
+    t.press(lst, "Search_Button_1")
+    assert t.top().tree.get("name") == "Menu_NAV_SELECT_DESTMEM_SPELLER", t.top().tree.get("name")
+    type_ok("ALPHA")
+    shown = lst.lists["List_1"]["rows"]
+    assert sorted(shown) == ["ALPHA", "GOLF ALPHA"], shown
+    assert lst.texts[lab] == tx(776), "the button now shows all again"
+    k = shown.index("GOLF ALPHA")
+    t.press(lst, ("List_1", k))
+    det = t.top()
+    assert det.screen == "Menu_NAV_SELECT_DESTMEM_DETAILS", t.screens()
+    assert any("GOLF ALPHA" in str(v) for v in det.texts.values()), det.texts
+    det.destroy()
+    t.settle()
+    t.press(lst, "Search_Button_1")           # Show all
+    assert lst.lists["List_1"]["rows"] == rows and lst.texts[lab] == tx(775)
+    t.press(lst, "Search_Button_1")
+    type_ok("ZULU")
+    assert t.screens()[-1] == "Overlay_PO_NAV_SELECT_DESTMEM_NOTFOUND", t.screens()
+    app.hmi_close_all()
+    app.hmi.memory = app.hmi.memory[:4]
+    lst = fwm.dest_list(app, "memory")
+    t.settle()
+    assert "Search_Button_1" in lst.hidden, "5 or fewer: no Search"
+    app.hmi_close_all()
+    app.hmi.memory = saved
+    log("list search: Dest. memory Search -> its speller, matching rows ('ALPHA' -> 2), 'Show all', "
+        "NOTFOUND pop-up, hidden for 5 or fewer -- OK")
+
+
+def check_split_screen(t):
+    """Split-screen contents from its drop-down: compass without a route,
+    position map / overview drawn from the tiles, GPS viewer, the
+    manoeuvre list with guidance; a tap on the map: its 2D / 3D options."""
+    import numpy as np
+    app = t.app
+    app.hmi_close_all()
+    app.hmi_stop_guidance()
+    app.hmi.destination = None
+    app.hmi_car_centre()
+    t.settle()
+    st = app.hmi.settings
+    st.pop("split_content", None)
+    st["split_screen"] = True
+    app.hmi_split_screen_changed()
+    end = time.time() + 10
+    while app._split_screen is None and time.time() < end:
+        t.settle(5)
+    split = app._split_screen
+    assert split is not None, "split screen shown"
+    tx = app.hmi_fw.text
+    assert split.content() == "COMPASS", "no route: the NAV symbol is not offered, the compass shows"
+    assert "Compass_1" in split.ov.shown and "NavSymbol_1" in split.ov.hidden
+    dd = split.dropdown()
+    t.settle()
+    rows = [r["LabelText_2"] for r in dd.lists["DropDownList_1"]["rows"]]
+    assert rows == [tx(222), tx(224), tx(226), tx(229), tx(232)], rows
+    t.press(dd, ("DropDownList_1", 1))        # Pos. map
+    assert st["split_content"] == "POSITION_MAP" and not dd.winfo_exists()
+    assert split.ov.texts["LabelTextDropDown_1"] == tx(223)
+    img = split._map_image("position")
+    a = np.asarray(img.convert("RGB")).reshape(-1, 3)
+    assert len(np.unique(a, axis=0)) > 3, "roads and the car on the position map"
+    split._tap(200, 220)
+    t.settle()
+    opt = t.top()
+    assert opt.screen == "Menu_MAP_OVERALLMAP_OPT", t.screens()
+    t.press(opt, "Button_3")
+    assert st["split_map_view"] == "3D" and opt.states["Button_3"] == "selected"
+    t.press(opt, "Button_4")
+    assert st["split_map_view"] == "2D"
+    opt.destroy()
+    t.settle()
+    st["split_content"] = "GPS_VIEWER"
+    split.show()
+    assert split.ov.texts["Latetude_1"].strip() and "GPSViewer_1" in split.ov.shown
+    # guidance: NAV symbol and the manoeuvre list are offered
+    lon, lat = SOFIA
+    app.hmi_go_to_destination(hmi.HmiState.entry("SPLIT DEST", lon + 0.03, lat), ask=False)
+    app.wait_route()
+    assert app.route is not None
+    ids = [i[0] for i in fwm.split_items(app)]
+    assert ids[:2] == ["NAV_SYMBOL", "MANEUVER_LIST"], ids
+    st["split_content"] = "MANEUVER_LIST"
+    split = app._split_screen or split
+    split.show()
+    rows = split.ov.lists["List_2"]["rows"]
+    assert rows and rows[0]["LabelText_1_2"] and rows[0]["LabelBitmap_10"] is not None, rows[:1]
+    st["split_content"] = "OVERALL_MAP"
+    split.show()
+    assert split._map_image("overview") is not None
+    app.hmi_stop_guidance()
+    app.hmi.destination = None
+    st.pop("split_content", None)
+    st.pop("split_map_view", None)
+    st["split_screen"] = False
+    app.hmi.save()
+    app.hmi_split_screen_changed()
+    app.hmi_close_all()
+    t.settle()
+    log("split screen: drop-down contents (compass / pos. map / overview / GPS viewer / off-road; NAV symbol and "
+        "manoeuvre list with guidance), split maps drawn from the tiles, tap -> 2D / 3D options -- OK")
+
+
+def check_wp_editing(t):
+    """Waypoint tours: Route push-up (Record / Edit), the tour plan with
+    its row Options (Show on map, Delete, Move, Add, Rename), the tour
+    memory (Edit: details / delete / rename) and manual recording."""
+    app = t.app
+    app.hmi_close_all()
+    t.settle()
+    tx = app.hmi_fw.text
+    lon, lat = SOFIA
+    saved = (app.hmi.wp_mode, list(app.hmi.wp_tours), app.wp_tour)
+    app.hmi.wp_mode = True
+    tour = {"name": "EDIT ME", "points": [{"lon": lon + 0.01 * k, "lat": lat} for k in range(3)]}
+    app.hmi.wp_tours = [tour]
+    app.wp_tour = tour
+
+    def options(panel, r):
+        spot = next(h for h in panel.hotspots if h[0] == ("List_1", r) and h[1] == "GenericButton")
+        panel.dispatch(spot[2] + spot[4] / 2.0, spot[3] + spot[5] / 2.0)
+        t.settle(5)
+        return t.top()
+
+    def type_ok(text):
+        sp = t.top()
+        keys = fwm._keyboard(app, sp.keyboard)
+        dele = "Key_%d" % next(i for i, k in enumerate(keys) if k["template"].startswith("ButtonDel"))
+        for _ in range(len(sp.typed[0])):     # the old name first
+            t.press(sp, dele)
+        for ch in text:
+            t.press(sp, "Key_%d" % next(i for i, k in enumerate(keys) if k["value"] == ch))
+        t.press(sp, "Key_%d" % next(i for i, k in enumerate(keys) if k["template"].startswith("ButtonOK")))
+    pu = fwm.wp_tour_menu(app)
+    t.settle()
+    assert pu.states.get("PushUp_1") != "disabled", "Edit waypoint tour with a tour loaded"
+    pu.destroy()
+    tp = fwm.wp_tour_plan(app)
+    t.settle()
+    assert tp.screen == "Menu_NAV_WP_TP_MAIN" and tp.texts["LabelText_1"] == tx(855, "EDIT ME")
+    assert len(tp.lists["List_1"]["rows"]) == 3
+    dd = options(tp, 0)
+    assert dd.screen == "GUI_DropDown_Text23"
+    assert [list(r.values())[0] for r in dd.lists["DropDownList_1"]["rows"]] == \
+        [tx(903), tx(900), tx(901), tx(899), tx(902)]
+    t.press(dd, ("DropDownList_1", 4))        # Rename
+    assert t.top().tree.get("name") == "Menu_NAV_WP_WAYPOINT_NAME"
+    type_ok("HOME")
+    assert tour["points"][0]["name"] == "HOME" and "HOME" in tp.lists["List_1"]["rows"][0]["LabelText_2"]
+    dd = options(tp, 0)
+    t.press(dd, ("DropDownList_1", 3))        # Add
+    new = t.top()
+    assert new.screen == "Menu_NAV_WP_WAYPOINT_NEW_MAIN"
+    car = app.car_position()
+    t.press(new, "Button_Normal_Mode_1")      # Current position
+    assert len(tour["points"]) == 4 and abs(tour["points"][1]["lon"] - car[0]) < 1e-5
+    last = tour["points"][3]
+    dd = options(tp, 3)
+    t.press(dd, ("DropDownList_1", 2))        # Move
+    assert t.screens()[-1] == "Overlay_PO_NAV_WP_WAYPOINT_MOVE_HINT", t.screens()
+    t.press(t.top(), "Button1_1")
+    sel = t.top()
+    assert sel.screen == "Menu_NAV_WP_WAYPOINT_MOVE_SEL" and len(sel.lists["List_1"]["rows"]) == 3
+    t.press(sel, ("List_1", 0))               # after HOME
+    assert tour["points"][1] is last, [q.get("name") for q in tour["points"]]
+    dd = options(tp, 1)
+    t.press(dd, ("DropDownList_1", 1))        # Delete
+    assert t.screens()[-1] == "Overlay_PO_NAV_WP_WAYPOINT_DELETE_CONFIRM"
+    t.press(t.top(), "Button1_1")
+    assert len(tour["points"]) == 3 and last not in tour["points"]
+    t.press(tp, ("List_1", 0))                # a row: on the map
+    assert t.screens()[-1] == "Menu_NAV_WP_TP_MAP", t.screens()
+    app.hmi_close_all()
+    # tour memory
+    mm = fwm.wp_memory(app)
+    t.settle()
+    assert mm.texts["Text_1"] == tx(891, "1", "3")
+    t.press(mm, "Button_1_1")
+    ml = t.top()
+    assert ml.screen == "Menu_NAV_WP_TOUR_MODIFY_LIST"
+    dd = options(ml, 0)
+    assert [list(r.values())[0] for r in dd.lists["DropDownList_1"]["rows"]] == [tx(894), tx(892), tx(893)]
+    t.press(dd, ("DropDownList_1", 2))        # Rename
+    type_ok("RENAMED")
+    assert tour["name"] == "RENAMED" and ml.lists["List_1"]["rows"] == ["RENAMED"]
+    t.press(ml, ("List_1", 0))                # details
+    det = t.top()
+    assert det.screen == "Menu_NAV_WP_TOUR_DETAIL" and det.texts["Text_1"].startswith("RENAMED")
+    t.press(det, "Button_Select_1")
+    dd = options(ml, 0)
+    t.press(dd, ("DropDownList_1", 1))        # Delete: the current tour
+    pop = t.top()
+    assert pop.texts["Text_1"].startswith(tx(881).split("\n")[0]), pop.texts
+    t.press(pop, "Button1_1")
+    assert app.hmi.wp_tours == [] and app.wp_tour is None
+    assert mm.texts["Text_1"] == tx(891, "0", "0")
+    app.hmi_close_all()
+    # manual recording: Add waypoint asks Save / Do not save / Rename and save
+    fwm.wp_start_record(app)
+    t.settle()
+    t.press(t.top(), "Button_21_1")           # New tour
+    assert t.top().screen == "Menu_NAV_WP_START_REC_SEL_MODE"
+    t.press(t.top(), "Button_22_1")           # Manual
+    assert app.wp_recording and app.wp_recording["manual"]
+    n0 = len(app.wp_recording["points"])
+    app._wp_record_step()
+    assert len(app.wp_recording["points"]) == n0, "manual: nothing recorded by itself"
+    nav = t.top()
+    t.press(nav, "Button_Save_1")
+    conf = t.top()
+    assert conf.screen == "Menu_NAV_WP_REC_NEWWP_MANUAL_CONFIRM", t.screens()
+    t.press(conf, "Button_12_1")              # Save
+    assert len(app.wp_recording["points"]) == n0 + 1
+    app.wp_recording = None
+    app.hmi_close_all()
+    app.hmi.wp_mode, app.hmi.wp_tours, app.wp_tour = saved
+    app.hmi.save()
+    log("waypoint tours: tour plan Options (rename / add current position / move / delete / map), tour memory "
+        "(count, rename, details, delete current tour), manual recording asks before saving -- OK")
+
+
+def check_accent_popups(t):
+    """"ÃÄÆ" then a letter with accents: its pop-up (the .alf sub-keys) types
+    the accented letter; in a narrowing speller the impossible ones are
+    greyed."""
+    app = t.app
+    app.hmi_close_all()
+    t.settle()
+    got = []
+    sp = fwm.text_speller(app, "Menu_NAV_WP_TOUR_NAME", "", got.append)
+    t.settle()
+    keys = fwm._keyboard(app, sp.keyboard)
+    um = next(i for i, k in enumerate(keys) if k["template"].startswith("UmlautButton"))
+    o = next(i for i, k in enumerate(keys) if k["value"] == "O" and not k["sub"])
+    t.press(sp, "Key_%d" % um)
+    assert sp.states["Key_%d" % um] == "selected"
+    t.press(sp, "Key_%d" % o)
+    pop = t.top()
+    assert pop.accent_values == [keys[j]["value"] for j in fwm.sub_keys(keys, o)] and "Ö" in pop.accent_values
+    # the pop-up sits on the screen, keys in their rows
+    assert all(0 <= h[2] and h[2] + h[4] <= 800 and 0 <= h[3] and h[3] + h[5] <= 480 for h in pop.hotspots)
+    t.press(pop, "Key_%d" % pop.accent_values.index("Ö"))
+    assert not pop.winfo_exists() and sp.typed[0] == "Ö"
+    t.press(sp, "Key_%d" % o)                  # accent mode is over: plain O
+    assert sp.typed[0] == "ÖO"
+    sp.destroy()
+    # narrowing speller (Country): the pop-up greys what no name continues with
+    data = app.data
+    if not data.address_data_ready:
+        app._hmi_load_address_data()
+        end = time.time() + 180
+        while not data.address_data_ready and time.time() < end:
+            t.settle(5)
+    dlg = viewer.AddressEntryDialog(app)
+    t.settle()
+    sd = dlg._open_speller("country")
+    t.settle()
+    panel = sd.fw_panel
+    keys = fwm._keyboard(app, "Upper_Match")
+    um = next(i for i, k in enumerate(keys) if k["template"].startswith("UmlautButton"))
+    e = next(i for i, k in enumerate(keys) if k["value"] == "E" and not k["sub"])
+    t.press(panel, "Key_%d" % um)
+    t.press(panel, "Key_%d" % e)
+    pop = t.top()
+    assert getattr(pop, "accent_values", None), t.screens()
+    assert any(v == "disabled" for v in pop.states.values()), "no country starts with every accented E"
+    pop.destroy()
+    sd.destroy()
+    dlg.destroy()
+    app.hmi_close_all()
+    log("accent pop-ups: 'ÃÄÆ' then O -> its .alf sub-keys, Ö typed, then plain keys again; the Country speller's "
+        "pop-up greys impossible letters -- OK")
+
+
 def rroute_dist(a, b):
     import rns510_route as rr
     return rr.dist_m(a[0], a[1], b[0], b[1])
@@ -1631,7 +2090,13 @@ def main(shared=None):
                   check_memory_poi_sd,
                   check_not_in_firmware,
                   check_keyboard_layouts,
-                  check_extras_and_lanes):
+                  check_extras_and_lanes,
+                  check_poi_select,
+                  check_house_numbers,
+                  check_list_search,
+                  check_split_screen,
+                  check_wp_editing,
+                  check_accent_popups):
         only = os.environ.get("FW_CHECKS")          # e.g. FW_CHECKS=check_extras_and_lanes
         if only and check.__name__ not in only.split(","):
             continue

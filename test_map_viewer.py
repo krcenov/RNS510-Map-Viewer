@@ -3207,8 +3207,7 @@ def main(shared=None):
         sp2 = addr_dlg2._open_speller("street")
         root.update()
         sp2._on_key("Ö")
-        assert "decorative" in sp2.status_var.get().lower() and sp2.text_var.get() == "", \
-            "the accented keys are decorative: they report so and type nothing"
+        assert sp2.text_var.get() == "Ö", "an accented letter (from the accent pop-up) types itself"
         sp2.destroy()
         addr_dlg2.destroy()
         root.update()
