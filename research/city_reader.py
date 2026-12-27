@@ -858,10 +858,12 @@ class PrefixNameIndex:
     def __init__(self, names):
         """`names`: strings, or a native_core.Blob of them. Kept as
         sorted({n.strip().upper() for n in names if n}), built in the
-        native core (C++)."""
+        native core (C++); `_sorted` reads like that list but decodes a name
+        only when it is looked at (bisect touches ~22 per search), so
+        millions of names cost no Python strings."""
         blob = names if isinstance(names, native_core.Blob) else native_core.blob_from_strings(names)
         self._native = native_core.upper_sorted_unique(blob)
-        self._sorted = self._native.to_list()
+        self._sorted = native_core.StringList(self._native)
 
     def _bounds(self, prefix):
         prefix = prefix.upper()

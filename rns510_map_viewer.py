@@ -37,8 +37,24 @@ from OpenGL import GL
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "research"))
 
-import rns510_iso as riso
-import rns510_core as core
+
+def _lazy_module(name):
+    """Module `name`, executed on its first attribute access (importlib's
+    LazyLoader): for modules only some actions need."""
+    import importlib.util
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.find_spec(name)
+    spec.loader = importlib.util.LazyLoader(spec.loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# the ISO reader (pycdlib) and rns510_core only when a disc is opened
+riso = _lazy_module("rns510_iso")
+core = _lazy_module("rns510_core")      # MapProject, when a disc is opened
 import map_compressed_reader as mcr
 import parcel_reader as pr
 import road_naming as rdn
@@ -171,9 +187,10 @@ BEZEL_BUTTON_BOXES = {
 }
 BEZEL_LEFT_KNOB_BOX = (38, 580, 210, 755)     # power button (see on_power_button())
 BEZEL_RIGHT_KNOB_BOX = (1322, 590, 1495, 760)  # zoom: left half out, right half in
+BEZEL_EJECT_BOX = (1237, 57, 1340, 110)       # top-right eject key: the map disc (on_bezel_eject())
 BEZEL_DECORATIVE_BOXES = [
     (90, 58, 193, 110), (200, 58, 302, 110),      # top-left "<"/">" transport buttons
-    (1237, 57, 1340, 110), (1350, 57, 1452, 110),  # top-right eject/favorite-star buttons
+    (1350, 57, 1452, 110),                        # top-right favorite-star button
 ]
 
 
@@ -256,7 +273,9 @@ SIM_ARRIVE_M = 40.0
 # counts as off the route, how long before a new route is calculated, and
 # from how far ahead the next manoeuvre's pictogram replaces "Follow".
 ROUTE_COLOR = "#3a5fd8"
-ALT_ROUTE_COLORS = ("#3a5fd8", "#2f9e57", "#c07a1c")   # fastest / shortest / economic (viewer's)
+# fastest / shortest / economic: the colours of the firmware's route-type
+# pictures (stopwatch 14302, arrows 14303, leaf 14301; Menu_NAV_CALC_ROUTE_SHOW)
+ALT_ROUTE_COLORS = ("#ee394a", "#ff9410", "#08bdf6")
 BLOCKED_ROAD_COLOR = "#f03232"   # mapconfig Highlight/BlockedRoad/color (read with the firmware)
 ROUTE_OFF_M = 45.0
 ROUTE_REROUTE_S = 3.0
@@ -269,6 +288,7 @@ DEMO_TURN_KMH, DEMO_SLOW_M = 25.0, 120.0
 # Waypoint navigation: a waypoint every WP_AUTO_M while recording; a waypoint
 # counts as reached within WP_REACHED_M (the viewer's figures).
 WP_AUTO_M, WP_REACHED_M = 250.0, 30.0
+WP_DEMO_KMH = 40.0         # the waypoint demo's speed (the viewer's choice)
 # Test traffic: events placed on real TMC locations (eeu.tmc), each a TMC
 # event category of map/mappoiicons.prop's TrafficInfo (its icon) with the
 # viewer's own wording (the unit gets the text from the broadcast).
@@ -1146,14 +1166,14 @@ class TileSegments(collections.abc.Sequence):
         m = len(self.left)
         self.names = names if names is not None else np.full(m, None, dtype=object)
         self.highway = highway if highway is not None else np.zeros(m, dtype=bool)
-        # ADAS speed limits, km/h, 0 = none (mcr._adas_speed_limits()).
+        # ADAS speed limits, km/h, 0 = none (mcr.build_tile_arrays_from_parcel()).
         none = np.zeros(m, dtype=np.uint8)
         self.speed = arrays.get("speed", none)
         self.speed_lr = arrays.get("speed_lr", none)
         self.speed_rl = arrays.get("speed_rl", none)
         # Conditional limits: {segment index: [record, ...]} (sparse).
         self.speed_conditions = arrays.get("speed_conditions", {})
-        # Banned turns (mcr._kept_turn_bans()): from/to segment, junction end
+        # Banned turns (mcr.build_tile_arrays_from_parcel()): from/to segment, junction end
         # (of 'to' for simple bans, of 'from' for multi), multi flag, and
         # the segment paths of the multi ones.
         empty = np.zeros(0, dtype=np.int64)
@@ -1811,6 +1831,16 @@ class _LazyRdNames:
         return self._body[off:off + rdn.RD_NAME_SIZE].split(b"\x00", 1)[0].decode("latin-1")
 
 
+class DiscUnreadableError(OSError):
+    """The image could not be opened as a disc at all (the unit's
+    Overlay_PO_NAV_ERROR_FAULTY_NAV_DVD "Navigation DVD not readable.")."""
+
+
+class WrongDiscError(ValueError):
+    """A readable disc without this map database's files (the unit's
+    Overlay_PO_NAV_ERROR_WRONG_DVD "Please insert navigation DVD.")."""
+
+
 class MapData:
     """GUI-free core: resolves the MAP_COMPRESSED tile layers' byte
     extents directly inside the source ISO (NO extraction -- see load()'s
@@ -1853,6 +1883,7 @@ class MapData:
         self._si_arrays = None      # si_arrays() cache: (si_records, rank, divided, paved)
 
         self.layer_paths = {}       # {layer: rns510_iso.IsoFileRef into the ISO -- no extraction, see load()}
+        self._layer_maps = {}       # {layer: native_core.MappedBytes of its file} (decode_tile())
         self.directories = {}       # {layer: mcr.read_directory() result}
         # {layer: (tile_ids_np, lon_min_np, lon_max_np, lat_min_np, lat_max_np)}: every
         # tile's box from the layer's own k-d tree (mcr.kd_tile_boxes()), built
@@ -1895,6 +1926,15 @@ class MapData:
         self.sirius_icons = None    # poi_db_reader.load_poi_icons() result -- also works UNCHANGED
                                      # against SIRIUS.DB3 (real 34x39 PNGs, same Image_BaseAttributes/
                                      # ImageBlob_BaseAttributes/Image_ImageBlob_Relation chain as POI.DB3)
+
+        # Personal POIs (Setup Navigation "My points of interest"): the POI
+        # database imported from the SD card (poi_db_reader.
+        # personal_poi_databases()), same schema as POI.DB3; loaded by
+        # load_personal_pois() from App.personal_poi_installed().
+        self.ppoi_path = None
+        self.ppoi_ready = False
+        self.ppoi_cache = None
+        self.ppoi_icons = None
 
         self.search_project = None  # core.MapProject, for road name search
         self.rd_cache = None        # road_naming.RdCache
@@ -2134,13 +2174,22 @@ class MapData:
         IsoFileRef at all (see get_file_extent()); every layer here is."""
         if progress:
             progress("Opening ISO...")
-        iso = riso.open_tolerant(self.iso_path)
+        try:
+            iso = riso.open_tolerant(self.iso_path)
+        except Exception as e:
+            raise DiscUnreadableError("%s: not readable as a disc (%s: %s)" % (
+                self.iso_path, type(e).__name__, e)) from e
         try:
             for layer in FAST_LAYERS:
                 iso_layer_path = LAYER_ISO_PATHS[layer]
                 if progress:
                     progress("Locating %s in the ISO..." % iso_layer_path)
-                self.layer_paths[layer] = riso.open_file_ref(iso, iso_layer_path, self.iso_path)
+                try:
+                    self.layer_paths[layer] = riso.open_file_ref(iso, iso_layer_path, self.iso_path)
+                except Exception as e:
+                    raise WrongDiscError("%s: no navigation map database (%s missing)" % (
+                        self.iso_path, iso_layer_path)) from e
+                self._layer_maps.pop(layer, None)
 
             if progress:
                 progress("Locating %s in the ISO..." % CTY_ISO_PATH)
@@ -2216,6 +2265,7 @@ class MapData:
                 if progress:
                     progress("Locating %s (street-level detail) in the ISO..." % iso_layer_path)
                 self.layer_paths[layer] = riso.open_file_ref(iso, iso_layer_path, self.iso_path)
+                self._layer_maps.pop(layer, None)
             finally:
                 iso.close()
             if progress:
@@ -2367,6 +2417,35 @@ class MapData:
                 "category_name": meta["category_name"] if meta else None,
                 "source": "sirius",
             })
+        return out
+
+    def load_personal_pois(self, path):
+        """Load the installed personal POI database `path` (None: none
+        installed) into ppoi_cache / ppoi_icons."""
+        self.ppoi_ready = False
+        self.ppoi_cache = self.ppoi_icons = None
+        self.ppoi_path = path
+        if path:
+            self.ppoi_cache, self.ppoi_icons = poidb.load_poi_cache_and_icons(path)
+            self.ppoi_ready = True
+        return self.ppoi_ready
+
+    def personal_pois_for_bbox(self, lon_min, lon_max, lat_min, lat_max, max_span_m):
+        """pois_for_bbox() over the personal POIs (each with "source":
+        "personal"); a partition without a MapZoomLevel shows at every zoom."""
+        if not self.ppoi_ready or self.ppoi_cache is None:
+            return []
+        c = self.ppoi_cache
+        z = c["zoom_level_m"]
+        idxs = np.nonzero((c["lon"] >= lon_min) & (c["lon"] <= lon_max) & (c["lat"] >= lat_min) &
+                          (c["lat"] <= lat_max) & ((z >= max_span_m) | (z <= 0)))[0]
+        out = []
+        for i in idxs.tolist():
+            pid = int(c["partition_id"][i])
+            meta = c["partitions"].get(pid)
+            out.append({"poi_id": int(c["poi_id"][i]), "lon": float(c["lon"][i]), "lat": float(c["lat"][i]),
+                        "name": c["name"][i], "partition_id": pid,
+                        "category_name": meta["category_name"] if meta else None, "source": "personal"})
         return out
 
     # --------------------------------------------------------------- search
@@ -2768,9 +2847,11 @@ class MapData:
 
         Details: wiki Map Viewer Tool."""
         offset, declen, complen = self.directories[layer]["entries"][tile_id]
-        with mcr._open(self.layer_paths[layer]) as f:
-            f.seek(offset)
-            raw = zlib.decompress(f.read(complen))
+        # the layer file mapped once (not opened per tile); file-backed pages
+        mm = self._layer_maps.get(layer)
+        if mm is None:
+            mm = self._layer_maps[layer] = native_core.MappedBytes(self.layer_paths[layer])
+        raw = zlib.decompress(mm[offset:offset + complen])
 
         # Stored as arrays (TileSegments), not one dict per segment: at a
         # wide view an area load pools hundreds of thousands of segments,
@@ -3753,9 +3834,11 @@ class MapData:
     def load_house_numbers(self, progress=None):
         """House-number ranges per eeu.rd record from eeuz.prd (phRoad
         minNumber / maxNumber; research/prd_reader.py): sorted unique road
-        ids with their (min, max). The 572 MB file is decompressed on
-        several threads and walked piece by piece in the native core (never
-        all of it in memory); loaded on first use. Idempotent."""
+        ids with their (min, max). One native pass over the memory-mapped
+        compressed file: pieces of the 572 MB are inflated on threads while
+        the previous piece's records are walked (never all of it in
+        memory). The file is not in road-id order, so a road's entries can
+        be anywhere: every block has to be read. Idempotent."""
         if self.house_numbers_ready:
             return
         if progress:
@@ -3767,16 +3850,13 @@ class MapData:
             iso.close()
         if progress:
             progress("Reading house numbers (eeuz.prd)...")
-        # decompressed and walked piece by piece (native core): never the
-        # whole 572 MB in memory
-        stream = native_core.PrdStream()
-        for piece in fcr.iter_decompressed(fcr.open_flat(ref)):
-            stream.feed(piece)
-        ids, lo, hi = stream.finish()
-        # a road's entries (name variants) all carry the same range
-        ids, first = np.unique(ids, return_index=True)
-        lo, hi = lo[first], hi[first]
-        self.hn_ids, self.hn_lo, self.hn_hi = ids, lo, hi
+        # a road's entries (name variants) all carry the same range: the
+        # first one per road is kept
+        doc = fcr.open_flat(ref)
+        offsets = np.asarray(doc.offsets, np.uint32)
+        self.hn_ids, self.hn_lo, self.hn_hi = native_core.prd_ranges(
+            doc.data, offsets, len(offsets) - 1, doc.block_size, doc.total_size)
+        del doc
         self.house_numbers_ready = True
 
     def house_number_ranges(self, country_name, city_name, street_name):
@@ -3869,8 +3949,10 @@ class MapData:
         }
 
     def close(self):
+        """Release the disc's files (also when called again)."""
         if self.search_project is not None:
             self.search_project.close()
+            self.search_project = None
         if self._owns_workdir:
             shutil.rmtree(self.workdir, ignore_errors=True)
 
@@ -4453,6 +4535,17 @@ def gl_texture_from_rgba_image(img):
 class App:
     def __init__(self, root):
         self.root = root
+        # the bezel photo is decoded on a thread while the window is built
+        # (_update_bezel_photo() shows it once it is there)
+        self._bezel_photo_raw = self._bezel_photo_error = None
+
+        def load_bezel():
+            try:
+                self._bezel_photo_raw = Image.open(BEZEL_PHOTO_PATH).convert("RGB")
+            except Exception as e:
+                self._bezel_photo_error = e
+        self._bezel_loader = threading.Thread(target=load_bezel, name="bezel-photo", daemon=True)
+        self._bezel_loader.start()
         self.root.title(APP_TITLE)
         self.root.geometry("1150x760")
         self._is_fullscreen = False
@@ -4508,6 +4601,10 @@ class App:
         # unique ACROSS the 2 data sources, only within each.
         self._poi_icon_tex_cache = {}
         self._sirius_poi_icon_tex_cache = {}
+        # The personal POI database's icons (PIL, GL), emptied when another
+        # database is installed (App.personal_poi_reload()).
+        self._ppoi_icon_images = {}
+        self._ppoi_icon_tex_cache = {}
         # POIs the LAST _redraw() actually drew, after decluttering (README
         # §10 "v21 -> v22") -- what click-to-identify searches, so a click
         # can only ever hit something the user could actually see. Kept
@@ -4697,6 +4794,9 @@ class App:
         # "Load last ISO" button (see _build_widgets()) is enabled and what
         # path it loads.
         self.last_iso_path = _load_last_iso_path()
+        # True while the map disc loads (_open_iso_path); its waits and
+        # results show the firmware's disc pop-ups (hmi_disc_message()).
+        self._disc_loading = False
 
         # On-screen menus (rns510_hmi): destination, home, destination
         # lists and Setup values, plus the open menu widgets.
@@ -5042,7 +5142,6 @@ class App:
 
         self.bezel_photo_label = tk.Label(bezel_frame, bd=0, highlightthickness=0, cursor="arrow")
         self.bezel_photo_label.place(relx=0, rely=0, relwidth=1, relheight=1)
-        self._bezel_photo_raw = Image.open(BEZEL_PHOTO_PATH).convert("RGB")
         self._bezel_photo_tk = None  # keeps a live ref -- see _update_bezel_photo()
         bezel_frame.bind("<Configure>", lambda e: self._update_bezel_photo())
         # Every physical button/knob the photo shows -- a (box, label,
@@ -5102,6 +5201,7 @@ class App:
         kmid = (kx0 + kx1) // 2
         _add_hotspot((kx0, ky0, kmid, ky1), "ZOOM OUT", lambda: self.on_knob_zoom(-1))
         _add_hotspot((kmid, ky0, kx1, ky1), "ZOOM IN", lambda: self.on_knob_zoom(1))
+        _add_hotspot(BEZEL_EJECT_BOX, "EJECT", self.on_bezel_eject)
         for box in BEZEL_DECORATIVE_BOXES:
             _add_hotspot(box, "(decorative hardware button)", None)
 
@@ -5294,6 +5394,14 @@ class App:
         h = self.bezel_frame.winfo_height()
         if w <= 1 or h <= 1:
             return
+        if self._bezel_photo_raw is None:
+            if self._bezel_photo_error is not None:
+                raise self._bezel_photo_error
+            if self._bezel_loader.is_alive():
+                self.root.after(10, self._update_bezel_photo)
+                return
+            if self._bezel_photo_error is not None:
+                raise self._bezel_photo_error
         resized = self._bezel_photo_raw.resize((w, h), Image.LANCZOS)
         self._bezel_photo_tk = ImageTk.PhotoImage(resized)
         self.bezel_photo_label.configure(image=self._bezel_photo_tk)
@@ -5421,9 +5529,11 @@ class App:
 
     def on_bezel_map(self):
         """"MAP" key: back to the map (closing any menu); on the map itself
-        it shows or hides the map control bar (ControlBar_Map)."""
-        if self.data is None or self.center_lon is None:
-            self._set_status("MAP: nothing loaded yet -- search a place or enter lat/lon first.")
+        it shows or hides the map control bar (ControlBar_Map). No disc, or
+        the disc still loading: the firmware's pop-up for it (hmi_disc_message())."""
+        if self.data is None or self._disc_loading or self.center_lon is None:
+            if not ((self.data is None or self._disc_loading) and self.hmi_disc_message("MAP")):
+                self._set_status("MAP: nothing loaded yet -- search a place or enter lat/lon first.")
             return
         if self._firmware_missing("MAP"):
             return
@@ -5453,9 +5563,11 @@ class App:
     def on_bezel_nav(self):
         """"NAV" key: the navigation main menu (Menu_NAV_MAIN). The country
         list and street-name index for address entry load in the background
-        the first time."""
-        if self.data is None:
-            self._set_status("NAV: open a map ISO first (File > Open Map ISO...).")
+        the first time. No disc, or the disc still loading: the firmware's
+        pop-up for it (hmi_disc_message())."""
+        if self.data is None or self._disc_loading:
+            if not self.hmi_disc_message("NAV"):
+                self._set_status("NAV: open a map ISO first (File > Open Map ISO...).")
             return
         if self._area_loading or self.busy or self._firmware_missing("NAV"):
             return
@@ -5559,6 +5671,8 @@ class App:
             self._hmi_destroy(w)
         self.hmi_widgets = []
         self._hmi_hidden = []
+        if fwm.available(self):
+            fwm.clear_lane_plate(self)      # the map bar showing it is gone
 
     def hmi_hide_screens_temporarily(self):
         self._hmi_hidden = [w for w in self.hmi_widgets if w.winfo_exists() and w.winfo_ismapped()]
@@ -5626,6 +5740,8 @@ class App:
         / "Entry Point") takes the name of the POI it belongs to
         (Poi_Relation) and "<point label>: <that POI's category>"."""
         c = self.data.poi_cache if self.data is not None else None
+        if poi.get("source"):          # Sirius / personal POIs: their own partitions
+            return poi
         meta = (c or {}).get("partitions", {}).get(poi.get("partition_id")) or {}
         if poi.get("name") or meta.get("category_name") or not c or "poi_id" not in poi:
             return poi
@@ -5653,12 +5769,22 @@ class App:
             d2 = (x - cx) ** 2 + (y - up * k - cy) ** 2
             return d2 if d2 <= (r * k) ** 2 else None
 
-        def add(kind, e, up, r, category=""):
+        def add(kind, e, up, r, category="", extra=None):
             d2 = near(e["lon"], e["lat"], up, r)
             if d2 is not None:
-                found.append((d2, kind, {"type": kind, "name": e.get("name") or category or "POI",
-                                         "lon": e["lon"], "lat": e["lat"], "category": category}))
-        order = {"tmc": 0, "dest": 0, "fav": 1, "poi": 2}
+                o = {"type": kind, "name": e.get("name") or category or "POI",
+                     "lon": e["lon"], "lat": e["lat"], "category": category}
+                o.update(extra or {})
+                found.append((d2, kind, o))
+        order = {"tmc": 0, "block": 0, "dest": 0, "fav": 1, "poi": 2}
+        # user-defined congestions (ClickedObjectType 1/3 without a TMC
+        # message): temporary blocks and permanent exclusions, at their middle
+        for b, perm in [(b, False) for b in self.blocks] + [(b, True) for b in self.hmi.permanent_blocks]:
+            pts = b.get("points") or []
+            if pts:
+                q = pts[len(pts) // 2]
+                add("block", {"name": b.get("name") or "—", "lon": q[0], "lat": q[1]}, 0, 20,
+                    extra={"perm": perm, "ref": b, "length": b.get("length")})
         if self.show_traffic_var.get():
             for ev in self.traffic_events:
                 add("tmc", {"name": "%s (%s %d)" % (ev["text"], ev["code"], ev["number"]),
@@ -5671,11 +5797,12 @@ class App:
             for e in self.hmi.memory + ([self.hmi.home] if self.hmi.home else []):
                 add("fav", e, 15, 20)
         if self.show_pois_var.get():
-            icons = self.data.poi_icons if self.data is not None else {}
+            d = self.data
+            sets = {None: d.poi_icons, "sirius": d.sirius_icons, "personal": d.ppoi_icons} if d is not None else {}
             for poi in self._rendered_pois:
                 # Hit circle on the icon's middle, (hotspot_y - h/2) pixels
                 # above the POI point (pins stand on it, rings sit on it).
-                e = icons.get(poi.get("partition_id")) or {}
+                e = (sets.get(poi.get("source")) or {}).get(poi.get("partition_id")) or {}
                 up = e["hotspot_y"] - e["h"] / 2.0 if e else 0.0
                 shown = self._poi_display(poi)
                 add("poi", shown, up, POI_PICK_RADIUS_PX + 4, shown.get("category_name") or "")
@@ -5704,23 +5831,23 @@ class App:
         span_m = ZOOM_LEVELS_M[nearest_zoom_level_index(self.scale, w, h)] if self.center_lon is not None else None
         self._jump_to(lon, lat, zoom_span_m=span_m)
 
-    def hmi_go_to_destination(self, entry, ask=True):
+    def hmi_go_to_destination(self, entry, ask=True, memory=False):
         """Destination handler: make `entry` the destination (added to Last
-        destinations), close the menus and show it on the map. The viewer
-        has no route calculation, so guidance is the flag on the map. With a
+        destinations), close the menus and show it on the map. With a
         destination already set, the firmware menus first ask "New
-        destination" or "Stopover" (Menu_NAV_DEST_REQUEST_NEW_OR_INTDEST_DECIDE)."""
+        destination" (fwm.new_destination) or "Stopover" (fwm.
+        request_stopover: its type, its place in the tour). `memory`: the
+        entry comes from a list (destination memory, last / favourite
+        destinations, SD)."""
         cur = self.hmi.destination
         if getattr(self, "_next_dest_stopover", False):
             # "Enter stopover destination" (map bar push-up): this one is a stopover.
             self._next_dest_stopover = False
             if cur:
-                return self.hmi_add_stopover(entry)
+                return fwm.request_stopover(self, entry, memory)
         if ask and cur and (cur["lon"], cur["lat"]) != (entry["lon"], entry["lat"]):
-            def stopover():
-                self.hmi_add_stopover(entry)
-            fwm.pushup(self, [(hmi.T(734), lambda: self.hmi_go_to_destination(entry, ask=False), True),
-                              (hmi.T(733), stopover, len(self.hmi.stopovers) < hmi.STOPOVER_LIMIT)])
+            fwm.pushup(self, [(hmi.T(734), lambda: fwm.new_destination(self, entry, memory), True),
+                              (hmi.T(733), lambda: fwm.request_stopover(self, entry, memory), True)])
             return
         self.hmi.stopovers = []
         self.hmi_poi_pins = []
@@ -5730,6 +5857,8 @@ class App:
         self.hmi_show_on_map(entry["lon"], entry["lat"])
         self._set_status("NAV: destination %s." % entry["name"])
         self.hmi_route_changed(offer_alternatives=True)
+        if self.hmi.settings.get("demo_mode"):
+            fwm.calc_route_demo(self)          # Demo mode or Normal mode
 
     def hmi_open_address_entry(self, on_done=None):
         if not self.data.address_data_ready:
@@ -5848,6 +5977,8 @@ class App:
         self.hmi_car_centre()
         self._set_status("NAV: guidance to %s." % self.hmi.destination["name"])
         self.hmi_route_changed(offer_alternatives=True)
+        if self.hmi.settings.get("demo_mode"):
+            fwm.calc_route_demo(self)          # Demo mode or Normal mode
 
     def hmi_stop_guidance(self):
         """NAV "Stop": guidance ends; the destination stays for a restart."""
@@ -5915,6 +6046,12 @@ class App:
             self._sim_after_move(now)
             self._sim_job = self.root.after(SIM_TICK_MS, self._sim_tick)
             return
+        if self.wp_demo_active() and not keys:
+            self._wp_demo_step(dt)
+            self._sim_frame()
+            self._sim_after_move(now)
+            self._sim_job = self.root.after(SIM_TICK_MS, self._sim_tick)
+            return
         if "Up" in keys:
             v += (SIM_ACCEL if v >= 0 else SIM_BRAKE) * dt
         elif "Down" in keys:
@@ -5947,9 +6084,10 @@ class App:
             self._sim_pos = None
 
     def demo_active(self):
-        """Demo mode drives: Setup's "Demo mode", guidance with a route."""
-        return bool(self.hmi.settings.get("demo_mode") and self.hmi.guidance and self.route is not None
-                    and self.center_lon is not None)
+        """Demo mode drives: Setup's "Demo mode", guidance with a route,
+        "Demo mode" chosen when guidance started (Menu_NAV_CALC_ROUTE_DEMO)."""
+        return bool(self.hmi.settings.get("demo_mode") and not getattr(self, "demo_normal", False)
+                    and self.hmi.guidance and self.route is not None and self.center_lon is not None)
 
     def _demo_step(self, dt):
         """Demo mode: move the car `dt` seconds along the route, easing its
@@ -5987,7 +6125,7 @@ class App:
     def wp_add_point(self, name=None):
         """Save current position as waypoint (while recording), `name`d if
         given."""
-        if self.wp_recording is None:
+        if self.wp_recording is None or not fwm.wp_memory_check(self, manual=True):
             return
         lon, lat = self.car_position()
         q = {"lon": round(lon, 6), "lat": round(lat, 6)}
@@ -6014,19 +6152,48 @@ class App:
             return
         lon, lat = self.car_position()
         last = rec["points"][-1]
-        if rroute.dist_m(lon, lat, last["lon"], last["lat"]) >= WP_AUTO_M:
+        if rroute.dist_m(lon, lat, last["lon"], last["lat"]) >= WP_AUTO_M and not rec.get("full") \
+                and fwm.wp_memory_check(self):
             rec["points"].append({"lon": round(lon, 6), "lat": round(lat, 6)})
 
-    def wp_start_guidance(self, tour, start=0, step=1):
+    def wp_start_guidance(self, tour, start=0, step=1, demo=False):
         """Guide through `tour`'s waypoints from index `start`, forwards
-        (step 1) or turned around (step -1)."""
+        (step 1) or turned around (step -1); `demo` (Menu_NAV_WP_START_TOUR_
+        DEMO "Demo mode"): the car drives from waypoint to waypoint."""
         self.wp_tour = tour
         self.wp_target = max(0, min(len(tour["points"]) - 1, start))
         self.wp_step = step
         self.wp_guiding = True
+        self.wp_demo = bool(demo)
         self.hmi_close_all()
         self.hmi_car_centre()
         self._set_status("NAV: waypoint tour %s." % tour["name"])
+        if self.wp_demo and self.center_lon is not None:
+            self._sim_pos = list(self.car_position())
+            self._follow_car = True
+            if self._sim_job is None:
+                self._sim_last = time.time()
+                self._sim_job = self.root.after(SIM_TICK_MS, self._sim_tick)
+
+    def wp_demo_active(self):
+        return bool(getattr(self, "wp_demo", False) and self.wp_guiding and self.wp_tour is not None
+                    and self.center_lon is not None)
+
+    def _wp_demo_step(self, dt):
+        """Waypoint demo: head straight for the next waypoint at
+        WP_DEMO_KMH (off-road, as waypoint guidance shows it)."""
+        tgt = self.wp_tour["points"][self.wp_target]
+        lon, lat = self._sim_pos
+        k = math.cos(math.radians(lat))
+        dx, dy = (tgt["lon"] - lon) * k, tgt["lat"] - lat
+        dist = math.hypot(dx, dy) * 111320.0
+        v = self.car_speed
+        v += max(-SIM_BRAKE * dt, min(SIM_ACCEL * dt, WP_DEMO_KMH - v))
+        self.car_speed = max(0.0, v)
+        if dist > 0.1:
+            self.car_heading = math.degrees(math.atan2(dx, dy)) % 360.0
+            f = min(1.0, self.car_speed / 3.6 * dt / dist)
+            self._sim_pos = [lon + (tgt["lon"] - lon) * f, lat + (tgt["lat"] - lat) * f]
 
     def wp_stop_guidance(self):
         self.wp_guiding = False
@@ -6157,11 +6324,26 @@ class App:
         """A small map for the split screen (`kind` "position": around the
         car, north up; "overview": the whole route) as a PIL RGBA image:
         roads of the decoded tiles in the palette's colours, the route and
-        the car. None before a map is open."""
+        the car. None before a map is open. The same inputs give the same
+        image object again (kept until they change)."""
         if self.data is None or self.center_lon is None:
             return None
         car = self.car_position()
-        pts = self.route.np_pts if getattr(self, "route", None) is not None else None
+        route = getattr(self, "route", None)
+        heading = getattr(self, "car_heading", 0.0) or 0.0
+        topo = bool(self.hmi.settings.get("split_map_topo"))    # Menu_MAP_OVERALLMAP_OPT "Topographic"
+        # the memo holds data and route, so their ids stay theirs while it does
+        key = (kind, w, h, view, id(self.data), tuple(self.data.available_layers()), car, heading, id(route),
+               topo)
+        memo = getattr(self, "_split_map_memo", None)
+        if memo is not None and memo[0] == key:
+            return memo[1]
+        img = self._split_map_draw(kind, w, h, view, car, route, heading, topo)
+        self._split_map_memo = (key, img, self.data, route)
+        return img
+
+    def _split_map_draw(self, kind, w, h, view, car, route, heading, topo=False):
+        pts = route.np_pts if route is not None else None
         if kind == "overview" and pts is not None and len(pts):
             lon0, lat0 = pts[:, 0].min(), pts[:, 1].min()
             lon1, lat1 = pts[:, 0].max(), pts[:, 1].max()
@@ -6184,28 +6366,42 @@ class App:
             feats = []
         img = Image.new("RGBA", (w, h), BG_COLOR)
         d = ImageDraw.Draw(img)
+        if topo:
+            self._split_map_topo(d, w, h, clon, clat, dlon, dlat)
+        # The roads, one line per segment (an outline under it first): each
+        # tile's points placed at once, segments wholly outside skipped, then
+        # the same draw_lines call ImageDraw.line makes, with the inks looked
+        # up once.
+        fill = d._getink(ROAD_COLOR_MAJOR)[0]
+        outline = d._getink(ROAD_OUTLINE_MAJOR)[0] if ROAD_OUTLINE_MAJOR else None
+        draw_lines = d.draw.draw_lines
+        for t in _tiles_of(feats) or ():
+            st = np.asarray(t.starts, np.int64)
+            lens = np.diff(st)
+            nonempty = np.flatnonzero(lens > 0)
+            if not len(nonempty):
+                continue
+            xy = t.xy
+            sxy = np.empty((len(xy), 2), np.float64)
+            sxy[:, 0] = (xy[:, 0] - (clon - dlon)) / (2 * dlon) * w
+            sxy[:, 1] = (clat + dlat - xy[:, 1]) / (2 * dlat) * h
+            at = st[nonempty]
+            xmax, xmin = np.maximum.reduceat(sxy[:, 0], at), np.minimum.reduceat(sxy[:, 0], at)
+            ymax, ymin = np.maximum.reduceat(sxy[:, 1], at), np.minimum.reduceat(sxy[:, 1], at)
+            keep = (lens[nonempty] >= 2) & ~((xmax < 0) | (xmin > w) | (ymax < 0) | (ymin > h))
+            flat = sxy.ravel()
+            for i in nonempty[keep].tolist():
+                line = flat[2 * st[i]:2 * st[i + 1]].tolist()
+                if outline is not None:
+                    draw_lines(line, outline, 3)
+                draw_lines(line, fill, 1)
 
         def px(lon, lat):
             return ((lon - (clon - dlon)) / (2 * dlon) * w, (clat + dlat - lat) / (2 * dlat) * h)
-        for feat in feats:
-            try:
-                xy = _feat_xy(feat)
-            except Exception:
-                continue
-            if len(xy) < 2:
-                continue
-            sx = (xy[:, 0] - (clon - dlon)) / (2 * dlon) * w
-            sy = (clat + dlat - xy[:, 1]) / (2 * dlat) * h
-            if sx.max() < 0 or sx.min() > w or sy.max() < 0 or sy.min() > h:
-                continue
-            line = list(zip(sx.tolist(), sy.tolist()))
-            if ROAD_OUTLINE_MAJOR:
-                d.line(line, fill=ROAD_OUTLINE_MAJOR, width=3)
-            d.line(line, fill=ROAD_COLOR_MAJOR, width=1)
         if pts is not None and len(pts) > 1:
             d.line([px(lo, la) for lo, la in pts[:, :2].tolist()], fill=ROUTE_COLOR, width=4)
         x, y = px(*car)
-        hd = math.radians(getattr(self, "car_heading", 0.0) or 0.0)
+        hd = math.radians(heading)
         tip = (x + 9 * math.sin(hd), y - 9 * math.cos(hd))
         left = (x + 6 * math.sin(hd - 2.5), y - 6 * math.cos(hd - 2.5))
         right = (x + 6 * math.sin(hd + 2.5), y - 6 * math.cos(hd + 2.5))
@@ -6216,6 +6412,41 @@ class App:
             img = img.transform((w, h), Image.QUAD, (-m, 0, 0, h, w, h, w + m, 0), Image.BILINEAR,
                                 fillcolor=BG_COLOR)
         return img
+
+    def _split_map_topo(self, d, w, h, clon, clat, dlon, dlat):
+        """The split map's Topographic option: the eeuz.fea land and water
+        areas and lines (the main map's "Land & water" fills) under the
+        roads."""
+        try:
+            feats = self.data.fea_features(clon - dlon, clat - dlat, clon + dlon, clat + dlat)
+        except Exception:
+            feats = []
+        polys, lines = [], []
+        for f in feats:
+            if f.type in AREA_SKIP or len(f.lon) < 2:
+                continue
+            if f.category == fear.CAT_POLY:
+                polys.append(((f.style >= AREA_ON_ISLAND_STYLE, AREA_ORDER.get(f.type, AREA_OTHER_ORDER)), f))
+            elif f.category == fear.CAT_LINE and f.type in AREA_LINES:
+                lines.append(f)
+        polys.sort(key=lambda p: p[0])
+
+        def place(f):
+            xs = (np.asarray(f.lon) - (clon - dlon)) / (2 * dlon) * w
+            ys = (clat + dlat - np.asarray(f.lat)) / (2 * dlat) * h
+            return xs.tolist(), ys.tolist()
+        for _, f in polys:
+            xl, yl = place(f)
+            fill = AREA_FILLS.get(f.type, AREA_OTHER_FILL)
+            for a, b in f.parts:
+                if b - a >= 3:
+                    d.polygon(list(zip(xl[a:b], yl[a:b])), fill=fill)
+        for f in lines:
+            xl, yl = place(f)
+            color, width = AREA_LINES[f.type]
+            for a, b in f.parts:
+                if b - a >= 2:
+                    d.line(list(zip(xl[a:b], yl[a:b])), fill=color, width=width)
 
     def route_along(self):
         return self._route_along
@@ -6259,8 +6490,8 @@ class App:
         if self.hmi.settings.get("avoid_excluded", True):   # Route options "Excluded rds."
             avoid += [{"keys": set(map(tuple, b["keys"])), "points": [tuple(q) for q in b["points"]]}
                       for b in self.hmi.permanent_blocks]
-        if self.hmi.settings.get("dynamic_route") == "Automatic":
-            avoid += self.traffic_events        # dynamic route: around the traffic
+        if self.hmi.settings.get("dynamic_route") == "Automatic" or getattr(self, "_traffic_bypass", False):
+            avoid += self.traffic_events        # dynamic route (or the bypass taken): around the traffic
         router.set_blocks(set().union(*(b["keys"] for b in avoid)) if avoid else set(),
                           [p for b in avoid for p in b["points"]])
         router.set_avoid_areas(self.hmi.avoided_areas)     # not in the firmware's menus
@@ -6289,13 +6520,14 @@ class App:
                 self._route_along = self.route.locate(lon, lat, 0.0, window_m=1e9)[0]
                 if self.center_lon is not None:
                     self._redraw()
-                fwm.alternative_routes(self)
+                fwm.calc_route_show(self)
                 return
             if alternatives:
                 result = None
             if error is not None or result is None:
                 if not reroute:
                     self.route = None
+                    fwm.route_calc_error(self)      # SystemEvent_NAV_CALC_ERROR
                 self._set_status("NAV: no route found%s." % (" (%s)" % error if error else ""))
             else:
                 self.route = result
@@ -6340,6 +6572,7 @@ class App:
             self.hmi_make_traffic()
         else:
             self.traffic_events = []
+            self._traffic_bypass = False
             self.hmi_route_changed()
             if self.center_lon is not None:
                 self._redraw()
@@ -6415,11 +6648,53 @@ class App:
             self._traffic_busy = False
             self.traffic_events = events or []
             self._set_status("Traffic: %d message(s)." % len(self.traffic_events))
+            if not self.traffic_events:
+                fwm.tmc_station_notfound(self)     # no TMC location to report on
             if self.hmi.settings.get("dynamic_route") == "Automatic" and self.traffic_events:
                 self.hmi_route_changed(reroute=True)
+            elif self.hmi.settings.get("dynamic_route") == "Manual" and any(e["on_route"] for e in self.traffic_events):
+                self.hmi_offer_traffic_bypass()
             if self.center_lon is not None:
                 self._redraw()
         BackgroundTask(self.root, work, lambda m: None, done).start()
+
+    def hmi_offer_traffic_bypass(self):
+        """Dynamic route "Manual": a route around the traffic on the route is
+        calculated, then Overlay_PO_NAV_TEMP_NEW_ROUTE_SUGGESTED offers it
+        (its length and time) or the current route; Bypass takes it and later
+        routes keep avoiding the traffic."""
+        router = self._get_router()
+        if router is None or self.route is None or not (self.hmi.guidance and self.hmi.destination) \
+                or self._route_busy:
+            return
+        pts = ([self.car_position()] + [(e["lon"], e["lat"]) for e in self.hmi.stopovers]
+               + [(self.hmi.destination["lon"], self.hmi.destination["lat"])])
+        opts = self.route_options()
+        avoid = list(self.blocks) + list(self.traffic_events)
+        saved = (router.blocked_keys, router.blocked_pts)
+        events = list(self.traffic_events)
+
+        def work(progress):
+            router.set_blocks(set().union(*(b["keys"] for b in avoid)), [p for b in avoid for p in b["points"]])
+            try:
+                return router.route(pts, opts)
+            finally:
+                router.blocked_keys, router.blocked_pts = saved
+
+        def done(alt, error):
+            if error is not None or alt is None or self.traffic_events != events:
+                return
+            fwm.new_route_suggested(self, alt)
+        BackgroundTask(self.root, work, lambda m: None, done).start()
+
+    def hmi_take_traffic_bypass(self, alt):
+        """The suggested route around the traffic is taken."""
+        self._traffic_bypass = True
+        self.route = alt
+        lon, lat = self.car_position()
+        self._route_along = alt.locate(lon, lat, 0.0, window_m=1e9)[0]
+        if self.center_lon is not None:
+            self._redraw()
 
     def traffic_icon_name(self, event):
         """The firmware's map icon for an event: TrafficInfo maps its
@@ -6862,7 +7137,8 @@ class App:
     def hmi_apply_day_night(self):
         """Day / Night palette; Automatic follows sunrise / sunset at the car."""
         lon, lat = (self.car_position() if getattr(self, "center_lon", None) is not None else (None, None))
-        name = hmi.day_night_palette(self.hmi.settings.get("day_night", "Day"), lon=lon, lat=lat)
+        name = hmi.day_night_palette(self.hmi.settings.get("day_night", "Day"),
+                                     now=hmi.unit_localtime(self.hmi.settings), lon=lon, lat=lat)
         if name in PALETTE_NAMES and name != self.palette_var.get():
             self.palette_var.set(name)
             self._on_palette_changed()
@@ -6996,8 +7272,19 @@ class App:
                          "(or type/paste a path directly) to set one, then press power again.")
             return
         if not os.path.isfile(path):
-            messagebox.showerror("Power", "ISO not found:\n%s" % path)
+            # no disc in the drive: the unit asks for one
+            self._set_status("Power: ISO not found: %s" % path)
+            self._when_firmware(lambda: fwm.disc_insert_popup(self, path == self.last_iso_path))
             return
+        if (self.data is not None and os.path.abspath(path) != os.path.abspath(self.data.iso_path)
+                and ((self.hmi.guidance and self.hmi.destination) or fwm.destination_entry_open(self))):
+            # another disc while guiding / entering a destination
+            fwm.database_diff(self, lambda: self._power_load(path))
+            return
+        self._power_load(path)
+
+    def _power_load(self, path):
+        """The boot screen, then the disc at `path` loads (_open_iso_path)."""
         try:
             boot_img = Image.open(BOOT_SCREEN_PATH)
             boot_img.load()
@@ -7052,10 +7339,13 @@ class App:
         screen up in the first place; this method doesn't know about it
         (MapGLFrame.set_render_data() dismisses it automatically the
         moment this chain's first real _redraw() happens, see that
-        method's own comment)."""
+        method's own comment). A disc that cannot be used shows the
+        firmware's pop-up for it (fwm.disc_error_popup()); the waits shown
+        meanwhile (Overlay_PO_WAITING_MAPNAV ...) close when it is done."""
         if self.data is not None:
-            self.data.close()
+            self.hmi_release_disc()
         self.data = MapData(path)
+        self._disc_loading = True
         self._begin_busy("Loading %s ..." % path)
 
         def do_load(progress):
@@ -7064,10 +7354,13 @@ class App:
 
         def done(result, error):
             self._end_busy()
+            self._disc_loading = False
+            shown = fwm.close_disc_waits(self)
             if error:
-                messagebox.showerror("Open failed", str(error))
                 self._set_status("Failed to open ISO: %s" % error)
+                self.data.close()
                 self.data = None
+                self._when_firmware(lambda: fwm.disc_error_popup(self, error, shown))
                 return
             # Remember this ISO for next launch's "Load last ISO" (saved
             # only on a CONFIRMED-working open, never on the mere attempt
@@ -7093,10 +7386,85 @@ class App:
             # existing design (the user can already search/pan/zoom while
             # those finish), not something a first view needs to wait on.
             # The map comes up with the firmware menus, which may still be
-            # loading.
-            self._when_firmware(lambda: self._jump_to(SOFIA_LON, SOFIA_LAT))
+            # loading. After a new disc during guidance
+            # (Overlay_PO_WAITING_NAV_DATABASE_DIFF) the NAV main menu
+            # follows (its Rules: Show_NAV_MAIN).
+            def up():
+                self._jump_to(SOFIA_LON, SOFIA_LAT)
+                if "Overlay_PO_WAITING_NAV_DATABASE_DIFF" in shown:
+                    self.on_bezel_nav()
+            self._when_firmware(up)
 
         BackgroundTask(self.root, do_load, self._set_status, done).start()
+
+    # ------------------------------------------------------------ the disc
+
+    def hmi_route_calculating(self):
+        """A route (or its refinement on the detailed roads) is being
+        calculated from the disc."""
+        return bool(self._route_busy or getattr(self, "_route_refining", False))
+
+    def hmi_disc_validating(self):
+        """The disc is still being read in: its load, or the background reads
+        that follow it (detailed roads, POIs, address data) -- every running
+        background task but the route calculation's."""
+        routes = int(bool(self._route_busy)) + int(bool(getattr(self, "_route_refining", False)))
+        return self._disc_loading or BackgroundTask._running - routes > 0
+
+    def hmi_disc_idle(self):
+        """True when nothing reads the disc."""
+        return not self.hmi_disc_validating() and not self.hmi_route_calculating()
+
+    def hmi_release_disc(self):
+        """The map disc leaves the drive: every menu closes, guidance stops,
+        the map goes black (nothing to draw) until a disc is loaded again."""
+        self.hmi_close_all()
+        if self.hmi.guidance:
+            self.hmi.guidance = False
+            self.hmi.save()
+        if self.data is not None:
+            self.data.close()
+        self.data = None
+        self._router = None
+        self.route = None
+        self.route_alternatives = []
+        self.features = []
+        self.center_lon = self.center_lat = None
+        self._redraw()
+
+    def on_bezel_eject(self):
+        """The eject key: the map disc. The firmware's chain (Overlay_PO_NAV_
+        TEMP_DVD_EJECT1Rules ...): destination entry open -> _DVD_EJECT1, a
+        route being calculated -> _DVD_EJECT2, then guidance on ->
+        _NOGUIDANCE_WARNING ("will stop the route guidance") or off ->
+        _NODVD_WARNING; Eject -> _DVD_EJECT_WAIT until it is out. While the
+        disc is still being read: _DVD_EJECT_VALIDATION first."""
+        if self.data is None:
+            self._set_status("EJECT: no map disc loaded.")
+            return
+        if self._firmware_missing("EJECT"):
+            return
+        fwm.eject_disc(self)
+
+    def hmi_disc_message(self, key):
+        """NAV / MAP pressed with no disc, or with the disc still loading:
+        the firmware's pop-up (Overlay_PO_<NAV|MAP>_ERROR_NO_DATABASE,
+        Overlay_PO_WAITING_MAPNAV); False when the firmware menus are not
+        there to show it."""
+        if not fwm.available(self):
+            return False
+        fwm.disc_message(self, key)
+        return True
+
+    def hmi_settings_reset(self):
+        """After Setup System "Factory settings": the Setup menus close
+        (CloseMenuInNet MenuNet_SETUP) and the reset values are applied."""
+        self.hmi_close_all()
+        self.hmi_apply_day_night()
+        if not (self.hmi.guidance and self.hmi.destination):
+            self.route = None
+        self.hmi_map_option_changed()
+        fwm.refresh_all(self)
 
     def _when_firmware(self, fn):
         """Run `fn` once the firmware menus have loaded."""
@@ -7185,8 +7553,57 @@ class App:
             self.poi_status_var.set("%d real POIs ready." % n)
             self.root.after(4000, lambda: self.poi_status_var.set(""))
             self._redraw()
+            self.personal_poi_reload()
 
         BackgroundTask(self.root, do_load, lambda msg: self.poi_status_var.set(msg), done).start()
+
+    # ------------------------------------------------------- personal POIs
+
+    def personal_poi_folder(self):
+        """The viewer's hard-disk folder for the installed personal POI
+        database (the unit's /hdb3/edb/ppoi/), beside the viewer's config."""
+        return os.path.join(os.path.dirname(os.path.abspath(self.hmi.config_path)), "HDD", "edb", "ppoi")
+
+    def personal_poi_installed(self):
+        """Path of the installed personal POI database, or None."""
+        folder = self.personal_poi_folder()
+        try:
+            files = sorted(f for f in os.listdir(folder) if f.lower().endswith(poidb.PERSONAL_POI_EXTENSIONS))
+        except OSError:
+            return None
+        return os.path.join(folder, files[0]) if files else None
+
+    def personal_poi_reload(self):
+        """(Re)load the installed personal POI database into MapData and
+        redraw."""
+        if self.data is None:
+            return
+        self._ppoi_icon_images = {}
+        for tex in self._ppoi_icon_tex_cache.values():
+            try:
+                GL.glDeleteTextures([tex])
+            except Exception:
+                pass
+        self._ppoi_icon_tex_cache = {}
+        try:
+            self.data.load_personal_pois(self.personal_poi_installed())
+        except (OSError, RuntimeError) as e:
+            self.data.load_personal_pois(None)
+            self._set_status("Personal POIs unreadable: %s" % e)
+        if self.center_lon is not None:
+            self._redraw()
+
+    def _get_personal_poi_icon(self, partition_id):
+        """_get_poi_icon() over the personal POI database's icons."""
+        img = self._ppoi_icon_images.get(partition_id)
+        if img is not None:
+            return img
+        entry = (self.data.ppoi_icons or {}).get(partition_id) if self.data is not None else None
+        if entry is None:
+            return None
+        img = Image.open(io.BytesIO(entry["png_bytes"])).convert("RGBA")
+        self._ppoi_icon_images[partition_id] = img
+        return img
 
     def on_load_sirius(self):
         """File > Load Sirius POIs... -- lets the user pick a real
@@ -8364,9 +8781,9 @@ class App:
 
         if connected_roads_on and show_junctions and data is not None:
             nd = data.topo_caches.get(tile.layer, {}).get(tile.tile_id, {}).get("node_degree", {})
-            if nd:
-                nk = np.fromiter(nd.keys(), dtype=np.int64, count=len(nd))
-                nv = np.fromiter(nd.values(), dtype=np.int64, count=len(nd))
+            if len(nd):
+                # mcr._NodeMap: the node ids and degrees as arrays
+                nk, nv = nd.ids, nd.vals
                 order = np.argsort(nk)
                 nk, nv = nk[order], nv[order]
 
@@ -8886,6 +9303,37 @@ class App:
                         poi_label_candidates.append((poi["name"], px, py, SIRIUS_POI_LABEL_COLOR))
                     rendered_pois.append(poi)
 
+        # Personal POIs (the database imported from the SD card): drawn when
+        # the map's POI level holds them (Menu_MAP_SETUP_POI_SOURCE), with
+        # their own categories (fwm.poi_partition_filter(.., "personal")).
+        ppoi_icon_draws = []
+        ppoi_parts = fwm.poi_partition_filter(self, "personal")
+        if (self.show_pois_var.get() and self.data is not None and self.data.ppoi_ready
+                and ppoi_parts != set()):
+            vb = self._visible_bbox()
+            if vb is not None:
+                lon_min, lon_max, lat_min, lat_max = vb
+                occupied_cells = set()
+                poi_dot_key = _hex_to_rgb01(POI_DOT_COLOR) + (4.4,)
+                for poi in self.data.personal_pois_for_bbox(lon_min, lon_max, lat_min, lat_max,
+                                                            span_m_for_scale(self.scale, w, h)):
+                    if ppoi_parts is not None and poi["partition_id"] not in ppoi_parts:
+                        continue
+                    px, py = self._to_canvas_nopan(poi["lon"], poi["lat"])
+                    if not (-10 <= px <= w + 10 and -10 <= py <= h + 10):
+                        continue
+                    cell = self._poi_cell(poi["lon"], poi["lat"])
+                    if cell in occupied_cells:
+                        continue
+                    occupied_cells.add(cell)
+                    if self._get_personal_poi_icon(poi["partition_id"]) is not None:
+                        ppoi_icon_draws.append((poi["partition_id"], px, py))
+                    else:
+                        dots.setdefault(poi_dot_key, []).extend((px, py))
+                    if poi["name"]:
+                        poi_label_candidates.append((poi["name"], px, py, POI_LABEL_COLOR))
+                    rendered_pois.append(poi)
+
         self._rendered_pois = rendered_pois
 
         # Every text label this redraw needs, collected here and rendered
@@ -9236,6 +9684,12 @@ class App:
             tex_id = self._icon_gl_texture(partition_id, img, self._sirius_poi_icon_tex_cache)
             icons.append((tex_id, px - entry["hotspot_x"] * isc, py - entry["hotspot_y"] * isc,
                           entry["w"] * isc, entry["h"] * isc))
+        for partition_id, px, py in ppoi_icon_draws:
+            img = self._get_personal_poi_icon(partition_id)
+            entry = self.data.ppoi_icons.get(partition_id)
+            tex_id = self._icon_gl_texture(partition_id, img, self._ppoi_icon_tex_cache)
+            icons.append((tex_id, px - entry["hotspot_x"] * isc, py - entry["hotspot_y"] * isc,
+                          entry["w"] * isc, entry["h"] * isc))
         marker_shadows, markers = self._fw_marker_draws(w, h)
         icons = shadows + marker_shadows + icons + markers
 
@@ -9292,6 +9746,7 @@ class App:
             if hit is not None and hit(event.x, event.y):
                 self._drag_start = None
                 self._click_taken = True
+                self._press_widget = w          # told when the touch ends (long press)
                 return "break"
         spec = self._joystick_spec()
         if spec is not None:
@@ -9342,6 +9797,13 @@ class App:
         return abs(event.x - start[0]) <= thr * w / 800.0 and abs(event.y - start[1]) <= thr * h / 480.0
 
     def _on_drag_end(self, event):
+        pw = getattr(self, "_press_widget", None)
+        if pw is not None:
+            # a firmware button held for a long press: let go before its time
+            self._press_widget = None
+            release = getattr(pw, "canvas_release", None)
+            if release is not None:
+                release()
         # Reconcile: a real _redraw() from the final pan_x/pan_y, so item
         # positions are exact (not accumulated-move drift) and anything
         # newly revealed at the canvas edges gets drawn.
@@ -9760,7 +10222,19 @@ class AddressEntryDialog(tk.Frame):
                 self.value_vars["number"].set(label)
                 self.status_var.set("Intersection chosen -- press Start to go there.")
 
-            self.active_speller = fwm.cross_list(self.app, street, result, on_pick)
+            # Menu_NAV_DEST_INPUT_CROSS_SPELLER: the crossing streets' names
+            # narrow the keys; OK (or its Hits list, _CROSS_LIST) picks one
+            def on_confirm(text):
+                q = text.strip().upper()
+                hits = [c for c in result if c["name"].strip().upper() == q]
+                if hits:
+                    on_pick(hits[0])
+                    return
+                rest = [c for c in result if c["name"].strip().upper().startswith(q)] or result
+                self.active_speller = fwm.cross_list(self.app, street, rest, on_pick)
+
+            self.active_speller = SpellerDialog(self.app, "cross", "", on_confirm,
+                                                index=cty.PrefixNameIndex([c["name"] for c in result]))
 
         BackgroundTask(self.app.root, lookup, lambda msg: None, done).start()
 
@@ -9799,8 +10273,8 @@ class AddressEntryDialog(tk.Frame):
                 self.intersection = None
                 self.values["number"] = ""
                 self.value_vars["number"].set("")
-            if field_key in ("city", "street") and text.strip():
-                # the unit's OK: Menu_NAV_DEST_INPUT_<CITY|STREET>_FOLLOWUP_EU
+            if field_key in ("country", "city", "street") and text.strip():
+                # the unit's OK: Menu_NAV_DEST_INPUT_<COUNTRY|CITY|STREET>_FOLLOWUP_EU
                 self.app.root.after_idle(lambda: self.winfo_exists() and fwm.address_followup(self, field_key))
 
         # Stored on self (not just a local variable) so tests can reach the
@@ -9859,8 +10333,7 @@ class AddressEntryDialog(tk.Frame):
         """Save: store the address in the destination memory."""
         entry = self._resolve(hmi.T(583))
         if entry is not None:
-            self.app.hmi.add_to_memory(hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"]))
-            self.status_var.set("%s: %s" % (hmi.T(811), entry["name"]))
+            fwm.store_in_memory(self.app, entry, lambda e: self.status_var.set("%s: %s" % (hmi.T(811), e["name"])))
 
     def _on_poi(self):
         """POI: search POIs around the entered address."""
@@ -9901,11 +10374,13 @@ class SpellerDialog(tk.Frame):
     class talks to MapData/road_index_reader.py/city_reader.py; everything
     else here is plain Tk glue."""
 
-    def __init__(self, app, field_key, initial_text, on_confirm, country_name="", city_name=""):
+    def __init__(self, app, field_key, initial_text, on_confirm, country_name="", city_name="", index=None):
         super().__init__(app.screen_frame)
         self.app = app
         self.field_key = field_key
         self.on_confirm = on_confirm
+        # A given name index (the crossing streets for field "cross").
+        self._index = index
         # The CURRENTLY confirmed value of the field(s) above this one in
         # AddressEntryDialog (README §10 "v13 -> v14") -- `country_name` for
         # the City speller, `city_name` for the Street speller -- used ONLY
@@ -9934,6 +10409,8 @@ class SpellerDialog(tk.Frame):
         old code path and why it's kept).
 
         Details: wiki Map Viewer Tool."""
+        if self._index is not None:
+            return self._index
         data = self.app.data
         if self.field_key == "country":
             return data.country_name_index

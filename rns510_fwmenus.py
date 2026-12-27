@@ -19,6 +19,7 @@ from PIL import Image, ImageTk
 
 import hmi_firmware as hfw
 import native_core
+import poi_db_reader as poidb
 import rns510_hmi as hmi
 
 T = hmi.T
@@ -194,6 +195,11 @@ class _Dispatch:
             self.destroy()
 
 
+# The buttons' LongPressTime (VWPushButton, 2000 ms on the firmware's
+# buttons); list rows use the same.
+LONG_PRESS_MS = 2000
+
+
 class FwOverlay(_Dispatch):
     """A firmware screen, or parts of one, drawn with OpenGL into the map
     canvas (MapGLFrame.set_screen_overlay): each region (a rectangle of the
@@ -294,9 +300,49 @@ class FwOverlay(_Dispatch):
         x, y = cx / sx, cy / sy
         for (rx, ry, rw, rh) in self.regions:
             if rx <= x < rx + rw and ry <= y < ry + rh:
-                self.dispatch(x, y)
+                fn, ms = self._long_press(x, y)
+                if fn is None:
+                    self.dispatch(x, y)
+                    return True
+                # A button / row with a long-press action (OKButtonLongpressed,
+                # ListItem_ActivatedLong): held for its LongPressTime it does
+                # that, let go before it is a normal press (canvas_release).
+                def fire():
+                    self._pending_press = None
+                    fn()
+                self._pending_press = (x, y, self.app.root.after(ms, fire))
                 return True
         return False
+
+    def _long_press(self, x, y):
+        """(callback, ms) of the long-press action at (x, y): the handler
+        "<button>@long" (a row: "<list>@long" with the row), or (None, 0)."""
+        h = self.hit(x, y)
+        if h is None or h[2] == "disabled":
+            return None, 0
+        name = h[0]
+        key = (name[0] if isinstance(name, tuple) else name) + "@long"
+        fn = self.handlers.get(key)
+        if fn is None:
+            return None, 0
+        node = hfw.find_node(self.tree, name) if isinstance(name, str) else None
+        ms = (node or {}).get("LongPressTime") or LONG_PRESS_MS
+        return ((lambda: fn(name[1])) if isinstance(name, tuple) else fn), ms
+
+    def canvas_release(self):
+        """The touch ended: a press still waiting for its long-press time is
+        a normal press."""
+        pending = getattr(self, "_pending_press", None)
+        if pending is None:
+            return
+        self._pending_press = None
+        x, y, job = pending
+        try:
+            self.app.root.after_cancel(job)
+        except Exception:
+            pass
+        if self._alive:
+            self.dispatch(x, y)
 
     def destroy(self):
         if not self._alive:
@@ -333,11 +379,32 @@ class FwPanel(FwOverlay):
 
 
 def blank_screen(app):
-    """"Switch off display": a black screen until it is clicked."""
-    tree = {"cls": "MGraphicPresSpace", "name": "DisplayOff", "children": []}
-    ov = FwPanel(app, tree)
-    ov.canvas_hit = lambda cx, cy: (ov.destroy(), True)[1]
+    """"Switch off display": Overlay_PO_HMI_DARK, the dark screen with only
+    the unit clock in its bottom line (Text_1; Setup System "Time display"
+    Off leaves it empty: Datetime_IsDisplayClockExpired). Touching the
+    screen (Button1_1, the whole screen) or a key brings the screen back."""
+    def text():
+        return clock_text(app) if app.hmi.settings.get("clock_display", "On") == "On" else ""
+    ov = FwOverlay(app, "Overlay_PO_HMI_DARK", [(0, 0, 800, 480)], opaque=True, texts={"Text_1": text()})
+    ov.handlers["Button1_1"] = ov.destroy
+
+    def tick():
+        if ov.winfo_exists():
+            ov.set_content({"Text_1": text()})
+            app.root.after(DARK_CLOCK_MS, tick)
+    app.root.after(DARK_CLOCK_MS, tick)
     return ov
+
+
+DARK_CLOCK_MS = 15000     # the dark screen's clock is set again this often
+
+
+def clock_text(app, ahead=0.0):
+    """The unit clock (Setup System Time / Time format), `ahead` seconds from
+    now: "14:05" or "2:05 pm" (the firmware's am / pm texts)."""
+    fwh = getattr(app, "hmi_fw", None)
+    am, pm = (fwh.text(2293), fwh.text(2299)) if fwh is not None else ("am", "pm")
+    return hmi.format_clock(app.hmi.settings, hmi.unit_localtime(app.hmi.settings, ahead), am, pm)
 
 
 def refresh_all(app):
@@ -493,8 +560,9 @@ def nav_main(app):
         if name != p.screen:
             p.screen, p.tree = name, app.hmi_fw.screens[name]
         wp = p.screen.endswith("WPMODE")
+        # Save (Flag_Dest) needs only the current position
         p.set_content(texts(), {"Button_6": "normal" if (wp or app.hmi.destination) else "disabled",
-                                "Button_Save_1": "normal" if (wp or app.hmi.destination) else "disabled"})
+                                "Button_Save_1": "normal"})
 
     def start_stop():
         if p.screen == "Menu_NAV_MAIN_RECORDING_WPMODE":
@@ -515,33 +583,31 @@ def nav_main(app):
             tour_plan(app)
         elif p.screen.endswith("WPMODE") and getattr(app, "wp_tour", None):
             wp_tour_plan(app)                    # "Edit": the waypoint tour plan
+        elif p.screen.endswith("SINGLEDESTMODE"):
+            destination_details(app, p.screen)   # "Destination details"
 
     def route_menu():
-        """Route: route options and blocked routes; with guidance the
-        manoeuvre list and route list too; in waypoint mode the "Waypoint
-        tour" menu."""
+        """Route: the firmware's Route push-up (nav_route_pushup); in
+        waypoint mode the "Waypoint tour" menu."""
         if p.screen.endswith("WPMODE"):
             return wp_tour_menu(app)
-        items = [(T(973), lambda: route_options(app), True),
-                 (screen_title(app, "Menu_NAV_ROUTE_PERMANENT_MAIN"), lambda: blocked_routes(app), True)]
-        if getattr(app, "route", None) is not None and p.screen.startswith("Menu_NAV_MAIN_GUIDANCE"):
-            items += [(screen_title(app, "Menu_NAV_ROUTE_MANEUVERLIST_LIST"), lambda: maneuver_list(app), True),
-                      (screen_title(app, "Menu_NAV_ROUTE_ROUTELIST_LIST"), lambda: route_list(app), True)]
-        pushup(app, items)
+        nav_route_pushup(app, p.screen.startswith("Menu_NAV_MAIN_GUIDANCE"))
 
     def save():
         if app.hmi.destination:
-            app.hmi.add_to_memory(app.hmi.destination)
-            app._set_status("%s: %s" % (T(811), app.hmi.destination["name"]))
+            store_in_memory(app, app.hmi.destination, lambda e: app._set_status("%s: %s" % (T(811), e["name"])))
 
     def memory():
         if p.screen.endswith("WPMODE"):
             return wp_memory_menu(app)
         if p.screen.endswith("TOURMODE"):
-            # Tour mode: Load tour / Save tour / Edit tour memory.
+            # Tour mode: Load tour / Save tour / Edit tour memory, a stopover
+            # from a list (Load destination) and New tour.
             pushup(app, [(screen_title(app, "Menu_NAV_LOAD_TOUR_LIST"), lambda: load_tour_list(app), True),
                          (tour_save_label(app), lambda: save_tour(app), True),
-                         (screen_title(app, "Menu_NAV_TOUR_MEM_MANAGE_MAIN"), lambda: tour_memory(app), True)])
+                         (screen_title(app, "Menu_NAV_TOUR_MEM_MANAGE_MAIN"), lambda: tour_memory(app), True),
+                         (screen_title(app, "Menu_NAV_LOAD_DEST_SEL_MEM"), lambda: load_destination(app), True),
+                         (app.hmi_fw.text(528), lambda: new_tour(app), True)])
             return
         pushup(app, [(T(799), lambda: dest_list(app, "memory"), True),
                      (T(811), save, app.hmi.destination is not None),
@@ -566,16 +632,35 @@ def nav_main(app):
             app.hmi.wp_mode = True
             app.hmi.save()
             refresh()
+
+        def enter_wp():
+            if not p.screen.endswith("TOURMODE"):
+                return enter()
+
+            def leave():                           # Overlay_PO_NAV_TOUR_LEAVE: the tour ends
+                app.hmi.stopovers = []
+                app.hmi.tour_name = None
+                app.hmi.save()
+                app.hmi_route_changed()
+                enter()
+            popup(app, "Overlay_PO_NAV_TOUR_LEAVE", {"Button1_1": leave})
         pushup(app, [(T(817), lambda: curr_pos(app), True), (T(846), lambda: home(app), True),
-                     (T(2716), lambda: route_options(app), True), (wp_title, enter, True)])
+                     (T(2716), lambda: route_options(app), True), (wp_title, enter_wp, True)])
+
+    def new_dest():
+        if p.screen.endswith("WPMODE"):
+            return wp_leave_for_destination(app)
+        return dest_input(app)
 
     p = FwPanel(app, nav_screen(app), handlers={
-        "Button_1": lambda: dest_input(app), "Button_2": memory, "Button_4": route_menu,
+        "Button_1": new_dest, "Button_2": memory, "Button_4": route_menu,
         "Button_5": extras, "Button_6": start_stop, "Text_Area_BTNField_1": text_area,
         "Button_Act_Pos_1": lambda: curr_pos(app), "Button_Route_Opt_1": lambda: route_options(app),
+        # outside waypoint mode "Save" is Flag_Dest: the current position
         "Button_Save_1": lambda: ((wp_manual_point(app) if (app.wp_recording or {}).get("manual")
                                    else app.wp_add_point()), refresh())
-        if p.screen == "Menu_NAV_MAIN_RECORDING_WPMODE" else save(),
+        if p.screen == "Menu_NAV_MAIN_RECORDING_WPMODE" else
+        (save() if p.screen.endswith("WPMODE") else save_flag_dest(app)),
         "Button_NextWP_1": lambda: (app.wp_next(1), refresh()), "Button_PrevWP_1": lambda: (app.wp_next(-1), refresh()),
         "Button_Return_1": lambda: (app.wp_turn_around(), refresh()),
         "Button_SelectWP_1": lambda: wp_select(app, app.wp_tour)})
@@ -639,7 +724,7 @@ def tour_detail(app, k, on_change=None):
         if app.hmi.settings.get("time_display") == "Remaining time":
             when, need = "%d:%02d h" % (secs // 3600, (secs % 3600) // 60), "Remaining time"
         else:
-            when, need = time.strftime("%H:%M", time.localtime(time.time() + secs)), "Arrival time"
+            when, need = clock_text(app, secs), "Arrival time"
         return when, format_distance(max(0.0, end - along)), need
 
     def texts():
@@ -657,17 +742,31 @@ def tour_detail(app, k, on_change=None):
                     return {"Text_2": fwh.text(idx, body(e), li[0], li[1])}
             idx = fwh.rule_text(screen, 1, 0)                      # "Destination:\n%1"
             return {"Text_2": fwh.text(idx, body(e)) if idx is not None else body(e)}
-        if li:                                                     # "Stopover destination %1 (direct):\n%2\n<time>..."
-            idx = fwh.rule_text(screen, 4, 0, need=li[2])
+        # "Stopover destination %1 (direct)" / "(nearby)" (request_stopover's "Close to")
+        kind = "(nearby)" if e.get("near") else "(direct)"
+        if li:                                                     # "...:\n%2\n<time>: %3\nDistance: %4"
+            idx = None
+            for k in range(4):
+                j = fwh.rule_text(screen, 4, k, need=li[2])
+                if j is not None and kind in fwh.text(j):
+                    idx = j
+                    break
             if idx is not None:
                 return {"Text_2": fwh.text(idx, i, body(e), li[0], li[1])}
-        idx = fwh.rule_text(screen, 2, 0)                          # "Stopover destination %1 (direct):\n%2"
+        idx = None
+        for k in range(2):
+            j = fwh.rule_text(screen, 2, k)
+            if j is not None and kind in fwh.text(j):
+                idx = j
+                break
         return {"Text_2": fwh.text(idx, i, body(e)) if idx is not None else body(e)}
 
     def states():
         n = len(items())
+        last = cur[0] == n - 1
         st = {"PrevBtn_1": "normal" if cur[0] > 0 else "disabled",
-              "NextBtn_1": "normal" if cur[0] < n - 1 else "disabled", "Type_1": "disabled"}
+              "NextBtn_1": "normal" if cur[0] < n - 1 else "disabled",
+              "Type_1": "disabled" if cur[0] == 0 or last else "normal"}
         for b in ("Delete_1", "Move_1"):
             st[b] = "disabled" if cur[0] == 0 else "normal"
         st["Move_1"] = "disabled" if cur[0] == 0 or n < 3 else "normal"
@@ -720,10 +819,26 @@ def tour_detail(app, k, on_change=None):
         preview_map(app, "Menu_NAV_TOURPLAN_INFO_MAP", e, e["name"])
 
     def start():
-        app.hmi_start_guidance()
+        if cur[0] == 0:
+            return app.hmi_start_guidance()
+        # Overlay_PO_NAV_TP_INTDEST_START "Start route guidance to %1": the
+        # tour from this station on (the stations before it are dropped)
+        k = cur[0]
+        e = items()[k]
+
+        def ok():
+            app.hmi.set_tour(app.hmi.tour()[k - 1:])
+            app.hmi_start_guidance()
+        pu = popup(app, "Overlay_PO_NAV_TP_INTDEST_START", {"Button1_1": ok})
+        pu.set_content({"Text_1": _rule(app, "Overlay_PO_NAV_TP_INTDEST_START", 1, e["name"])})
+
+    def type_():
+        e = items()[cur[0]]
+        stopover_type(app, app.hmi.stopovers[cur[0] - 1] if 0 < cur[0] <= len(app.hmi.stopovers) else e,
+                      lambda: p.set_content(texts(), states()))
     p = FwPanel(app, screen, handlers={
         "PrevBtn_1": lambda: step(-1), "NextBtn_1": lambda: step(1), "Delete_1": delete, "Move_1": move,
-        "Map_1": show, "New_1": lambda: dest_input(app), "Start_1": start},
+        "Map_1": show, "New_1": lambda: dest_input(app), "Start_1": start, "Type_1": type_},
         texts=texts(), states=states())
     p.refresh_state = update
     return p
@@ -735,16 +850,17 @@ def dest_input(app):
         if app.hmi.home:
             app.hmi_go_to_destination(app.hmi.home)
         else:
-            home(app)
+            home_hint(app)
 
     def poi():
         lon, lat = app.hmi_view_center()
         poi_location(app, lon, lat, T(708))
-    return FwPanel(app, "Menu_NAV_DEST_INPUT_MAIN_EU", handlers={
+    p = FwPanel(app, "Menu_NAV_DEST_INPUT_MAIN_EU", handlers={
         "Address_1": app.hmi_open_address_entry, "Poi_1": poi,
         "Map_GPS_1": lambda: map_gps(app, app.hmi_go_to_destination), "Home_1": home_,
         "Last_Dest_1": lambda: dest_list(app, "last"), "Top_Dest_1": lambda: dest_list(app, "fav"),
         "Dest_Memory_1": lambda: dest_list(app, "memory"), "SD_Card_pictures_1": lambda: sd_destinations(app)})
+    return p
 
 
 def single_list(app, screen, title_text, rows, on_pick, extra_handlers=None, title_widget=None):
@@ -779,8 +895,14 @@ def list_search(app, lst, labels, speller, notfound, button, search_text, all_te
             hidden.discard(button)
         else:
             hidden.add(button)
-        lst.set_content({lab: all_text if text else search_text}, hidden=hidden,
-                        lists={"List_1": dict(lst.lists["List_1"], rows=[labels[i] for i in idx], offset=0)})
+        # a browser's rows may be shown otherwise than their labels and have
+        # their own templates (folders / items): lst.rows_all, lst.row_templates_all
+        shown_rows = getattr(lst, "rows_all", None) or labels
+        spec = dict(lst.lists["List_1"], rows=[shown_rows[i] for i in idx], offset=0)
+        tpls_all = getattr(lst, "row_templates_all", None)
+        if tpls_all is not None:
+            spec["row_templates"] = [tpls_all[i] for i in idx]
+        lst.set_content({lab: all_text if text else search_text}, hidden=hidden, lists={"List_1": spec})
 
     def press():
         if lst.search_text:                 # "Show all"
@@ -926,9 +1048,14 @@ def dest_edit_form(app, e, on_change=None, work=None):
 
     def name():
         def ok(v):
-            if v.strip():
-                work["name"] = v.strip()
-                p.set_content(texts())
+            if not v.strip():
+                return
+            if any(m is not e and m["name"].upper() == v.strip().upper() for m in app.hmi.memory):
+                # "There is already an entry with this name."
+                popup(app, "Overlay_PO_NAV_EDIT_DEST_NAME_HINT", {"Button1_1": name})
+                return
+            work["name"] = v.strip()
+            p.set_content(texts())
         text_speller(app, "Menu_NAV_EDIT_DEST_NAME", work["name"], ok)
 
     def vip():
@@ -986,7 +1113,7 @@ def dest_details(app, which, entries, k):
     p = FwPanel(app, base + "DETAILS", handlers={
         "PrevBtn_1": lambda: step(-1), "NextBtn_1": lambda: step(1),
         "MAPBtn_1": lambda: preview_map(app, base + "MAP", entries[cur[0]], entries[cur[0]]["name"]),
-        "SelectBtn_1": lambda: app.hmi_go_to_destination(entries[cur[0]])},
+        "SelectBtn_1": lambda: app.hmi_go_to_destination(entries[cur[0]], memory=True)},
         texts=texts(), states=states())
     return p
 
@@ -1000,7 +1127,7 @@ def home(app):
     def store(entry):
         app.hmi.home = hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"])
         app.hmi.save()
-        app._set_status(T(1546, entry["name"]).replace("\n", " "))
+        home_stored(app, app.hmi.home)
         if p.winfo_exists():
             p.set_content({"Text_2": text()}, {"Button_2_1": "normal"})
 
@@ -1033,19 +1160,19 @@ def curr_pos(app):
                                           hmi.format_dms(lon, "E", "W"))
 
     def save():
-        app.hmi.add_to_memory(entry)
-        app._set_status(T(1531, name).replace("\n", " "))
+        store_in_memory(app, entry, flag=True)   # the flagged destination
     return FwPanel(app, "Menu_NAV_CURR_POS_MAIN", handlers={"ButtonSave_1": save},
                    texts={"TextField_Right_1": value})
 
 
-def route_options(app):
-    """Menu_NAV_ROUTE_OPTIONS: Route and Dynamic route cycle their values;
+def route_options(app, screen="Menu_NAV_ROUTE_OPTIONS"):
+    """Menu_NAV_ROUTE_OPTIONS (Menu_MAP_ROUTE_OPTIONS from the map: the
+    same controls): Route and Dynamic route cycle their values;
     the avoid boxes toggle; "Excluded rds." (RouteCriteriaPermBlockedRoutes)
     switches avoiding the excluded street sections, greyed out without any.
     Every change recalculates the route."""
     s = app.hmi.settings
-    tree = app.hmi_fw.screens["Menu_NAV_ROUTE_OPTIONS"]
+    tree = app.hmi_fw.screens[screen]
     route_vals = [("Fastest", 957), ("Shortest", 959), ("Most economic", 956)]
     dyn_vals = [("Off", 965), ("Manual", 963), ("Automatic", 961)]
     boxes = {"Highways_1": "avoid_motorways", "Ferry_1": "avoid_ferries", "Tollroads_1": "avoid_tolls",
@@ -1091,7 +1218,7 @@ def route_options(app):
         p.set_content(states=states())
         app.hmi_route_changed()
     handlers["BlockedRouts_1"] = excluded
-    p = FwPanel(app, "Menu_NAV_ROUTE_OPTIONS", handlers=handlers, texts=texts(), states=states())
+    p = FwPanel(app, screen, handlers=handlers, texts=texts(), states=states())
     p.refresh_state = lambda: p.set_content(states=states())
     return p
 
@@ -1121,14 +1248,12 @@ def map_gps(app, on_ok, title=None):
         on_ok(e)
 
     def save():
-        e = point()
-        app.hmi.add_to_memory(e)
-        app._set_status("%s: %s" % (T(338), e["name"]))
+        store_in_memory(app, point(), lambda e: app._set_status("%s: %s" % (T(338), e["name"])))
 
     def gps():
+        # "GPS coordinates entry" (Menu_NAV_DEST_INPUT_MAP_GPS_DATA): its OK moves the crosshair there
         lon, lat = app.hmi_view_center()
-        pushup(app, [(T(637), lambda: gps_speller(app, "lat", lat, lambda v: app.hmi_show_on_map(lon, v)), True),
-                     (T(638), lambda: gps_speller(app, "lon", lon, lambda v: app.hmi_show_on_map(v, lat)), True)])
+        gps_data(app, lon, lat, app.hmi_show_on_map)
     texts = {"Text_1": pos_text()}
     if title and title_lab:
         texts[title_lab] = title
@@ -1212,40 +1337,33 @@ def joystick_spec(app, screen):
 # --------------------------------------------------------------------- POI
 
 def poi_location(app, lon, lat, area_label):
-    """Menu_NAV_DEST_INPUT_POI_LOCATION_MAIN."""
-    state = {"lon": lon, "lat": lat, "label": area_label}
+    """Menu_NAV_DEST_INPUT_POI_LOCATION_MAIN: Category opens the category
+    browser (Menu_NAV_DEST_INPUT_POI_CATEGORY_MAIN), Search searches the
+    area for it (Overlay_PO_NAV_DEST_INPUT_POI_SEARCH_WAIT, then the
+    results; none: Overlay_PO_NAV_DEST_INPUT_POI_NOTFOUND). While the POI
+    data still loads: Overlay_PO_WAITING_POI first."""
+    if not poi_data_ready(app):
+        return poi_wait(app, "Overlay_PO_WAITING_POI", lambda: poi_location(app, lon, lat, area_label))
+    state = {"lon": lon, "lat": lat, "label": area_label, "category": None}   # None: all categories
 
     def set_area(lon_, lat_, label):
         state.update(lon=lon_, lat=lat_, label=label)
         p.set_content({"Text_2": label}, p._states())
 
-    def categories():
-        if app.data is None or not getattr(app.data, "poi_ready", False):
-            app._set_status(T(658) + " (POI database)")
-            return
-        if state["lon"] is None:            # along the route
-            poi_categories(app, None, None, state["label"], search=lambda: poi_search_route(app))
-        else:
-            poi_categories(app, state["lon"], state["lat"], state["label"])
-    def ready():
-        if app.data is None or not getattr(app.data, "poi_ready", False):
-            app._set_status(T(658) + " (POI database)")
-            return False
-        return True
+    def set_category(cat):
+        state["category"] = cat
+        p.set_content({"Text_1": cat["name"] if cat else T(714)})
+
+    def search():
+        poi_search_run(app, state)
 
     def by_name():
-        if not ready():
-            return
-
         def ok(text):
             found = poi_find(app, state["lon"], state["lat"], name=text)
             poi_results(app, "%s: %s" % (state["label"], text), found)
         text_speller(app, "Menu_NAV_DEST_INPUT_POI_SEARCHSTRING", "", ok)
 
     def by_phone():
-        if not ready():
-            return
-
         def ok(text):
             found = poi_find(app, state["lon"], state["lat"], phone=text)
             poi_results(app, "%s: %s" % (state["label"], text), found)
@@ -1255,12 +1373,13 @@ def poi_location(app, lon, lat, area_label):
         st = "normal" if state["lon"] is not None else "disabled"     # not along the route
         return {"Button_Name_1": st, "Button_Phone_1": st}
     p = FwPanel(app, "Menu_NAV_DEST_INPUT_POI_LOCATION_MAIN", handlers={
-        "Button_Category_1": categories, "Button_OK_1": categories,
+        "Button_Category_1": lambda: poi_category_browser(app, set_category), "Button_OK_1": search,
         "Button_SearchArea_1": lambda: poi_area(app, set_area),
         "Button_Name_1": by_name, "Button_Phone_1": by_phone},
         texts={"Text_1": T(714), "Text_2": area_label, "Text_3": "", "Text_4": ""},
         states=states())
     p._states = states
+    p.poi_state = state
     return p
 
 
@@ -1366,29 +1485,174 @@ def poi_city_centre(app, choose):
     return p
 
 
-def poi_categories(app, lon, lat, area_label, search=None):
-    """Categories with POIs near the search point (radius widens until 20
-    are found) or along the route (`search`), then POIs by distance, then
-    details."""
-    idx, dist, radius, rows = search() if search else poi_search(app, lon, lat)
-    if not rows:
-        app._set_status("No POIs found.")
-        return None
+def poi_data_ready(app):
+    return app.data is not None and getattr(app.data, "poi_ready", False)
+
+
+POI_WAIT_POLL_MS = 250
+
+
+def poi_wait(app, screen, then):
+    """Overlay_PO_WAITING_POI / _POI_MAP / _POI_SETUP "Please wait...":
+    shown while the POI database still loads; when it is ready
+    (SystemEvent_NAV_LOADING_POI_CATEGORIES_FINISHED) it closes and `then`
+    runs."""
+    ov = FwOverlay(app, screen, [(0, 0, 800, 480)])
+
+    def poll():
+        if not ov.winfo_exists():
+            return
+        if poi_data_ready(app):
+            ov.destroy()
+            then()
+        else:
+            app.root.after(POI_WAIT_POLL_MS, poll)
+    app.root.after(POI_WAIT_POLL_MS, poll)
+    return ov
+
+
+def poi_category_browser(app, on_pick):
+    """Menu_NAV_DEST_INPUT_POI_CATEGORY_MAIN: the POI search's category
+    browser - "All categories" (the database's "search in all" category),
+    POI.DB3's VW tree (groups open, Up goes back), then the installed
+    personal POI database's categories. A category calls on_pick({"source",
+    "id", "name", "partitions"}); "All categories" on_pick(None)."""
+    fw = app.hmi_fw.fw
+    comp = lambda cls: fw.component("vdo/rns/uig/xbc/list/%sComponent" % cls)
+    tpl_cat, tpl_group, tpl_item = comp("VWItemCategory_1_145"), comp("VWItemGroup_1_146"), comp("VWItem_1_147")
+    trees = {}
+    for source in POI_SOURCES:
+        cats, root = poi_category_tree(app, source)
+        if cats is not None:
+            trees[source] = (cats, root)
+    path = []            # [(source, category id)] below the top level
+
+    def top():
+        out = [("all", None)]
+        if "standard" in trees:
+            cats, root = trees["standard"]
+            out += [("standard", k) for k in _browser_entries(cats, root)]
+        if "personal" in trees:
+            cats, root = trees["personal"]
+            out.append(("personal", root))
+        return out
+
+    def entries():
+        if not path:
+            return top()
+        source, k = path[-1]
+        cats = trees[source][0]
+        return [(source, c) for c in _browser_entries(cats, k)]
+
+    def name_of(source, k):
+        cats, root = trees[source]
+        if k == root and source == "personal":
+            return poi_source_name(app, "personal")
+        return cats[k]["name"]
+
+    def is_group(source, k):
+        cats, root = trees[source]
+        return bool(cats[k]["children"]) or (k == root)
+
+    def lists(offset=0):
+        rows, tpls = [], []
+        for source, k in entries():
+            if source == "all":
+                rows.append({"LabelText_2": T(714)})
+                tpls.append(tpl_item)
+            elif is_group(source, k):
+                rows.append({"LabelText_2": name_of(source, k)})
+                tpls.append(tpl_group)
+            else:
+                rows.append({"LabelText_3": name_of(source, k), "LabelCanvas_2": poi_icon_of(app, source, k)})
+                tpls.append(tpl_cat)
+        return {"Browser_1": {"rows": rows, "row_templates": tpls, "offset": offset}}
+
+    def refresh():
+        p.set_content(states={"Up_Button_1": "disabled" if not path else "normal"}, lists=lists())
 
     def pick(r):
-        name, pids = rows[r]
-        results = hmi_results(app, idx, dist, pids)
-        poi_results(app, name.rsplit(" (", 1)[0], results)
-    p = single_list(app, "Menu_NAV_SELECT_POIDEST_LIST", T(661), [r[0] for r in rows], pick)
-    app._set_status("%s %d km - %s" % (T(724), radius, area_label))
+        es = entries()
+        if r >= len(es):
+            return
+        source, k = es[r]
+        if source == "all":
+            p.destroy()
+            on_pick(None)
+            return
+        if is_group(source, k):
+            path.append((source, k))
+            refresh()
+            return
+        cats = trees[source][0]
+        p.destroy()
+        on_pick({"source": source, "id": k, "name": cats[k]["name"], "partitions": list(cats[k]["partitions"])})
+
+    def up():
+        if path:
+            path.pop()
+            refresh()
+    p = FwPanel(app, "Menu_NAV_DEST_INPUT_POI_CATEGORY_MAIN", handlers={"Browser_1": pick, "Up_Button_1": up},
+                states={"Up_Button_1": "disabled"}, lists=lists())
+    p.browser_path = path
     return p
 
 
-def poi_search(app, lon, lat):
+def _browser_entries(cats, k):
+    """The children of category `k` that hold POIs (directly or below)."""
+    return [c for c in cats[k]["children"] if cats[c]["children"] or cats[c]["partitions"]]
+
+
+def poi_icon_of(app, source, k):
+    """The map icon of category `k` of `source` (its first partition's)."""
+    cats, _root = poi_category_tree(app, source)
+    parts = (cats or {}).get(k, {}).get("partitions") or []
+    if not parts:
+        return None
+    return app._get_personal_poi_icon(parts[0]) if source == "personal" else app._get_poi_icon(parts[0])
+
+
+def poi_search_run(app, state):
+    """Search: POIs of the chosen category (state["category"], None = all)
+    near the search point (radius widens until 20 are found) or along the
+    route; Overlay_PO_NAV_DEST_INPUT_POI_SEARCH_WAIT tells the category,
+    the count and the radius (Rules text "Search for POIs in "%1" results:
+    %2 in %3"), Results opens them; none found:
+    Overlay_PO_NAV_DEST_INPUT_POI_NOTFOUND."""
+    cat = state["category"]
+    source = cat["source"] if cat else "standard"
+    pids = cat["partitions"] if cat else None
+    if state["lon"] is None:            # along the route
+        idx, dist, radius, _rows = poi_search_route(app, pids, source)
+    else:
+        idx, dist, radius, _rows = poi_search(app, state["lon"], state["lat"], pids, source)
+    results = hmi_results(app, idx, dist, None, source) if idx is not None and len(idx) else []
+    if not results:
+        return popup(app, "Overlay_PO_NAV_DEST_INPUT_POI_NOTFOUND")
+    name = cat["name"] if cat else T(714)
+    idx_text = app.hmi_fw.rule_text("Overlay_PO_NAV_DEST_INPUT_POI_SEARCH_WAIT", 3)
+    radius_text = "%g km" % radius
+    text = app.hmi_fw.text(idx_text, name, len(results), radius_text) if idx_text is not None else \
+        "%s\n%d\n%s" % (name, len(results), radius_text)
+    pop = popup(app, "Overlay_PO_NAV_DEST_INPUT_POI_SEARCH_WAIT",
+                {"Button1_1": lambda: poi_results(app, "%s - %s" % (name, state["label"]), results)})
+    pop.set_content({"Text_1": text})
+    pop.results = results
+    return pop
+
+
+def poi_search(app, lon, lat, pids=None, source="standard"):
+    """POIs near (lon, lat) of partitions `pids` (None: every named one) in
+    the `source` database ("standard" POI.DB3 / "personal"): the nearest
+    radius of hmi.POI_RADII_KM holding 20, as (idx, dist km, radius km,
+    category rows [(label, partitions)])."""
     import math
     import numpy as np
-    c = app.data.poi_cache
-    named = np.array([pid for pid, m in c["partitions"].items() if m.get("category_name")])
+    c = poi_cache_of(app, source)
+    if c is None:
+        return None, None, 0, []
+    named = np.array([pid for pid, m in c["partitions"].items() if m.get("category_name")
+                      and (pids is None or pid in pids)])
     idx = dist = None
     radius = 0
     for r in hmi.POI_RADII_KM:
@@ -1419,14 +1683,14 @@ def poi_search(app, lon, lat):
 ROUTE_POI_CORRIDOR_KM, ROUTE_POI_AHEAD_KM = 1.0, 200.0
 
 
-def poi_search_route(app):
+def poi_search_route(app, pids=None, source="standard"):
     """POIs within ROUTE_POI_CORRIDOR_KM of the route ahead of the car
     (next ROUTE_POI_AHEAD_KM), with the distance along the route to their
     nearest point: (idx, dist km, corridor km, category rows) like
     poi_search()."""
     import numpy as np
     r = getattr(app, "route", None)
-    c = app.data.poi_cache
+    c = poi_cache_of(app, source)
     if r is None or c is None:
         return None, None, 0, []
     along = app.route_along()
@@ -1434,7 +1698,8 @@ def poi_search_route(app):
     if not len(stops):
         return None, None, 0, []
     pts = np.array([r.point_at(a)[:2] for a in stops.tolist()])
-    named = np.array([pid for pid, m in c["partitions"].items() if m.get("category_name")])
+    named = np.array([pid for pid, m in c["partitions"].items() if m.get("category_name")
+                      and (pids is None or pid in pids)])
     pad = ROUTE_POI_CORRIDOR_KM / 111.0
     k = np.cos(np.radians(pts[:, 1].mean()))
     lo, hi = pts.min(axis=0) - (pad / k, pad), pts.max(axis=0) + (pad / k, pad)
@@ -1464,9 +1729,18 @@ def poi_search_route(app):
     return idx, dist, ROUTE_POI_CORRIDOR_KM, rows
 
 
-def hmi_results(app, idx, dist, pids):
+def poi_cache_of(app, source):
+    """The POI cache of database `source`: "standard" (POI.DB3) or
+    "personal" (the installed personal POI database), or None."""
+    d = app.data
+    if d is None:
+        return None
+    return d.ppoi_cache if source == "personal" else d.poi_cache
+
+
+def hmi_results(app, idx, dist, pids, source="standard"):
     import numpy as np
-    c = app.data.poi_cache
+    c = poi_cache_of(app, source)
     if pids is not None:
         keep = np.isin(c["partition_id"][idx], np.array(pids))
         idx, dist = idx[keep], dist[keep]
@@ -1475,7 +1749,8 @@ def hmi_results(app, idx, dist, pids):
         i = int(idx[k])
         cat = c["partitions"].get(int(c["partition_id"][i]), {}).get("category_name") or ""
         out.append({"name": c["name"][i] or cat or "POI", "lon": float(c["lon"][i]), "lat": float(c["lat"][i]),
-                    "dist_km": float(dist[k]), "category": cat, "partition_id": int(c["partition_id"][i])})
+                    "dist_km": float(dist[k]), "category": cat, "partition_id": int(c["partition_id"][i]),
+                    "source": source})
     return out
 
 
@@ -1509,12 +1784,12 @@ def poi_detail(app, results, k):
     def show():
         r = results[cur[0]]
         app.hmi_poi_selected = r
-        ov = preview_map(app, "Menu_NAV_SELECT_POIDEST_MAP", r, r["name"], r.get("partition_id"))
+        ov = preview_map(app, "Menu_NAV_SELECT_POIDEST_MAP", r, r["name"], r.get("partition_id"),
+                         r.get("source", "standard"))
         ov._on_destroy.append(lambda: setattr(app, "hmi_poi_selected", None))
 
     def save():
-        app.hmi.add_to_memory(entry())
-        app._set_status("%s: %s" % (T(1069), results[cur[0]]["name"]))
+        store_in_memory(app, entry(), lambda e: app._set_status("%s: %s" % (T(1069), e["name"])))
     p = FwPanel(app, "Menu_NAV_SELECT_POIDEST_DETAIL", handlers={
         "PrevBtn_1": lambda: step(-1), "NextBtn_1": lambda: step(1), "SaveBtn_1": save, "MapBtn_1": show,
         "OKBtn_1": lambda: app.hmi_go_to_destination(entry())},
@@ -1522,7 +1797,7 @@ def poi_detail(app, results, k):
     return p
 
 
-def preview_map(app, screen, entry, title, poi_partition=None):
+def preview_map(app, screen, entry, title, poi_partition=None, poi_source="standard"):
     """Menu_NAV_SELECT_<POIDEST|DESTMEM|LASTDEST>_MAP: `entry` on the live
     map at the screen's own centre point (387, 225), with overview, centre
     on the object, zoom +/- and Details (back). The screens underneath are
@@ -1536,7 +1811,8 @@ def preview_map(app, screen, entry, title, poi_partition=None):
     def title_icon(cw, ch):
         # The POI screen's Icon_1 (34x39 in the title): the category icon.
         node = hfw.find_node(tree, "Icon_1")
-        img = app._get_poi_icon(poi_partition) if (node and poi_partition is not None) else None
+        get = app._get_personal_poi_icon if poi_source == "personal" else app._get_poi_icon
+        img = get(poi_partition) if (node and poi_partition is not None) else None
         if img is None:
             return []
         sx, sy = cw / 800.0, ch / 480.0
@@ -1693,9 +1969,9 @@ def object_options(app, o):
             app.hmi_go_to_destination(entry())
 
     def save():
-        app.hmi.add_to_memory(entry())
-        app._set_status("%s: %s" % (T(1069), o["name"]))
-        p.set_content(states={"ButtonSave_1": "disabled"})
+        if store_in_memory(app, entry()):
+            app._set_status("%s: %s" % (T(1069), o["name"]))
+            p.set_content(states={"ButtonSave_1": "disabled"})
     if o["type"] == "tmc":
         # A highlighted TMC location: there is no broadcast message, so the
         # text names the location; no route, so Bypass is greyed out.
@@ -1708,25 +1984,36 @@ def object_options(app, o):
                     texts={"Text_2": "%s\n\n%s" % (o["name"], _object_text(app, o))},
                     states={"PrevBtn_1": "disabled", "NextBtn_1": "disabled"})
         return p
+    if o["type"] == "block":
+        return traffic_event_manual(app, o)
     kind = "FAV" if o["type"] == "fav" else "POI"
-    if app.hmi.destination:
-        # A route is set: the _TOUR screen, "Stopover" or "As dest.".
-        screen = "Menu_MAP_OBJECT_OPTIONS_%s_TOUR" % kind
+    journey = object_journey(app)
+    if journey != "NOGUIDANCE":
+        # Guidance (or a waypoint recording): _SINGLE, _TOUR or _WPTOUR
+        # (Handler_MAP_OBJECT_OPTIONSRules); "As dest." asks first.
+        screen = "Menu_MAP_OBJECT_OPTIONS_%s_%s" % (kind, journey)
 
         def stopover():
+            if journey == "TOUR" and len(app.hmi.stopovers) >= hmi.STOPOVER_LIMIT:
+                # Nav_Tour_MaxNoOfIntDest: "The tour already consists of max. 10 ..."
+                return popup(app, "Overlay_PO_MAP_OBJECT_OPTIONS_DEST_HINT")
             p.destroy()
             app.hmi_add_stopover(entry())
 
         def as_dest():
-            p.destroy()
-            app.hmi_go_to_destination(entry(), ask=False)
+            def replace():
+                p.destroy()
+                if journey == "WPTOUR" and getattr(app, "wp_guiding", False):
+                    app.wp_stop_guidance()
+                app.hmi.stopovers = []
+                app.hmi_go_to_destination(entry(), ask=False)
+            popup(app, OBJECT_REPLACE_POPUPS[journey], {"Button1_1": replace})
         idx = app.hmi_fw.rule_text(screen, 1)          # "POI: %1" / "Favourite: %1"
-        full = len(app.hmi.stopovers) >= hmi.STOPOVER_LIMIT
         p = FwPanel(app, screen, handlers={"ButtonInermDest_1": stopover, "ButtonDestination_1": as_dest,
                                            "ButtonSave_1": save},
                     texts={"LabelText_1": app.hmi_fw.text(idx, o["name"]) if idx is not None else o["name"],
                            "Text_2": _object_text(app, o)},
-                    states={"ButtonDial_1": "disabled", "ButtonInermDest_1": "disabled" if full else "normal"})
+                    states={"ButtonDial_1": "disabled"})
         return p
     screen = "Menu_MAP_OBJECT_OPTIONS_%s_NOGUIDANCE" % kind
     p = FwPanel(app, screen, handlers={"ButtonGuidance_1": start, "ButtonSave_1": save},
@@ -1854,9 +2141,10 @@ class MapBar:
             label = ""
         parts = label.split()
         value, unit = (parts[0], parts[1]) if len(parts) == 2 else (label, "")
-        out = {"Text_Clock_1": time.strftime("%H:%M")}
+        now = clock_text(self.app)
+        out = {"Text_Clock_1": now}
         if getattr(self, "clock_label", None):
-            out[self.clock_label] = time.strftime("%H:%M")
+            out[self.clock_label] = now
         if getattr(self, "scale_value", None):
             out[self.scale_value] = value
         if getattr(self, "scale_unit", None):
@@ -1955,7 +2243,7 @@ class MapBar:
             self.limit.destroy()
             self.limit = None
         self._limit_shown = 0
-        self.app.canvas.set_screen_overlay("lane_plate", [])
+        clear_lane_plate(self.app)
         self._lanes_shown = ()
         self.app._map_bar_hidden = True
         self.bar.destroy()
@@ -2030,7 +2318,7 @@ def guidance_summary(app):
     if app.hmi.settings.get("time_display") == "Remaining time":
         when = "%d:%02d h" % (secs // 3600, (secs % 3600) // 60)
     else:
-        when = time.strftime("%H:%M", time.localtime(time.time() + secs))
+        when = clock_text(app, secs)
     return "%s\n%s" % (format_distance(left), when)
 
 
@@ -2100,21 +2388,27 @@ def nav_pushup(app):
         return app.hmi_fw.text(vals[k]) if len(vals) > k else fallback
 
     def stopover():
+        if len(app.hmi.stopovers) >= hmi.STOPOVER_LIMIT:
+            return popup(app, "Overlay_PO_NAV_DEST_INPUT_INTDEST_HINT")      # the tour is full
         app._next_dest_stopover = True
         dest_input(app)
+    # Menu_MAP_MAINRules: Route options from the map open the map's own
+    # Menu_MAP_ROUTE_OPTIONS (ShowMenu_NAV_ROUTE_OPTIONS_MAP_MAIN), congestion
+    # ahead first checks the temporary memory, the tour's "Save" saves the
+    # current position as a flag destination (Nav_AddressBook_SaveFlag).
     acts = {
         "NOGUIDANCE_NAV_1": (app.hmi_start_guidance, bool(app.hmi.destination)),
         "NOGUIDANCE_NAV_2": (lambda: dest_input(app), True),
-        "NOGUIDANCE_NAV_3": (lambda: route_options(app), True),
+        "NOGUIDANCE_NAV_3": (lambda: map_route_options(app), True),
         "GUIDANCE_NAV_SINGLE_1": (app.hmi_stop_guidance, True),
-        "GUIDANCE_NAV_SINGLE_2": (stopover, len(app.hmi.stopovers) < hmi.STOPOVER_LIMIT),
-        "GUIDANCE_NAV_SINGLE_3": (lambda: congestion_ahead(app), getattr(app, "route", None) is not None),
-        "GUIDANCE_NAV_SINGLE_4": (lambda: route_options(app), True),
+        "GUIDANCE_NAV_SINGLE_2": (stopover, True),
+        "GUIDANCE_NAV_SINGLE_3": (lambda: congestion_from_menu(app), getattr(app, "route", None) is not None),
+        "GUIDANCE_NAV_SINGLE_4": (lambda: map_route_options(app), True),
         "GUIDANCE_NAV_TOUR_1": (app.hmi_stop_guidance, True),
-        "GUIDANCE_NAV_TOUR_3": (lambda: congestion_ahead(app), getattr(app, "route", None) is not None),
+        "GUIDANCE_NAV_TOUR_3": (lambda: congestion_from_menu(app), getattr(app, "route", None) is not None),
         "GUIDANCE_NAV_TOUR_6": (lambda: tour_plan(app), True),
-        "GUIDANCE_NAV_TOUR_4": (lambda: route_options(app), True),
-        "GUIDANCE_NAV_TOUR_5": (lambda: save_tour(app), True),
+        "GUIDANCE_NAV_TOUR_4": (lambda: map_route_options(app), True),
+        "GUIDANCE_NAV_TOUR_5": (lambda: save_flag_dest(app), True),
     }
     if variant in ("GuidanceWP_1", "RecordWP_1", "NoGuidanceWP_1"):
         return pushup(app, _wp_pushup_items(app, variant, text), bottom=480 - 94)
@@ -2124,8 +2418,7 @@ def nav_pushup(app):
         items.append((text(item, fallback=item), fn or (lambda: None), ok))
     if variant == "GuidanceTour_1":
         # the tour's first item class also holds "Enter stopover destination"
-        items.insert(1, (text("GUIDANCE_NAV_TOUR_1", 1, "Stopover"), stopover,
-                         len(app.hmi.stopovers) < hmi.STOPOVER_LIMIT))
+        items.insert(1, (text("GUIDANCE_NAV_TOUR_1", 1, "Stopover"), stopover, True))
     return pushup(app, items, bottom=480 - 94)
 
 
@@ -2204,7 +2497,10 @@ def position_map_options(app):
 
 def traffic(app):
     """TRAFFIC: the messages (Menu_TRAFFIC_TMC_OVERVIEW, a row opens
-    Menu_TRAFFIC_TMC_MSG) or "No message available." (..._NO_MSG)."""
+    Menu_TRAFFIC_TMC_MSG) or "No message available." (..._NO_MSG); while
+    the messages are being gathered Menu_TRAFFIC_TMC_LIST_UPDATE."""
+    if getattr(app, "_traffic_busy", False):
+        return tmc_list_update(app)
     events = getattr(app, "traffic_events", [])
     if not events:
         return FwPanel(app, "Menu_TRAFFIC_TMC_NO_MSG", handlers={"Title_2": lambda: setup_traffic(app)},
@@ -2348,15 +2644,45 @@ POI_SELECT_MAX = 10
 POI_BRAND_VW = 4      # Category_BaseAttributes.brand bit of the VW tree
 
 
-def poi_category_tree(app):
-    """POI.DB3's category tree (poi cache "categories") and the root of the
-    VW tree, or (None, None) before the POI data is loaded."""
-    c = getattr(app.data, "poi_cache", None) if app.data is not None else None
+# The POI databases a map POI level can hold (Menu_MAP_SETUP_POI_SOURCE):
+# the disc's POI.DB3 and the installed personal POI database. Each keeps
+# its own category selection; the level shows one of them.
+POI_SOURCES = ("standard", "personal")
+POI_SELECTION_KEYS = {"standard": "poi_categories", "personal": "ppoi_categories"}
+# A database whose categories have no tree gets one: this key holds them all.
+POI_FLAT_ROOT = -1
+
+
+def poi_source(app):
+    """The database the map's POI level holds (setting "poi_source";
+    "personal" only while one is installed)."""
+    s = app.hmi.settings.get("poi_source", "standard")
+    return "personal" if s == "personal" and poi_cache_of(app, "personal") is not None else "standard"
+
+
+def poi_source_name(app, source):
+    """A POI database's own name (DatabaseAttribute "DatabaseName")."""
+    c = poi_cache_of(app, source) or {}
+    return (c.get("attributes") or {}).get("DatabaseName") or (T(714) if source == "standard" else "")
+
+
+def poi_category_tree(app, source=None):
+    """The category tree of POI database `source` (default: the level's,
+    poi_source()) and its root - POI.DB3's VW tree; a database without
+    a tree gets POI_FLAT_ROOT over its categories - or (None, None) before
+    the data is loaded."""
+    c = poi_cache_of(app, source or poi_source(app))
     cats = (c or {}).get("categories")
     if not cats:
         return None, None
     roots = [k for k, v in cats.items() if not v["parents"] and v["children"]]
-    root = next((k for k in roots if cats[k]["brand"] == POI_BRAND_VW), roots[0] if roots else None)
+    if not roots:
+        if POI_FLAT_ROOT not in cats:
+            tops = sorted((k for k, v in cats.items() if v["partitions"]), key=lambda k: cats[k]["name"] or "")
+            cats[POI_FLAT_ROOT] = {"name": "", "base_name": "", "icon_id": None, "sortorder": 0, "brand": None,
+                                   "children": tops, "parents": [], "partitions": []}
+        return cats, POI_FLAT_ROOT
+    root = next((k for k in roots if cats[k]["brand"] == POI_BRAND_VW), roots[0])
     return cats, root
 
 
@@ -2374,11 +2700,13 @@ def _poi_leaves(cats, root):
     return sorted(out, key=lambda k: cats[k]["name"] or "")
 
 
-def poi_selected(app):
-    """The selected category ids (setting "poi_categories"; None = never
-    changed: every category is drawn)."""
-    cats, root = poi_category_tree(app)
-    sel = app.hmi.settings.get("poi_categories")
+def poi_selected(app, source=None):
+    """The selected category ids of `source` (default: the level's; its
+    setting POI_SELECTION_KEYS[source]; None = never changed: every
+    category is drawn)."""
+    source = source or poi_source(app)
+    cats, root = poi_category_tree(app, source)
+    sel = app.hmi.settings.get(POI_SELECTION_KEYS[source])
     if cats is None:
         return []
     if sel is None:
@@ -2386,11 +2714,14 @@ def poi_selected(app):
     return [k for k in sel if k in cats]
 
 
-def poi_partition_filter(app):
-    """The POI partitions to draw (from the selected categories), or None
-    for all."""
-    sel = app.hmi.settings.get("poi_categories")
-    cats, _root = poi_category_tree(app)
+def poi_partition_filter(app, source="standard"):
+    """The partitions of database `source` to draw (from its selected
+    categories), None for all; set() while the map's POI level holds the
+    other database."""
+    if source != poi_source(app):
+        return set()
+    sel = app.hmi.settings.get(POI_SELECTION_KEYS[source])
+    cats, _root = poi_category_tree(app, source)
     if sel is None or cats is None:
         return None
     out = set()
@@ -2399,11 +2730,17 @@ def poi_partition_filter(app):
     return out
 
 
-def poi_select(app):
+def poi_select(app, from_map=False):
     """Menu_MAP_SETUP_POI_SELECT (Setup Map "Select map details", Extras
-    "POI"): a browser of POI.DB3's category tree - groups open, categories
-    tick on / off - with the selected categories' icons below."""
-    cats, root = poi_category_tree(app)
+    "POI"): a browser of the level's POI database's category tree
+    (poi_source()) - groups open, categories tick on / off - with the
+    selected categories' icons below. While the POI data still loads:
+    Overlay_PO_WAITING_POI_SETUP (from Setup) / _POI_MAP (from the map)."""
+    if not poi_data_ready(app):
+        return poi_wait(app, "Overlay_PO_WAITING_POI_MAP" if from_map else "Overlay_PO_WAITING_POI_SETUP",
+                        lambda: poi_select(app, from_map))
+    source = poi_source(app)
+    cats, root = poi_category_tree(app, source)
     if cats is None:
         app._set_status(T(658) + " (POI database)")
         return None
@@ -2412,16 +2749,16 @@ def poi_select(app):
     tpl_cat, tpl_group, tpl_icon = comp("VWItemCategory_1_354"), comp("VWItemGroup_1_355"), comp("VWList_Item_1_356")
     path = [root]
     st = app.hmi.settings
+    key = POI_SELECTION_KEYS[source]
 
     def icon(k):
-        parts = cats[k]["partitions"]
-        return app._get_poi_icon(parts[0]) if parts else None
+        return poi_icon_of(app, source, k)
 
     def entries():
         return [k for k in cats[path[-1]]["children"] if cats[k]["children"] or cats[k]["partitions"]]
 
     def lists(offset=0):
-        sel = set(poi_selected(app))
+        sel = set(poi_selected(app, source))
         ks = entries()
         rows, tpls, states = [], [], {}
         for r, k in enumerate(ks):
@@ -2433,7 +2770,7 @@ def poi_select(app):
                 tpls.append(tpl_cat)
                 if k in sel:
                     states[r] = "checked"
-        chosen = poi_selected(app)
+        chosen = poi_selected(app, source)
         icons = [{"Icon_2": icon(k)} for k in chosen[:POI_SELECT_MAX]]
         return {"Browser_1": {"rows": rows, "row_templates": tpls, "states": states, "offset": offset},
                 "ListIcon_1": {"templates": [tpl_icon], "rows": icons}}
@@ -2444,7 +2781,7 @@ def poi_select(app):
 
     def states():
         return {"Up_Button_1": "disabled" if len(path) == 1 else "normal",
-                "Button_DeselectAll_1": "normal" if poi_selected(app) else "disabled"}
+                "Button_DeselectAll_1": "normal" if poi_selected(app, source) else "disabled"}
 
     def pick(r):
         ks = entries()
@@ -2455,7 +2792,7 @@ def poi_select(app):
             path.append(k)
             refresh(0)
             return
-        sel = poi_selected(app)
+        sel = poi_selected(app, source)
         if k in sel:
             sel.remove(k)
         elif len(sel) >= POI_SELECT_MAX:
@@ -2463,7 +2800,7 @@ def poi_select(app):
             return
         else:
             sel.append(k)
-        st["poi_categories"] = sel
+        st[key] = sel
         app.hmi.save()
         refresh()
         app.hmi_map_option_changed()
@@ -2474,7 +2811,7 @@ def poi_select(app):
             refresh(0)
 
     def deselect_all():
-        st["poi_categories"] = []
+        st[key] = []
         app.hmi.save()
         refresh()
         app.hmi_map_option_changed()
@@ -2483,6 +2820,261 @@ def poi_select(app):
         states=states(), hidden={"More_1"}, lists=lists())
     p.poi_path = path
     return p
+
+
+def poi_source_menu(app):
+    """Menu_MAP_SETUP_POI_SOURCE "Select POI source:" (no unit menu opens
+    it: a red Setup Map row): the POI databases by their own names; the
+    map's POI level then holds the chosen one. With categories of the other
+    one selected, Overlay_PO_MAP_SETUP_POI_SOURCE_CHANGED ("This level
+    currently contains POI from: %1 ...") asks first; Continue drops them."""
+    sources = [s for s in POI_SOURCES if poi_cache_of(app, s) is not None]
+    if not sources:
+        return poi_select(app)          # its own no-disc / wait notices
+    st = app.hmi.settings
+
+    def switch(new):
+        old = poi_source(app)
+        st[POI_SELECTION_KEYS[old]] = []
+        st.pop(POI_SELECTION_KEYS[new], None)        # every category of the new one
+        st["poi_source"] = new
+        app.hmi.save()
+        lst.destroy()
+        app.hmi_map_option_changed()
+
+    def pick(r):
+        if r >= len(sources):
+            return
+        new, old = sources[r], poi_source(app)
+        if new == old:
+            lst.destroy()
+            return
+        if not poi_selected(app, old):
+            return switch(new)
+        screen = "Overlay_PO_MAP_SETUP_POI_SOURCE_CHANGED"
+        pop = popup(app, screen, {"Button1_1": lambda: switch(new)})
+        idx = app.hmi_fw.rule_text(screen, 2)
+        if idx is not None:
+            pop.set_content({"Text_1": app.hmi_fw.text(idx, poi_source_name(app, old), poi_source_name(app, new))})
+    lst = single_list(app, "Menu_MAP_SETUP_POI_SOURCE", app.hmi_fw.text(179),
+                      [poi_source_name(app, s) for s in sources], pick)
+    lst.sources = sources
+    return lst
+
+
+# ------------------------------------------------------------ personal POIs
+# Setup Navigation "My points of interest (Personal POI)": a POI database
+# from the SD card's PersonalPOI folder (poi_db_reader.personal_poi_
+# databases(); the unit's /sda/PersonalPOI) is copied to the hard disk
+# (App.personal_poi_folder(); the unit's /hdb3/edb/ppoi/), replacing the
+# one there, and its POIs join the map and the POI search.
+# Firmware texts (the loaded firmware's table): 792 "Import database",
+# 793 "Database to be imported:", 789 "Select database:", 1206 "Delete".
+PPOI_TEXT_IMPORT, PPOI_TEXT_TO_IMPORT, PPOI_TEXT_SELECT, PPOI_TEXT_DELETE = 792, 793, 789, 1206
+PPOI_COPY_CHUNK = 1 << 20
+PPOI_POLL_MS = 100
+
+
+def _title_text(app, screen):
+    """The text of a screen's title label (its LabelIdx)."""
+    lab = hfw.find_node(app.hmi_fw.screens[screen], _label_of(app.hmi_fw.screens[screen], "Title_2") or "")
+    idx = (lab or {}).get("LabelIdx")
+    return app.hmi_fw.text(idx) if isinstance(idx, int) else ""
+
+
+def personal_poi_installed_entry(app):
+    """The installed personal POI database as poi_db_reader.database_entry(),
+    or None."""
+    path = app.personal_poi_installed()
+    if not path:
+        return None
+    try:
+        return poidb.database_entry(path, poidb.read_database_info(path))
+    except (OSError, RuntimeError):
+        return poidb.database_entry(path, {})
+
+
+def personal_poi_main(app):
+    """Menu_NAV_SETUP_POI_MAIN: "Import database" (greyed without POI
+    databases on the SD card) and the installed database, whose row offers
+    its details (Menu_NAV_SETUP_POI_LIST_DETAILS) and Delete
+    (Overlay_PO_NAV_SETUP_POI_DELETE_ALL)."""
+    tpl = app.hmi_fw.templates("Menu_NAV_SETUP_POI_MAIN")
+    fwt = app.hmi_fw.text
+
+    def rows():
+        inst = personal_poi_installed_entry(app)
+        out = [fwt(PPOI_TEXT_IMPORT)] + ([inst["name"]] if inst else [])
+        sd = poidb.personal_poi_databases(app.sd_folder())
+        return out, {} if sd else {0: "disabled"}
+
+    def refresh():
+        r, s = rows()
+        p.set_content(lists={"List_1": dict(p.lists["List_1"], rows=r, states=s)})
+
+    def pick(r):
+        inst = personal_poi_installed_entry(app)
+        if r == 0:
+            personal_poi_import(app, refresh)
+        elif r == 1 and inst:
+            idx = app.hmi_fw.rule_text("Menu_NAV_SETUP_POI_LIST_DETAILS", 1)
+            details = fwt(idx, inst["name"]) if idx is not None else inst["name"]
+            pushup(app, [(details, lambda: personal_poi_details(app, inst), True),
+                         (fwt(PPOI_TEXT_DELETE), lambda: personal_poi_delete(app, refresh), True)])
+    r, s = rows()
+    p = FwPanel(app, "Menu_NAV_SETUP_POI_MAIN", handlers={"List_1": pick},
+                lists={"List_1": {"templates": tpl, "rows": r, "states": s}})
+    p.refresh_state = refresh
+    return p
+
+
+def personal_poi_details(app, entry):
+    """Menu_NAV_SETUP_POI_LIST_DETAILS: "%1 details" with the database's
+    name, creation date and counts (its Rules texts)."""
+    screen = "Menu_NAV_SETUP_POI_LIST_DETAILS"
+    fwh = app.hmi_fw
+    i_title, i_text = fwh.rule_text(screen, 1), fwh.rule_text(screen, 4)
+    texts = {"Text_1": fwh.text(i_text, entry["name"], entry["created"], entry["categories"], entry["pois"])
+             if i_text is not None else entry["name"]}
+    lab = _label_of(fwh.screens[screen], "Title_2")
+    if lab and i_title is not None:
+        texts[lab] = fwh.text(i_title, entry["name"])
+    p = FwPanel(app, screen, texts=texts)
+    p.handlers["Button_Ok_1"] = p.destroy
+    return p
+
+
+def personal_poi_import(app, done=None):
+    """Import database: with one installed, Overlay_PO_NAV_SETUP_POI_
+    COPY_HINT first; then the SD card's databases (Menu_NAV_SETUP_POI_
+    COPY_LIST, more than one) and the chosen one (Menu_NAV_SETUP_POI_
+    COPY_MAIN, with the one it replaces); OK copies it."""
+    dbs = poidb.personal_poi_databases(app.sd_folder())
+    if not dbs:
+        return None
+
+    def choose():
+        if len(dbs) == 1:
+            return personal_poi_copy_main(app, dbs[0], done)
+        lst = single_list(app, "Menu_NAV_SETUP_POI_COPY_LIST", app.hmi_fw.text(PPOI_TEXT_SELECT),
+                          [d["name"] for d in dbs],
+                          lambda r: (lst.destroy(), personal_poi_copy_main(app, dbs[r], done)))
+        lst.databases = dbs
+        return lst
+    if app.personal_poi_installed():
+        return popup(app, "Overlay_PO_NAV_SETUP_POI_COPY_HINT", {"Button1_1": choose})
+    return choose()
+
+
+def personal_poi_copy_main(app, db, done=None):
+    """Menu_NAV_SETUP_POI_COPY_MAIN: "Name: %1 / Creation date: %2" (and
+    the installed database it overwrites); OK starts the copy."""
+    screen = "Menu_NAV_SETUP_POI_COPY_MAIN"
+    fwh = app.hmi_fw
+    inst = personal_poi_installed_entry(app)
+    if inst:
+        idx = fwh.rule_text(screen, 4)
+        text = fwh.text(idx, db["name"], db["created"], inst["name"], inst["created"]) if idx is not None else ""
+    else:
+        idx = fwh.rule_text(screen, 2)
+        text = fwh.text(idx, db["name"], db["created"]) if idx is not None else ""
+    texts = {"Text_1": text}
+    lab = _label_of(fwh.screens[screen], "Title_2")
+    if lab:
+        texts[lab] = fwh.text(PPOI_TEXT_TO_IMPORT)
+    p = FwPanel(app, screen, texts=texts)
+    p.handlers["Button_Ok_1"] = lambda: (p.destroy(), personal_poi_copy(app, db, done))
+    p.database = db
+    return p
+
+
+def personal_poi_copy(app, db, done=None):
+    """Copy database `db` to the hard disk on a worker thread:
+    Overlay_PO_NAV_SETUP_POI_COPY_PROGRESS (its ProgressBar_1 follows the
+    bytes; Cancel stops and keeps the installed one, Notify closes the pop-up
+    and the copy goes on), then Overlay_PO_NAV_SETUP_POI_COPY_FINISHED
+    ("Database %1 successfully imported"); the new POIs are loaded."""
+    import shutil
+    folder = app.personal_poi_folder()
+    state = {"done": 0, "size": max(1, os.path.getsize(db["path"])), "error": None, "finished": False,
+             "cancel": False}
+    tmp = os.path.join(folder, db["file"] + ".part")
+
+    def work():
+        try:
+            os.makedirs(folder, exist_ok=True)
+            with open(db["path"], "rb") as src, open(tmp, "wb") as dst:
+                while not state["cancel"]:
+                    b = src.read(PPOI_COPY_CHUNK)
+                    if not b:
+                        break
+                    dst.write(b)
+                    state["done"] += len(b)
+            if state["cancel"]:
+                os.remove(tmp)
+            else:
+                for f in os.listdir(folder):           # the one it replaces
+                    if f.lower().endswith(poidb.PERSONAL_POI_EXTENSIONS):
+                        os.remove(os.path.join(folder, f))
+                shutil.move(tmp, os.path.join(folder, db["file"]))
+        except OSError as e:
+            state["error"] = e
+        state["finished"] = True
+
+    def cancel():
+        state["cancel"] = True
+
+    screen = "Overlay_PO_NAV_SETUP_POI_COPY_PROGRESS"
+    prog = FwOverlay(app, screen, [(0, 0, 800, 480)], texts={"ProgressBar_1": 0.0},
+                     handlers={"Button1_1": lambda: (cancel(), prog.destroy()), "Button2_1": lambda: prog.destroy()})
+    app.ppoi_copy = state
+
+    def poll():
+        if not state["finished"]:
+            if prog.winfo_exists():
+                prog.set_content({"ProgressBar_1": state["done"] / float(state["size"])})
+            app.root.after(PPOI_POLL_MS, poll)
+            return
+        app.ppoi_copy = None
+        if prog.winfo_exists():
+            prog.destroy()
+        if state["cancel"]:
+            return
+        if state["error"] is not None:
+            app._set_status("Personal POIs: %s" % state["error"])
+            return
+        app.personal_poi_reload()
+        fin = "Overlay_PO_NAV_SETUP_POI_COPY_FINISHED"
+        pop = popup(app, fin)
+        idx = app.hmi_fw.rule_text(fin, 1)
+        if idx is not None:
+            pop.set_content({"Text_1": app.hmi_fw.text(idx, db["name"])})
+        if done:
+            done()
+    threading.Thread(target=work, name="ppoi-copy", daemon=True).start()
+    app.root.after(PPOI_POLL_MS, poll)
+    prog.copy_state = state
+    return prog
+
+
+def personal_poi_delete(app, done=None):
+    """Overlay_PO_NAV_SETUP_POI_DELETE_ALL: Delete removes the installed
+    database (the map's POI level goes back to POI.DB3)."""
+    def delete():
+        folder = app.personal_poi_folder()
+        for f in os.listdir(folder) if os.path.isdir(folder) else []:
+            if f.lower().endswith(poidb.PERSONAL_POI_EXTENSIONS):
+                os.remove(os.path.join(folder, f))
+        st = app.hmi.settings
+        if st.get("poi_source") == "personal":
+            st["poi_source"] = "standard"
+            st.pop(POI_SELECTION_KEYS["standard"], None)
+        st.pop(POI_SELECTION_KEYS["personal"], None)
+        app.hmi.save()
+        app.personal_poi_reload()
+        if done:
+            done()
+    return popup(app, "Overlay_PO_NAV_SETUP_POI_DELETE_ALL", {"Button1_1": delete})
 
 
 DAY_NIGHT = ("day_night",[("Automatic", 2612), ("Day", 2614), ("Night", 2616)])
@@ -2495,16 +3087,21 @@ def setup_map(app):
         ("push", T(2723), lambda: poi_select(app)),
         ("check", T(2724), app.show_speed_limits_var),
         ("check", T(2738), "vip_symbols"),
-        ("unreal", unreal_text(app.hmi_fw.text(171)), lambda: own_map(app))])
+        ("unreal", unreal_text(app.hmi_fw.text(171)), lambda: own_map(app)),
+        # Menu_MAP_SETUP_POI_SOURCE "Select POI source:" (no unit menu opens it)
+        ("unreal", unreal_text(app.hmi_fw.text(179).rstrip(":")), lambda: poi_source_menu(app))])
 
 
 def setup_nav(app):
+    # NAV_PERSONAL_POI (Menu_SETUP_MAIN_NAVRules): Menu_NAV_SETUP_POI_MAIN,
+    # the row named like that screen's title
     return _settings_page(app, "Menu_SETUP_MAIN_NAV", [
         ("check", T(2730), "alt_routes"),
         ("choice", T(2732), ("time_display", [("Time of arrival", 2733), ("Remaining time", 2735)])),
         ("choice", T(2708), ("announcements", [("Off", 965), ("On", 2711), ("Dynamic", 2713)])),
         ("push", T(2715), lambda: home(app)),
-        ("push", T(2716), lambda: nav_setup_ext(app))])
+        ("push", T(2716), lambda: nav_setup_ext(app)),
+        ("push", _title_text(app, "Menu_NAV_SETUP_POI_MAIN"), lambda: personal_poi_main(app))])
 
 
 def nav_setup_ext(app):
@@ -2530,20 +3127,453 @@ def setup_display(app):
         ("choice", T(2618), ("touch_feedback", [("On", 2621), ("Off", 2619)]))])
 
 
+# ------------------------------------------------- Setup System, date, time
+# Menu_SETUP_MAIN_SYSTEM's rows (Menu_SETUP_MAIN_SYSTEMRules): each list
+# item class is one row; the Rules hide a row when the car is the master of
+# that value (Datetime_*MasterPresent, Unit_DistanceMasterPresent) or there
+# is no climate unit (Climate_IsClimateAvailable). The viewer has no car:
+# every row is there but Climate displays. Labels: the firmware texts of
+# the values the rows set (the items' own labels are "%S", filled at run
+# time). (row key, item class, label text, values [(value, text)] or None
+# for a push row, setting key).
+SYSTEM_ROWS = (
+    ("language", "VWList_Item701_1_282", 2232, [("English", 2240)], None),
+    ("distance", "VWList_Item702_1_281", 2215, [("km", 2216), ("mi", 2218)], None),
+    ("time_format", "VWList_Item704_1_280", 2294, [("24h", 2297), ("12h", 2295)], "time_format"),
+    ("date_format", "VWList_Item705_1_279", 2205, [("DMY", 2206), ("MDY", 2208)], "date_format"),
+    ("clock", "VWList_Item705a_1_278", 2199, [("On", 2202), ("Off", 2200)], "clock_display"),
+    ("time", "VWList_Item706_1_277", 2292, None, None),
+    ("date", "VWList_Item707_1_276", 2204, None, None),
+    ("factory", "VWList_Item708_1_275", 2230, None, None),
+)
+# Rows the viewer shows greyed: only the English texts are loaded and the
+# map data is metric.
+SYSTEM_ROWS_FIXED = {"language", "distance"}
+
+
 def setup_system(app):
-    """Version info for the viewer, on the POI detail screen layout."""
-    p = FwPanel(app, "Menu_NAV_SELECT_POIDEST_DETAIL", texts={"LabelText_1": T(3280),
-                                                              "Text_2": app.hmi_about_text()},
-                hidden={"PrevBtn_1", "NextBtn_1", "SaveBtn_1", "MapBtn_1", "CallBtn_1", "OKBtn_1"})
+    """Menu_SETUP_MAIN_SYSTEM "Setup System": Language, Distance unit, Time
+    format, Date format, Time display (the dark screen's clock), Time, Date,
+    Factory settings; drop-down rows step through their values. A red row
+    the unit doesn't have: the viewer's version info, and its test row for
+    status messages no situation in the viewer brings."""
+    fwh = app.hmi_fw
+    s = app.hmi.settings
+    comp = lambda cls: fwh.fw.component("vdo/rns/uig/xbc/list/%sComponent" % cls)
+    tpl_push = comp("VWList_Item706_1_277")
+
+    def value(row):
+        key, _cls, _lab, vals, setting = row
+        cur = s.get(setting, vals[0][0]) if setting else vals[0][0]
+        return cur if cur in dict(vals) else vals[0][0]
+
+    def lists():
+        rows, tpls, states, colors = [], [], {}, {}
+        for k, row in enumerate(SYSTEM_ROWS):
+            key, cls, lab, vals, _setting = row
+            tpls.append(comp(cls))
+            if vals is None:
+                rows.append((fwh.text(lab),))
+            else:
+                rows.append((fwh.text(lab), fwh.text(dict(vals)[value(row)])))
+            if key in SYSTEM_ROWS_FIXED:
+                states[k] = "disabled"
+        for label in (unreal_text(T(3280)), unreal_text(fwh.text(2690))):
+            colors[len(rows)] = UNREAL_COLOR
+            rows.append((label,))
+            tpls.append(tpl_push)
+        return {"List_1": dict(p.lists.get("List_1", {}) if p else {}, rows=rows, row_templates=tpls,
+                               templates=[tpl_push], states=states, colors=colors)}
+
+    def pick(r):
+        if r >= len(SYSTEM_ROWS):
+            (system_about if r == len(SYSTEM_ROWS) else system_messages)(app)
+            return
+        key, _cls, _lab, vals, setting = row = SYSTEM_ROWS[r]
+        if key == "time":
+            setup_time(app)
+        elif key == "date":
+            setup_date(app)
+        elif key == "factory":
+            setup_factory(app)
+        elif setting:
+            keys = [v for v, _t in vals]
+            s[setting] = keys[(keys.index(value(row)) + 1) % len(keys)]
+            app.hmi.save()
+            p.set_content(lists=lists())
+            refresh_all(app)
+    p = None
+    p = FwPanel(app, "Menu_SETUP_MAIN_SYSTEM", handlers={"List_1": pick}, lists=lists())
+    p.refresh_state = lambda: p.set_content(lists=lists())
     return p
+
+
+def system_about(app):
+    """The viewer's version info (not in the firmware's menus), on the POI
+    detail screen layout."""
+    return FwPanel(app, "Menu_NAV_SELECT_POIDEST_DETAIL", texts={"LabelText_1": T(3280),
+                                                                 "Text_2": app.hmi_about_text()},
+                   hidden={"PrevBtn_1", "NextBtn_1", "SaveBtn_1", "MapBtn_1", "CallBtn_1", "OKBtn_1"})
+
+
+def _days_in_month(year, month):
+    import calendar
+    return calendar.monthrange(year, month)[1]
+
+
+def setup_date(app):
+    """Menu_SETUP_DATE "Date settings": day, month and year with Up / Down
+    under each (Datetime_Increase/DecreaseDay ...), in the Date format's
+    order (DMY: "05." "03." 2027 - texts 2212 / 2210; MDY: "03" "05" 2027 -
+    2211). A day wraps within its month, a month within the year; the day
+    stays inside the month. Sets the unit clock."""
+    fwh = app.hmi_fw
+    s = app.hmi.settings
+
+    def fields():
+        t = hmi.unit_localtime(s)
+        return [t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec]
+
+    def order():
+        return ("month", "day", "year") if s.get("date_format") == "MDY" else ("day", "month", "year")
+
+    def fmt(n):
+        if s.get("date_format") == "MDY":
+            return fwh.text(2211, n) if n < 10 else str(n)
+        return fwh.text(2212 if n < 10 else 2210, n)
+
+    def texts():
+        y, mo, d = fields()[:3]
+        val = {"day": fmt(d), "month": fmt(mo), "year": str(y)}
+        return {"Text_%d_1" % (k + 1): val[f] for k, f in enumerate(order())}
+
+    def step(col, d):
+        y, mo, day, hh, mi, ss = fields()
+        f = order()[col]
+        if f == "day":
+            day = (day - 1 + d) % _days_in_month(y, mo) + 1
+        elif f == "month":
+            mo = (mo - 1 + d) % 12 + 1
+        else:
+            y = max(DATE_YEARS[0], min(DATE_YEARS[1], y + d))
+        day = min(day, _days_in_month(y, mo))
+        hmi.set_unit_clock(s, (y, mo, day, hh, mi, ss, 0, 0, -1))
+        app.hmi.save()
+        p.set_content(texts())
+    h = {}
+    for col in range(3):
+        h["Up_Button%d_1" % (col + 1)] = lambda c=col: step(c, 1)
+        h["Down_Button%d_1" % (col + 1)] = lambda c=col: step(c, -1)
+    p = FwPanel(app, "Menu_SETUP_DATE", handlers=h, texts=texts())
+    return p
+
+
+DATE_YEARS = (2000, 2099)      # the years the Date screen steps through
+
+
+def setup_time(app):
+    """Menu_SETUP_TIME "Time settings": hour and minute with Up / Down
+    (Datetime_Increase/DecreaseHour, _Minute; each wraps on its own); in
+    the 12h format the hour runs 1-12 and AM / PM (toggle buttons, shown only
+    then) choose the half of the day. Sets the unit clock."""
+    fwh = app.hmi_fw
+    s = app.hmi.settings
+
+    def fields():
+        t = hmi.unit_localtime(s)
+        return [t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec]
+
+    def twelve():
+        return s.get("time_format") == "12h"
+
+    def two(n):
+        return fwh.text(2211, n) if n < 10 else str(n)
+
+    def texts():
+        hh, mi = fields()[3:5]
+        return {"Text_1_1": two(hh % 12 or 12) if twelve() else two(hh), "Text_3_1": two(mi)}
+
+    def states():
+        hh = fields()[3]
+        return {"AM_Button_1": "normal" if hh >= 12 else "selected",
+                "PM_Button_1": "selected" if hh >= 12 else "normal"}
+
+    def shown():
+        return {"AM_Button_1", "PM_Button_1"} if twelve() else set()
+
+    def set_(hh=None, mi=None):
+        f = fields()
+        if hh is not None:
+            f[3] = hh % 24
+        if mi is not None:
+            f[4] = mi % 60
+        hmi.set_unit_clock(s, tuple(f) + (0, 0, -1))
+        app.hmi.save()
+        p.shown = shown()
+        p.set_content(texts(), states())
+
+    def hour(d):
+        hh = fields()[3]
+        if twelve():                      # within the same half of the day
+            set_(hh=(hh // 12) * 12 + (hh % 12 + d) % 12)
+        else:
+            set_(hh=hh + d)
+
+    def half(pm):
+        hh = fields()[3]
+        set_(hh=hh % 12 + (12 if pm else 0))
+    p = FwPanel(app, "Menu_SETUP_TIME", handlers={
+        "Up_Button1_1": lambda: hour(1), "Down_Button1_1": lambda: hour(-1),
+        "Up_Button2_1": lambda: set_(mi=fields()[4] + 1), "Down_Button2_1": lambda: set_(mi=fields()[4] - 1),
+        "AM_Button_1": lambda: half(False), "PM_Button_1": lambda: half(True)},
+        texts=texts(), states=states(), shown=shown())
+    return p
+
+
+# Menu_SETUP_SYSTEM_FACTORY's rows (AHALazy_System_GetFactorySettings): the
+# parts the unit can reset, a check box each; those the viewer has reset its
+# own data (HmiState.factory_reset), the others are greyed.
+FACTORY_ROWS = ((2220, "all"), (2221, None), (2222, None), (2223, None), (2224, None),
+                (2225, "nav_memory"), (2226, "nav"), (2227, "system"), (2228, None))
+
+
+def setup_factory(app):
+    """Menu_SETUP_SYSTEM_FACTORY "Factory settings": tick the parts, Reset
+    (Button_1, greyed until one is ticked) asks
+    Overlay_PO_SETUP_SYSTEM_FACTORY_CONFIRM; Reset there resets them and
+    closes the Setup menus (CloseMenuInNet MenuNet_SETUP)."""
+    fwh = app.hmi_fw
+    tpl = fwh.fw.component("vdo/rns/uig/xbc/list/VWList_Item_1_337Component")
+    ticked = set()
+    have = [part for _t, part in FACTORY_ROWS if part and part != "all"]
+
+    def lists():
+        states = {}
+        for k, (_t, part) in enumerate(FACTORY_ROWS):
+            if part is None:
+                states[k] = "disabled"
+            elif part in ticked or (part == "all" and set(have) <= ticked):
+                states[k] = "checked"
+        return {"List_1": dict(p.lists.get("List_1", {}) if p else {},
+                               rows=[(fwh.text(t),) for t, _part in FACTORY_ROWS],
+                               templates=[tpl], states=states)}
+
+    def pick(r):
+        part = FACTORY_ROWS[r][1]
+        if part == "all":
+            if set(have) <= ticked:
+                ticked.clear()
+            else:
+                ticked.update(have)
+        elif part in ticked:
+            ticked.discard(part)
+        elif part:
+            ticked.add(part)
+        p.set_content(states={"Button_1": "normal" if ticked else "disabled"}, lists=lists())
+
+    def reset():
+        def do():
+            parts = set(ticked) | ({"all"} if set(have) <= ticked else set())
+            app.hmi.factory_reset(parts)
+            app.hmi_settings_reset()
+        popup(app, "Overlay_PO_SETUP_SYSTEM_FACTORY_CONFIRM", {"Button1_1": do})
+    p = None
+    p = FwPanel(app, "Menu_SETUP_SYSTEM_FACTORY", handlers={"List_1": pick, "Button_1": reset},
+                states={"Button_1": "disabled"}, lists=lists())
+    return p
+
+
+# Status pop-ups the unit shows on its hardware's or the car's condition,
+# and the "corridor" notices (the DVD taken out during guidance, only the
+# map data copied around the route left: the viewer has no such mode, a
+# disc taken out leaves no map); nothing in the viewer brings them, so a
+# red test list opens them (each row: the pop-up's own first text line).
+SYSTEM_MESSAGES = ("Overlay_PO_TEMP_SYSTEM_BAT_LOW_WARNING", "Overlay_PO_TEMP_SYSTEM_BAT_LOW_SHUTDOWN",
+                   "Overlay_PO_TEMP_SYSTEM_TEMPERATURE", "Overlay_PO_TEMP_SYSTEM_TEMPERATURE_DVD",
+                   "Overlay_PO_TEMP_SYSTEM_TEMPERATURE_HDD", "Overlay_PO_TEMP_SYSTEM_OPS_ERROR",
+                   "Overlay_PO_TEMP_SYSTEM_RSE_ERROR", "Overlay_PO_TEMP_SYSTEM_RVC_ERROR",
+                   "Overlay_PO_NAV_ONLY_CORRIDOR", "Overlay_PO_MAP_ONLY_CORRIDOR",
+                   "Overlay_PO_NAV_TEMP_CORRIDOR_DEST_INPUT", "Overlay_PO_NAV_CORRIDOR_POI_RESTRICTED",
+                   "Overlay_PO_MAP_SETUP_POI_CORRIDOR")
+
+
+def _popup_text(app, screen):
+    """A pop-up's message (its Text_1 label) in one line."""
+    lab = hfw.find_node(app.hmi_fw.screens[screen], "Text_1") or {}
+    idx = lab.get("LabelIdx")
+    return " ".join(app.hmi_fw.text(idx).split()) if isinstance(idx, int) else screen
+
+
+def system_messages(app):
+    """The red test list of SYSTEM_MESSAGES (not in the firmware's menus) on
+    the Setup System list screen; a row shows its pop-up."""
+    names = list(SYSTEM_MESSAGES)
+    rows = [unreal_text(_popup_text(app, n)) for n in names]
+
+    def pick(r):
+        if r < len(names):
+            message_popup(app, names[r])
+    p = single_list(app, "Menu_SETUP_MAIN_SYSTEM", unreal_text(app.hmi_fw.text(2690)), rows, pick)
+    p.set_content(lists={"List_1": dict(p.lists["List_1"], colors={k: UNREAL_COLOR for k in range(len(rows))})})
+    return p
+
+
+def message_popup(app, screen, handlers=None):
+    """A pop-up as popup() does, also closing after the firmware's own
+    Timeout (VWGUIPopup Timeout, ms) and, if it has no button at all, at a
+    touch."""
+    ov = popup(app, screen, handlers)
+    node = next((n for n in _walk(ov.tree) if n.get("cls") == "VWGUIPopup"), {})
+    ms = node.get("Timeout") or 0
+    if isinstance(ms, int) and ms > 0:
+        app.root.after(ms, lambda: ov.winfo_exists() and ov.destroy())
+    if not any(n.get("cls") == "VWPushButton" for n in _walk(ov.tree)):
+        ov.on_background_tap = lambda x, y: ov.destroy()
+    return ov
+
+
+# ------------------------------------------------------------- the map disc
+# The viewer's navigation DVD is the map ISO: no disc = nothing loaded, a
+# disc is inserted when the power key loads an ISO, the bezel's eject key
+# takes it out. The firmware's pop-ups for each (Overlay_PO_NAV_ERROR_*,
+# _TEMP_DVD_*, _WAITING_*), as their Rules chain them. HDD / corridor
+# systems only (the disc copied to the hard disk, a route corridor kept
+# while it is out) are not the viewer's: _TEMP_DATABASE_STORE_OR_USE,
+# _DVD_EJECT_NAVDATA_* / _CORRIDOR_*, _DVD_INSERT1 / 2, _ONLY_CORRIDOR.
+
+DISC_WAITS = ("Overlay_PO_WAITING_MAPNAV", "Overlay_PO_WAITING_NAV_DATABASE_DIFF")
+DISC_ERRORS = ("Overlay_PO_NAV_ERROR_NO_DATABASE", "Overlay_PO_MAP_ERROR_NO_DATABASE",
+               "Overlay_PO_NAV_TEMP_DVD_INSERT3", "Overlay_PO_NAV_TEMP_DVD_INSERT4")
+
+
+def _open_screens(app, names):
+    return [w for w in list(app.hmi_widgets) if getattr(w, "screen", None) in names and w.winfo_exists()]
+
+
+def destination_entry_open(app):
+    """A destination-entry screen is open (Menu_NAV_DEST_INPUT_*)."""
+    return any(str(getattr(w, "screen", "")).startswith("Menu_NAV_DEST_INPUT") and w.winfo_exists()
+               for w in app.hmi_widgets)
+
+
+def disc_message(app, key):
+    """NAV / MAP with no disc: Overlay_PO_NAV_ERROR_NO_DATABASE /
+    Overlay_PO_MAP_ERROR_NO_DATABASE "Please insert navigation DVD." (no
+    button; a key or a disc closes it); with the disc still loading:
+    Overlay_PO_WAITING_MAPNAV until it is in."""
+    app.hmi_close_all()
+    if app._disc_loading:
+        return popup(app, "Overlay_PO_WAITING_MAPNAV")
+    return popup(app, "Overlay_PO_MAP_ERROR_NO_DATABASE" if key == "MAP" else "Overlay_PO_NAV_ERROR_NO_DATABASE")
+
+
+def disc_insert_popup(app, last_used):
+    """The power key with no disc in the drive (the ISO file is not there):
+    Overlay_PO_NAV_TEMP_DVD_INSERT3 "Insert last-used navigation DVD." for
+    the remembered one, else _DVD_INSERT4 "Please insert navigation DVD."."""
+    return popup(app, "Overlay_PO_NAV_TEMP_DVD_INSERT3" if last_used else "Overlay_PO_NAV_TEMP_DVD_INSERT4")
+
+
+def close_disc_waits(app):
+    """The disc is in (or failed): close the waits and the "insert" /
+    "no database" pop-ups; their screen names, for what follows."""
+    shown = set()
+    for w in _open_screens(app, DISC_WAITS + DISC_ERRORS):
+        shown.add(w.screen)
+        w.destroy()
+    return shown
+
+
+def disc_error_popup(app, error, shown=()):
+    """A disc that cannot be used. Not readable at all (DiscUnreadableError):
+    Overlay_PO_NAV_ERROR_FAULTY_NAV_DVD. Readable without the map database:
+    after an "insert" request Overlay_PO_NAV_TEMP_ERROR_NO_NAV_DVD, over the
+    map's "no database" Overlay_PO_MAP_ERROR_WRONG_DVD, else
+    Overlay_PO_NAV_ERROR_WRONG_DVD (both close themselves after their 10 s).
+    Anything else that stops the load reads as not readable."""
+    if type(error).__name__ != "WrongDiscError":          # rns510_map_viewer.WrongDiscError
+        return popup(app, "Overlay_PO_NAV_ERROR_FAULTY_NAV_DVD")
+    if {"Overlay_PO_NAV_TEMP_DVD_INSERT3", "Overlay_PO_NAV_TEMP_DVD_INSERT4"} & set(shown):
+        return popup(app, "Overlay_PO_NAV_TEMP_ERROR_NO_NAV_DVD")
+    if "Overlay_PO_MAP_ERROR_NO_DATABASE" in shown:
+        return message_popup(app, "Overlay_PO_MAP_ERROR_WRONG_DVD")
+    return message_popup(app, "Overlay_PO_NAV_ERROR_WRONG_DVD")
+
+
+def database_diff(app, load):
+    """Another disc while guiding or entering a destination:
+    Overlay_PO_NAV_TEMP_DATABASE_DIFF "New navigation DVD. 'Continue' stops
+    the route guidance and ends destination entry." Continue: guidance
+    stops (Nav_Journey_StopGuidance), the new disc loads (`load`) under
+    Overlay_PO_WAITING_NAV_DATABASE_DIFF, then the NAV main menu; Cancel:
+    the old disc stays."""
+    def go():
+        app.hmi.guidance = False
+        app.hmi.save()
+        load()
+        popup(app, "Overlay_PO_WAITING_NAV_DATABASE_DIFF")
+    return popup(app, "Overlay_PO_NAV_TEMP_DATABASE_DIFF", {"Button1_1": go})
+
+
+EJECT_POLL_MS = 200       # how often a waiting eject looks whether the disc is free
+
+
+def eject_disc(app):
+    """The eject key's chain (see App.on_bezel_eject())."""
+    if app.hmi_disc_validating():
+        # the disc still being read in: the validation wait, then the chain
+        wait = popup(app, "Overlay_PO_NAV_TEMP_DVD_EJECT_VALIDATION")
+
+        def poll():
+            if not wait.winfo_exists():            # a key closed it: no eject
+                return
+            if not app.hmi_disc_validating():
+                wait.destroy()
+                _eject_confirm(app)
+            else:
+                app.root.after(EJECT_POLL_MS, poll)
+        app.root.after(EJECT_POLL_MS, poll)
+        return wait
+    return _eject_confirm(app)
+
+
+def _eject_confirm(app):
+    if destination_entry_open(app):
+        return popup(app, "Overlay_PO_NAV_TEMP_DVD_EJECT1", {"Button1_1": lambda: _eject_route(app)})
+    return _eject_route(app)
+
+
+def _eject_route(app):
+    if app.hmi_route_calculating():
+        return popup(app, "Overlay_PO_NAV_TEMP_DVD_EJECT2", {"Button1_1": lambda: _eject_now(app)})
+    if app.hmi.guidance and app.hmi.destination:
+        return popup(app, "Overlay_PO_NAV_TEMP_NOGUIDANCE_WARNING", {"Button1_1": lambda: _eject_now(app)})
+    return popup(app, "Overlay_PO_NAV_TEMP_NODVD_WARNING", {"Button1_1": lambda: _eject_now(app)})
+
+
+def _eject_now(app):
+    """Overlay_PO_NAV_TEMP_DVD_EJECT_WAIT "Navigation DVD will be ejected
+    now" until no route calculation reads the disc any more; then it is out."""
+    app.hmi.guidance = False
+    app.hmi.save()
+    wait = popup(app, "Overlay_PO_NAV_TEMP_DVD_EJECT_WAIT")
+
+    def out():
+        if not app.hmi_disc_idle():
+            app.root.after(EJECT_POLL_MS, out)
+            return
+        wait.destroy()
+        app.hmi_release_disc()
+    app.root.after(EJECT_POLL_MS, out)
+    return wait
 
 
 # ----------------------------------------------------------------- speller
 
 SPELLER_SCREENS = {"country": "Menu_NAV_DEST_INPUT_COUNTRY_SPELLER", "city": "Menu_NAV_DEST_INPUT_CITY_SPELLER",
-                   "street": "Menu_NAV_DEST_INPUT_STREET_SPELLER"}
+                   "street": "Menu_NAV_DEST_INPUT_STREET_SPELLER", "cross": "Menu_NAV_DEST_INPUT_CROSS_SPELLER"}
 LIST_SCREENS = {"country": "Menu_NAV_DEST_INPUT_COUNTRY_LIST", "city": "Menu_NAV_DEST_INPUT_CITY_LIST",
-                "street": "Menu_NAV_DEST_INPUT_STREET_LIST"}
+                "street": "Menu_NAV_DEST_INPUT_STREET_LIST", "cross": "Menu_NAV_DEST_INPUT_CROSS_LIST"}
 KEY_TEMPLATES = {"LetterButton": "LetterButton_1", "ButtonDel": "ButtonDel_1", "ButtonOK": "ButtonOK_1",
                  "UmlautButton": "UmlautButton_1", "CursorButton": "CursorButton_1",
                  # the narrower keys of the Cyrillic layouts
@@ -2785,6 +3815,18 @@ def address_followup(dlg, field):
     def back():
         p.destroy()
         dlg._open_speller(field)
+    if field == "country":
+        # Menu_NAV_DEST_INPUT_COUNTRY_FOLLOWUP_EU "Country: %1": Enter city,
+        # Enter destination from map (Map/GPS from the map's centre), Finish
+        def on_map():
+            app.hmi_close_all()
+            map_gps(app, dlg.on_done or app.hmi_go_to_destination)
+        p = FwPanel(app, screen, handlers={"Button_1_1": then(lambda: dlg._open_speller("city")),
+                                           "Button_3_1": then(on_map), "Close_Button_1": back, "Title_2": back},
+                    texts={"LabelText_1": _rule(app, screen, 1, dlg.values.get("country", ""))}, on_back=back)
+        p.handlers["Button_4_1"] = p.destroy      # Finish destination entry
+        p.followup_field = field
+        return p
     if field == "city":
         handlers = {"Button_1_1": then(lambda: dlg._open_speller("street")),
                     "Button_2_1": then(dlg._on_poi)}
@@ -2928,6 +3970,17 @@ def speller_panel(sp):
             sp.text_var.set(sp.text_var.get() + k["value"])
             sp._recompute()
 
+    def ok_long():
+        """OKButtonLongpressed (and a list row held, ListItem_ActivatedLong):
+        the entry is taken and the address goes straight to the destination
+        (Nav_AddressEntry_Confirm, Close_NAV_DEST_INPUT_OK_TO_DESTINATION_
+        HANDLER), without the follow-up."""
+        sp._on_ok()
+        dlg = next((w for w in reversed(app.hmi_widgets)
+                    if hasattr(w, "_on_start") and w.winfo_exists()), None)
+        if dlg is not None:
+            dlg._on_start()
+
     def hits():
         index = sp._backing_index()
         names = index.matches(sp.text_var.get(), limit=500) if index is not None else []
@@ -2938,12 +3991,20 @@ def speller_panel(sp):
             lst.destroy()
             sp.text_var.set(names[r])
             sp._on_ok()
-        lst = single_list(app, LIST_SCREENS.get(sp.field_key, ROW_TEMPLATE_SCREEN), None, names, pick)
+
+        def pick_long(r):
+            lst.destroy()
+            sp.text_var.set(names[r])
+            ok_long()
+        lst = single_list(app, LIST_SCREENS.get(sp.field_key, ROW_TEMPLATE_SCREEN), None, names, pick,
+                          extra_handlers={"List_1@long": lambda r: pick_long(r) if r < len(names) else None})
 
     def handlers():
         h = {"Close_Button_1": sp.destroy, "Hits_Button_1": hits}
-        for i in range(len(keys())):
+        for i, k in enumerate(keys()):
             h["Key_%d" % i] = (lambda i=i: press(i))
+            if k["template"].startswith("ButtonOK"):
+                h["Key_%d@long" % i] = ok_long
         return h
 
     def rebuild():
@@ -3216,7 +4277,8 @@ def split_screen_on(app):
 SPLIT_ITEMS = [("NAV_SYMBOL", 215, 216, "NavSymbol_1"), ("WAYPOINT_LIST", 217, 218, "WaypointList_1"),
                ("MANEUVER_LIST", 219, 220, "ManeuverList_1"), ("COMPASS", 221, 222, "Compass_1"),
                ("POSITION_MAP", 223, 224, "PositionMap_1"), ("OVERALL_MAP", 225, 226, "OverallMap_1"),
-               ("GPS_VIEWER", 228, 229, "GPSViewer_1"), ("OFFROAD_CAR_INFO", 231, 232, "OffroadCarInfo_1")]
+               ("GPS_VIEWER", 228, 229, "GPSViewer_1"), ("OFFROAD_CAR_INFO", 231, 232, "OffroadCarInfo_1"),
+               ("TOURPLAN", 233, 234, "Tourplan_1")]        # Nav_SplitScreen_Content 9
 SPLIT_PANELS = ("Tourplan_1", "OffroadCarInfo_1", "GPSViewer_1", "OverallMap_1", "PositionMap_1",
                 "Compass_1", "ManeuverList_1", "WaypointList_1", "NavSymbol_1")
 # the split maps are redrawn at most this often (s) while the car moves
@@ -3233,6 +4295,8 @@ def split_items(app):
             continue
         if item[0] == "WAYPOINT_LIST" and not (app.hmi.wp_mode and getattr(app, "wp_tour", None)):
             continue
+        if item[0] == "TOURPLAN" and not (app.hmi.destination and app.hmi.stopovers):
+            continue                     # the tour plan: a tour (Nav_Tour_TpSplitScreen)
         out.append(item)
     return out
 
@@ -3260,19 +4324,24 @@ class SplitScreen:
         self.node = guidance_node(app)
         comp = lambda c: app.hmi_fw.fw.component("vdo/rns/uig/xbc/list/%sComponent" % c)
         self.tpl_man, self.tpl_wp = comp("VWList_Item_3_175"), comp("VWList_Item_2_176")
+        self.tpl_tour = comp("VWList_Item_4_174")
 
         def close():
             app.hmi.settings["split_screen"] = False
             app.hmi.save()
             app.hmi_split_screen_changed()
+        # before the overlay: its first refresh may draw a split map already
+        self._last = None
+        self._map = (None, 0.0, None)          # (image, time, key)
         self.ov = FwOverlay(app, self.fw_tree, [(0, 0, 400, 384)],
-                            handlers={"Close_Button_1": close, "Button_1": self.dropdown},
+                            handlers={"Close_Button_1": close, "Button_1": self.dropdown,
+                                      # rows tapped: SS_MAP_MANEUVERLIST / SS_MAP_TOURPLAN
+                                      "List_2": lambda r: map_maneuver_list(app),
+                                      "List_3": lambda r: tour_plan(app)},
                             shown={"Splitscreen_Container_1"}, extra=self._extra)
         self.ov.is_map_bar = True
         self.ov.on_background_tap = self._tap
         self.ov._on_destroy = [lambda: setattr(app, "_split_screen", None)]
-        self._last = None
-        self._map = (None, 0.0, None)          # (image, time, key)
         self.show()
 
     # content --------------------------------------------------------------
@@ -3297,6 +4366,8 @@ class SplitScreen:
             lists["List_2"] = {"templates": [self.tpl_man], "rows": self._maneuver_rows()}
         elif item == "WAYPOINT_LIST":
             lists["List_1"] = {"templates": [self.tpl_wp], "rows": self._waypoint_rows()}
+        elif item == "TOURPLAN":
+            lists["List_3"] = {"templates": [self.tpl_tour], "rows": split_tourplan_rows(app)}
         return texts, lists
 
     def _maneuver_rows(self):
@@ -3359,9 +4430,18 @@ class SplitScreen:
         return dd
 
     def _tap(self, x, y):
-        """A tap on a split map: Menu_MAP_OVERALLMAP_OPT."""
-        if self.content() in ("POSITION_MAP", "OVERALL_MAP") and 15 <= x < 385 and 78 <= y < 374:
+        """A tap on a split map: Menu_MAP_OVERALLMAP_OPT; on the manoeuvre
+        list Menu_MAP_ROUTE_MANEUVERLIST_LIST, on the tour plan the tour plan
+        (Menu_MAP_MAINRules: SS_MAP_MANEUVERLIST / SS_MAP_TOURPLAN)."""
+        item = self.content()
+        if not (0 <= x < 400 and 75 <= y < 384):
+            return
+        if item in ("POSITION_MAP", "OVERALL_MAP") and 15 <= x < 385 and 78 <= y < 374:
             split_map_options(self.app)
+        elif item == "MANEUVER_LIST":
+            map_maneuver_list(self.app)
+        elif item == "TOURPLAN":
+            tour_plan(self.app)
 
     # drawing ----------------------------------------------------------------
     def _extra(self, cw, ch):
@@ -3388,7 +4468,10 @@ class SplitScreen:
             return place(canvas, 0, 80, 400, 158)
         if item in ("POSITION_MAP", "OVERALL_MAP"):
             img = self._map_image("position" if item == "POSITION_MAP" else "overview")
-            return place(img, 15, 78, 370, 296) if img is not None else []
+            if img is None:
+                return []
+            sw, sh = max(1, int(round(370 * sx))), max(1, int(round(296 * sy)))
+            return [(split_map_resized(img, sw, sh), int(round(15 * sx)), int(round(78 * sy)), sw, sh)]
         if item == "OFFROAD_CAR_INFO":
             return place(offroad_image(app, 400, 304), 0, 80, 400, 304)
         return []
@@ -3396,7 +4479,8 @@ class SplitScreen:
     def _map_image(self, kind):
         import time as _time
         view = self.app.hmi.settings.get("split_map_view", "2D")
-        key = (kind, view, getattr(self.app, "route", None) is not None)
+        key = (kind, view, getattr(self.app, "route", None) is not None,
+               bool(self.app.hmi.settings.get("split_map_topo")))
         img, t, k = self._map
         if img is None or k != key or _time.time() - t >= SPLIT_MAP_REFRESH_S:
             img = self.app.split_map_image(kind, 370, 296, view=view)
@@ -3410,13 +4494,30 @@ class SplitScreen:
         if key != self._last and self.ov.winfo_exists():
             changed_item = self._last is None or self._last[0] != item
             self._last = key
-            if changed_item or item in ("COMPASS", "GPS_VIEWER", "MANEUVER_LIST", "WAYPOINT_LIST"):
+            if changed_item or item in ("COMPASS", "GPS_VIEWER", "MANEUVER_LIST", "WAYPOINT_LIST", "TOURPLAN"):
                 self.show()
             else:
                 self.ov.refresh_extra()
 
     def destroy(self):
         self.ov.destroy()
+
+
+_SPLIT_RESIZED = []      # [(image, (w, h), resized)], the latest first
+
+
+def split_map_resized(img, sw, sh):
+    """A split-map image (App.split_map_image, which gives the same object
+    while its inputs stay) scaled to sw x sh with LANCZOS, kept for the last
+    few, so a refresh of an unchanged map does not resize it again."""
+    for k, (im, size, out) in enumerate(_SPLIT_RESIZED):
+        if im is img and size == (sw, sh):
+            _SPLIT_RESIZED.insert(0, _SPLIT_RESIZED.pop(k))
+            return out
+    out = img.resize((sw, sh), Image.LANCZOS)
+    _SPLIT_RESIZED.insert(0, (img, (sw, sh), out))
+    del _SPLIT_RESIZED[4:]
+    return out
 
 
 def split_map_options(app):
@@ -3442,6 +4543,9 @@ def split_map_options(app):
         st["split_map_topo"] = not st.get("split_map_topo")
         app.hmi.save()
         p.set_content(states=states())
+        split = getattr(app, "_split_screen", None)
+        if split is not None:
+            split._map = (None, 0.0, None)        # drawn again with / without the land
 
     def map_img(cw, ch):
         split = getattr(app, "_split_screen", None)
@@ -3451,76 +4555,11 @@ def split_map_options(app):
             return []
         sx, sy = cw / 800.0, ch / 480.0
         sw, sh = max(1, int(370 * sx)), max(1, int(296 * sy))
-        return [(img.resize((sw, sh), Image.LANCZOS), int(15 * sx), int(78 * sy), sw, sh)]
+        return [(split_map_resized(img, sw, sh), int(15 * sx), int(78 * sy), sw, sh)]
     p = FwOverlay(app, "Menu_MAP_OVERALLMAP_OPT", [(0, 0, 800, 480)], opaque=True, extra=map_img,
                   handlers={"Button_4": lambda: view("2D"), "Button_3": lambda: view("3D"), "Button_2": topo},
                   states=states())
     return p
-
-
-def maneuver_list(app):
-    """Menu_NAV_ROUTE_MANEUVERLIST_LIST: the route's manoeuvres, each "in
-    <distance> <pictogram>: <road>"; a row opens the details (669 / 670)."""
-    route = getattr(app, "route", None)
-    if route is None:
-        return None
-    from rns510_route import format_distance
-    along = app.route_along()
-    mans = [m for m in route.maneuvers if m["at"] >= along]
-    words = {"Turn-045_r": "slight right", "Turn-045_l": "slight left", "Turn-090_r": "right",
-             "Turn-090_l": "left", "Turn-135_r": "sharp right", "Turn-135_l": "sharp left",
-             "U-Turn-Left": "U-turn", "U-Turn-Right": "U-turn", "Exit_R": "exit right",
-             "Exit_L": "exit left", "Arrived": "destination"}
-    rows = ["%s  %s  %s" % (format_distance(m["at"] - along), words.get(m["pictogram"], m["pictogram"]),
-                            m["name"]) for m in mans]
-
-    def pick(r):
-        m = mans[r]
-        idx = app.hmi_fw.rule_text("Menu_NAV_ROUTE_MANEUVERLIST_DETAIL", 3)
-        body = app.hmi_fw.text(idx, format_distance(m["at"] - along), words.get(m["pictogram"], ""),
-                               m["name"] or "—") if idx is not None else rows[r]
-        p = FwPanel(app, "Menu_NAV_ROUTE_MANEUVERLIST_DETAIL", texts={"Text_2": body})
-
-        def icon(cw, ch, name=m["pictogram"]):
-            pic = pictogram_image(app, name)
-            node = hfw.find_node(app.hmi_fw.screens["Menu_NAV_ROUTE_MANEUVERLIST_DETAIL"], "Icon_5") or {}
-            if pic is None or not node:
-                return []
-            bbox = pic.getbbox() or (0, 0, pic.width, pic.height)
-            x, y, w, h = node["Bounds"]
-            sx, sy = cw / 800.0, ch / 480.0
-            sw, sh = max(1, int(w * 2 * sx)), max(1, int(h * 2 * sy))
-            return [(pic.crop(bbox).resize((sw, sh), Image.LANCZOS), int(x * sx), int(y * sy), sw, sh)]
-        p.extra = icon
-        p.refresh()
-        return p
-    return single_list(app, "Menu_NAV_ROUTE_MANEUVERLIST_LIST", None, rows, pick)
-
-
-def route_list(app):
-    """Menu_NAV_ROUTE_ROUTELIST_LIST: the roads of the route with their
-    lengths, then the destination."""
-    route = getattr(app, "route", None)
-    if route is None:
-        return None
-    from rns510_route import format_distance
-    rows, cur, acc = [], None, 0.0
-    for leg in route.legs:
-        for st in leg.steps:
-            name = st.name or "—"
-            if cur is not None and name == cur:
-                acc += st.length
-                continue
-            if cur is not None:
-                rows.append("%s  %s" % (format_distance(acc), cur))
-            cur, acc = name, st.length
-    if cur is not None:
-        rows.append("%s  %s" % (format_distance(acc), cur))
-    d = app.hmi.destination
-    idx = app.hmi_fw.rule_text("Menu_NAV_ROUTE_ROUTELIST_LIST", 1)
-    if d:
-        rows.append((app.hmi_fw.text(idx, d["name"]) if idx is not None else d["name"]).replace("\n", " "))
-    return single_list(app, "Menu_NAV_ROUTE_ROUTELIST_LIST", None, rows, lambda r: None)
 
 
 # ------------------------------------------------------- instrument cluster
@@ -3932,11 +4971,22 @@ def text_speller(app, screen, value, on_ok, keyboard="Free_Upper_Latin"):
 
 def save_tour(app):
     """Save tour: Menu_NAV_EDIT_TOUR_NAME for the name (the current one
-    proposed), then "Tour saved." (Overlay_PO_NAV_TOUR_SAVED_SUCCESS)."""
+    proposed), then "Tour saved." (Overlay_PO_NAV_TOUR_SAVED_SUCCESS). The
+    name of another saved tour: Overlay_PO_NAV_EDIT_TOUR_NAME_HINT (then
+    the speller again); the tour memory full (hmi.TOUR_LIMIT):
+    Overlay_PO_NAV_SAVE_TOUR_MEM_FULL, Delete picks a tour to overwrite."""
     if not app.hmi.destination:
         return None
 
     def ok(name):
+        tours = app.hmi.tours
+        taken = any(t["name"] == name for t in tours)
+        if taken and name != app.hmi.tour_name:
+            popup(app, "Overlay_PO_NAV_EDIT_TOUR_NAME_HINT", {"Button1_1": lambda: save_tour(app)})
+            return
+        if not taken and len(tours) >= hmi.TOUR_LIMIT:
+            popup(app, "Overlay_PO_NAV_SAVE_TOUR_MEM_FULL", {"Button1_1": lambda: save_tour_delete(app, name)})
+            return
         app.hmi.save_tour(name)
         popup(app, "Overlay_PO_NAV_TOUR_SAVED_SUCCESS")
         refresh_all(app)
@@ -3944,10 +4994,13 @@ def save_tour(app):
 
 
 def load_tour_list(app):
-    """Menu_NAV_LOAD_TOUR_LIST: the saved tours; a row opens its details."""
-    tours = app.hmi.tours
-    return single_list(app, "Menu_NAV_LOAD_TOUR_LIST", None, [t["name"] for t in tours],
-                       lambda r: load_tour_detail(app, r))
+    """Menu_NAV_LOAD_TOUR_LIST: the saved tours; a row opens its details.
+    Guidance running: Overlay_PO_NAV_TOUR_STOP_LIST first."""
+    def open_():
+        tours = app.hmi.tours
+        return single_list(app, "Menu_NAV_LOAD_TOUR_LIST", None, [t["name"] for t in tours],
+                           lambda r: load_tour_detail(app, r))
+    return guidance_stop_first(app, "Overlay_PO_NAV_TOUR_STOP_LIST", open_)
 
 
 def load_tour_detail(app, k):
@@ -4003,7 +5056,13 @@ def tour_memory(app):
             app.hmi.tours = []
             app.hmi.save()
             refresh()
-        popup(app, "Overlay_PO_NAV_DEL_TOUR_MEM_CONFIRM", {"Button1_1": ok})
+
+        def confirm():
+            popup(app, "Overlay_PO_NAV_DEL_TOUR_MEM_CONFIRM", {"Button1_1": ok})
+        # the guided tour among them: Overlay_PO_NAV_TOUR_STOP_DELALL first
+        if app.hmi.tour_name and any(t["name"] == app.hmi.tour_name for t in app.hmi.tours):
+            return guidance_stop_first(app, "Overlay_PO_NAV_TOUR_STOP_DELALL", confirm)
+        confirm()
 
     def modify():
         tours = app.hmi.tours
@@ -4013,6 +5072,11 @@ def tour_memory(app):
 
             def rename():
                 def ok(name):
+                    if any(x is not t and x["name"] == name for x in tours):
+                        popup(app, "Overlay_PO_NAV_EDIT_TOUR_NAME_HINT", {"Button1_1": rename})
+                        return
+                    if app.hmi.tour_name == t["name"]:
+                        app.hmi.tour_name = name
                     t["name"] = name
                     app.hmi.tours.sort(key=lambda x: x["name"].upper())
                     app.hmi.save()
@@ -4024,9 +5088,16 @@ def tour_memory(app):
                     tours.remove(t)
                     app.hmi.save()
                     lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=[x["name"] for x in tours])})
-                pop = popup(app, "Overlay_PO_NAV_DEL_TOUR_CONFIRM", {"Button1_1": ok})
-                pop.set_content({"Text_1": t["name"]})
-            pushup(app, [(T(1079), rename, True), (T(1078), delete, True)])
+
+                def confirm():
+                    pop = popup(app, "Overlay_PO_NAV_DEL_TOUR_CONFIRM", {"Button1_1": ok})
+                    pop.set_content({"Text_1": t["name"]})
+                # the guided tour: Overlay_PO_NAV_TOUR_STOP_DEL first
+                if t["name"] == app.hmi.tour_name:
+                    return guidance_stop_first(app, "Overlay_PO_NAV_TOUR_STOP_DEL", confirm)
+                confirm()
+            pushup(app, [(screen_title(app, "Menu_NAV_TOUR_DETAIL"), lambda: tour_details(app, t), True),
+                         (T(1079), rename, True), (T(1078), delete, True)])
         lst = single_list(app, "Menu_NAV_MODIFY_TOUR_LIST", None, [t["name"] for t in tours], pick)
         return lst
     p = FwPanel(app, screen, handlers={"Button_2_1": delete_all, "Button_1_1": modify},
@@ -4040,11 +5111,12 @@ def tour_memory(app):
 CONGESTION_LENGTHS_M = (500, 1000, 2000, 3000, 5000, 10000, 20000)
 
 
-def congestion_ahead(app):
-    """Menu_MAP_ROUTE_CONGESTION_AHEAD "Set length of congestion": the
+def congestion_ahead(app, screen="Menu_MAP_ROUTE_CONGESTION_AHEAD"):
+    """Menu_MAP_ROUTE_CONGESTION_AHEAD "Set length of congestion" (from NAV
+    main: Menu_NAV_ROUTE_CONGESTION_AHEAD, the same controls): the
     stretch ahead on the route shown in the blocked-road colour; tapping the
     length field steps the length, OK blocks it and calculates a new route
-    (Overlay_PO_MAP_ROUTE_CHANGED_HINT)."""
+    (Overlay_PO_MAP_ROUTE_CHANGED_HINT / _NAV_ROUTE_CHANGED_HINT)."""
     from rns510_route import format_distance
     if getattr(app, "route", None) is None:
         return None
@@ -4067,13 +5139,18 @@ def congestion_ahead(app):
         L = CONGESTION_LENGTHS_M[k[0]]
         ov.destroy()
         if app.hmi_block_ahead(L):
-            popup(app, "Overlay_PO_MAP_ROUTE_CHANGED_HINT")
+            popup(app, "Overlay_PO_MAP_ROUTE_CHANGED_HINT" if "_MAP_" in screen
+                  else "Overlay_PO_NAV_ROUTE_CHANGED_HINT")
 
     def closed():
         app.congestion_preview = None
+        if "_NAV_" in screen:
+            app.hmi_restore_screens()
         if app.center_lon is not None:
             app._redraw()
-    ov = FwOverlay(app, "Menu_MAP_ROUTE_CONGESTION_AHEAD",
+    if "_NAV_" in screen:
+        app.hmi_hide_screens_temporarily()     # NAV main under it: the map shows
+    ov = FwOverlay(app, screen,
                    [(0, 0, 800, 75), (10, 75, 100, 160), (10, 315, 100, 160), (110, 395, 590, 80),
                     (700, 315, 100, 160)],
                    handlers={"FieldClickResolver_1": step, "OK_Button_1": ok,
@@ -4083,49 +5160,6 @@ def congestion_ahead(app):
                              "CenterPosition_Button_1": app.hmi_car_centre})
     ov._on_destroy = [closed]
     preview()
-    return ov
-
-
-def block_list(app):
-    """Menu_NAV_ROUTE_DEL_TEMP_CONGESTION_LIST "Remove exclusion": the
-    blocked stretches; a row asks to delete it (confirmation pop-up)."""
-    from rns510_route import format_distance
-    blocks = app.blocks
-
-    def rows():
-        return ["%s  %s" % (format_distance(b["length"]), b["name"]) for b in blocks]
-
-    def pick(r):
-        idx = app.hmi_fw.rule_text("Overlay_PO_NAV_ROUTE_DEL_TEMP_CONGESTION_CONFIRM", 1)
-
-        def ok():
-            app.hmi_remove_block(r)
-            if lst.winfo_exists():
-                lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=rows())})
-        pop = popup(app, "Overlay_PO_NAV_ROUTE_DEL_TEMP_CONGESTION_CONFIRM", {"Button1_1": ok})
-        pop.set_content({"Text_1": app.hmi_fw.text(idx, rows()[r]) if idx is not None else rows()[r]})
-    lst = single_list(app, "Menu_NAV_ROUTE_DEL_TEMP_CONGESTION_LIST", None, rows(), pick)
-    return lst
-
-
-def alternative_routes(app):
-    """Setup "Suggest 3 alternative routes": a push-up of the fastest,
-    shortest and most economic routes with length and time (the firmware's
-    route-type texts); the one picked becomes the route. The firmware has no
-    screen of its own for this."""
-    from rns510_route import format_distance, format_duration
-    names = {"fastest": T(957), "shortest": T(959), "economic": T(956)}
-    items = []
-    for k, (mode, r) in enumerate(app.route_alternatives):
-        label = "%s: %s, %s" % (names.get(mode, mode), format_distance(r.length), format_duration(r.time))
-        items.append((label, lambda k=k: app.hmi_pick_route(k), True))
-    if not items:
-        return None
-    ov = pushup(app, items)
-    if ov is not None:
-        # closing without a choice keeps the fastest
-        # (deferred: a choice runs after the push-up closes)
-        ov._on_destroy = [lambda: app.root.after(50, lambda: app.route_alternatives and app.hmi_pick_route(0))]
     return ov
 
 
@@ -4161,16 +5195,21 @@ def wp_tour_menu(app):
     "Route_Text_Button"): Record waypoint tour (Menu_NAV_WP_START_REC_MAIN),
     Edit waypoint tour (Menu_NAV_WP_TP_MAIN)."""
     tx = app.hmi_fw.text
+    # guiding: Overlay_PO_NAV_WP_TOUR_STOP ("Route guidance is active...") before recording
     return pushup(app, [
-        (tx(590), lambda: wp_start_record(app), getattr(app, "wp_recording", None) is None),
+        (tx(590), lambda: guidance_stop_first(app, "Overlay_PO_NAV_WP_TOUR_STOP", lambda: wp_start_record(app), wp=True),
+         getattr(app, "wp_recording", None) is None),
         (tx(580), lambda: wp_tour_plan(app), bool(getattr(app, "wp_tour", None)))])
 
 
 def wp_memory_menu(app):
     """Waypoint mode's Memory push-up ("Memory_Text_Button"): Load waypoint
-    tour, Edit waypoint tour memory."""
+    tour (guiding: Overlay_PO_NAV_WP_TOUR_STOP_LOAD first), Edit waypoint
+    tour memory."""
     tx = app.hmi_fw.text
-    return pushup(app, [(tx(583), lambda: wp_load_list(app), bool(app.hmi.wp_tours)),
+    return pushup(app, [(tx(583), lambda: guidance_stop_first(app, "Overlay_PO_NAV_WP_TOUR_STOP_LOAD",
+                                                              lambda: wp_load_list(app), wp=True),
+                         bool(app.hmi.wp_tours)),
                         (tx(584), lambda: wp_memory(app), True)])
 
 
@@ -4314,6 +5353,8 @@ def wp_tour_plan(app):
             new.destroy()
             app.hmi_hide_screens_temporarily()
             map_gps(app, lambda e: (app.hmi_restore_screens(), put(e["lon"], e["lat"])), title=tx(908))
+        if not wp_memory_check(app, manual=True):          # Overlay_PO_NAV_WP_WAYPOINT_MEM_FULL
+            return
         new = FwPanel(app, "Menu_NAV_WP_WAYPOINT_NEW_MAIN", handlers={
             "Button_Normal_Mode_1": here, "Button_Demo_Mode_1": on_map})
 
@@ -4394,11 +5435,12 @@ def wp_start_tour(app):
     t = app.wp_tour
     if t is None:
         return None
+    # each start goes through wp_begin (on-road / off-road, demo mode)
     return FwPanel(app, "Menu_NAV_WP_START_TOUR_MAIN", handlers={
-        "Button_22_1": lambda: app.wp_start_guidance(t, 0, 1),
-        "Button_11_1": lambda: app.wp_start_guidance(t, app.wp_closest(t), 1),
-        "Button_12_1": lambda: app.wp_start_guidance(t, len(t["points"]) - 1, -1),
-        "Button_21_1": lambda: wp_select(app, t)},
+        "Button_22_1": lambda: wp_begin(app, t, 0, 1),
+        "Button_11_1": lambda: wp_begin(app, t, app.wp_closest(t), 1),
+        "Button_12_1": lambda: wp_begin(app, t, len(t["points"]) - 1, -1),
+        "Button_21_1": lambda: wp_select_start(app, t)},
         texts={"Text_1": "%s\n%d" % (t["name"], len(t["points"]))})
 
 
@@ -4428,7 +5470,7 @@ def wp_memory(app):
         return {"Text_1": tx(891, str(len(tours)), str(sum(len(t["points"]) for t in tours)))}
 
     def states():
-        st = "normal" if tours and getattr(app, "wp_recording", None) is None else "disabled"
+        st = "normal" if tours else "disabled"
         return {"Button_2_1": st, "Button_1_1": st}
 
     def delete_all():
@@ -4438,7 +5480,12 @@ def wp_memory(app):
             app.wp_guiding = False
             app.hmi.save()
             p.set_content(texts(), states())
-        popup(app, "Overlay_PO_NAV_WP_TOUR_DEL_ALL_TOURS_CONFIRM", {"Button1_1": ok})
+
+        def confirm():
+            guidance_stop_first(app, "Overlay_PO_NAV_WP_TOUR_STOP_DELALL",
+                                lambda: popup(app, "Overlay_PO_NAV_WP_TOUR_DEL_ALL_TOURS_CONFIRM", {"Button1_1": ok}),
+                                wp=True)
+        wp_recording_stop_first(app, confirm)
     p = FwPanel(app, "Menu_NAV_WP_TOUR_MEM_MANAGE_MAIN", handlers={
         "Button_2_1": delete_all, "Button_1_1": lambda: wp_modify_list(app, lambda: p.set_content(texts(), states()))},
         texts=texts(), states=states())
@@ -4475,8 +5522,20 @@ def wp_modify_list(app, on_change=None):
                 app.wp_tour = None
                 app.wp_guiding = False
             changed()
-        pop = popup(app, "Overlay_PO_NAV_WP_TOUR_DELETE_CONFIRM", {"Button1_1": ok})
-        pop.set_content({"Text_1": tx(881 if app.wp_tour is t else 880, *_wp_tour_args(app, t))})
+
+        def confirm():
+            pop = popup(app, "Overlay_PO_NAV_WP_TOUR_DELETE_CONFIRM", {"Button1_1": ok})
+            pop.set_content({"Text_1": tx(881 if app.wp_tour is t else 880, *_wp_tour_args(app, t))})
+
+        def guided():
+            # the tour being guided: Overlay_PO_NAV_WP_TOUR_STOP_DEL first
+            if app.wp_tour is t:
+                return guidance_stop_first(app, "Overlay_PO_NAV_WP_TOUR_STOP_DEL", confirm, wp=True)
+            confirm()
+        rec = getattr(app, "wp_recording", None) or {}
+        if rec.get("base") == t["name"]:
+            return wp_recording_stop_first(app, guided)       # the tour being extended
+        guided()
 
     def rename(r):
         t = tours[r]
@@ -4621,51 +5680,171 @@ def block_route_list(app, first):
     return lst
 
 
-def permanent_block_list(app):
-    """Menu_NAV_ROUTE_DEL_PERMANENT_CONGESTION_MAIN: the excluded sections; a
-    row asks to delete it (Overlay_PO_NAV_ROUTE_DEL_PERMANENT_CONGESTION_CONFIRM)."""
-    blocks = app.hmi.permanent_blocks
+# ------------------------------------------------------ SD destinations
+
+def sd_subfolders(folder):
+    """The first SD_FOLDER_LIMIT subfolders of `folder` (by name) and
+    whether there were more."""
+    try:
+        names = sorted(d for d in os.listdir(folder) if os.path.isdir(os.path.join(folder, d)))
+    except OSError:
+        names = []
+    return names[:SD_FOLDER_LIMIT], len(names) > SD_FOLDER_LIMIT
+
+
+# The unit lists the first 20 subfolders and the first 98 vCards / pictures
+# of a folder (firmware texts 1102-1105, 1114-1117).
+SD_FOLDER_LIMIT = 20
+SD_ITEM_LIMIT = 98
+
+
+def _browser_templates(app, screen):
+    """A browser list's (item, folder) row templates: the folder one is the
+    VWList_Item_Folder component or, without one, the row with an icon."""
+    tpls = app.hmi_fw.templates(screen)
+
+    def has_icon(t):
+        stack = [t]
+        while stack:
+            n = stack.pop()
+            if n.get("cls") == "WImage" and not n.get("name", "").startswith("ButtonImage") \
+                    and (n.get("Image") or -1) > 0:
+                return True
+            stack.extend(n.get("children", []))
+        return False
+    folder = next((t for t in tpls if "Folder" in t.get("cls", "")), None)
+    if folder is None and len(tpls) > 1:
+        folder = next((t for t in tpls if has_icon(t)), None)
+    item = next((t for t in tpls if t is not folder), None)
+    return item, folder
+
+
+def _folder_label(tpl):
+    stack = [tpl]
+    while stack:
+        n = stack.pop()
+        if n.get("cls") == "WLabel":
+            return n.get("name")
+        stack.extend(n.get("children", []))
+    return None
+
+
+def sd_browser(app, screen, folder, subs, labels, on_item, on_folder, extra_handlers=None, title=None):
+    """An SD-card list screen: the subfolders `subs` (folder rows) before
+    the items `labels`; a row opens its folder (on_folder(name)) or calls
+    on_item(k). In a subfolder (`title` given) the Folder button names it
+    and Up goes back."""
+    item_tpl, folder_tpl = _browser_templates(app, screen)
+    if folder_tpl is None:
+        subs = []
+    rows = list(subs) + list(labels)
 
     def pick(r):
-        def ok():
-            app.hmi_remove_permanent_block(r)
-            if lst.winfo_exists():
-                lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=[b["name"] for b in blocks])})
-        pop = popup(app, "Overlay_PO_NAV_ROUTE_DEL_PERMANENT_CONGESTION_CONFIRM", {"Button1_1": ok})
-        idx = app.hmi_fw.rule_text("Overlay_PO_NAV_ROUTE_DEL_PERMANENT_CONGESTION_CONFIRM", 1)
-        pop.set_content({"Text_1": app.hmi_fw.text(idx, blocks[r]["name"]) if idx is not None else blocks[r]["name"]})
-    lst = single_list(app, "Menu_NAV_ROUTE_DEL_PERMANENT_CONGESTION_MAIN", None, [b["name"] for b in blocks], pick)
+        i = lst.row_map[r] if r < len(lst.row_map) else r
+        if i < len(subs):
+            on_folder(subs[i])
+        elif i - len(subs) < len(labels):
+            on_item(i - len(subs))
+    lst = single_list(app, screen, None, rows, pick, extra_handlers=extra_handlers)
+    lst.handlers["List_1"] = pick
+    lst.row_map = list(range(len(rows)))
+    if subs and item_tpl is not None:
+        lab = _folder_label(folder_tpl)
+        lst.rows_all = [{lab: s} for s in subs] + list(labels)
+        lst.row_templates_all = [folder_tpl] * len(subs) + [item_tpl] * len(labels)
+        lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=lst.rows_all,
+                                              row_templates=lst.row_templates_all)})
+    if title is not None:
+        lab = _label_of(lst.tree, "Folder_1")
+        if lab:
+            lst.set_content({lab: title})
+        lst.handlers["Button_Up_1"] = lst.destroy
+    lst.folder = folder
     return lst
 
 
-# ------------------------------------------------------ SD destinations
+def _too_many(app, root, more, more_subs, names):
+    """The "Folder contains too many items" pop-up for a listed folder:
+    names = (both, folders only, items at the top, items in a subfolder)."""
+    both, folders, top, sub = names
+    if more and more_subs:
+        popup(app, both)
+    elif more_subs:
+        popup(app, folders)
+    elif more:
+        popup(app, top if root else sub)
 
-def sd_destinations(app):
-    """SD destinations: Menu_NAV_SD_DEST_VCARDS_CHOOSER with the vCards of
-    the SD-card folder (hmi.read_vcards(): those with a position, at most
-    98, Overlay_PO_NAV_DEST_INPUT_VCARDS_HINT when there are more); a row
-    becomes the destination. The switch button goes to the GPS pictures."""
-    cards, more = hmi.read_vcards(app.sd_folder())
-    if not cards:
+
+def sd_destinations(app, folder=None):
+    """SD destinations: Menu_NAV_SD_DEST_VCARDS_CHOOSER with the subfolders
+    and the vCards of the SD-card folder (hmi.read_vcards(): those with a
+    position); a subfolder opens Menu_NAV_SD_DEST_VCARDS_LIST (its vCards,
+    Up: back), a vCard its details (sd_vcard_details). More than 98 vCards
+    / 20 subfolders: Overlay_PO_NAV_DEST_INPUT_VCARDS_HINT (_1 in a
+    subfolder, _FOLDER, _BOTH). The switch button goes to the GPS
+    pictures of the same folder."""
+    root = folder is None
+    folder = app.sd_folder() if root else folder
+    screen = "Menu_NAV_SD_DEST_VCARDS_CHOOSER" if root else "Menu_NAV_SD_DEST_VCARDS_LIST"
+    cards, more = hmi.read_vcards(folder, limit=SD_ITEM_LIMIT)
+    subs, more_subs = sd_subfolders(folder) if root else ([], False)
+    if not cards and not subs:
         # the chooser's own "This list is empty."
-        app._set_status("SD destinations: no vCards with a position in %s." % app.sd_folder())
+        app._set_status("SD destinations: no vCards with a position in %s." % folder)
     rows = ["%s  %s" % (c["name"], c["address"]) if c["address"] else c["name"] for c in cards]
 
     def switch():
         lst.destroy()
-        picture_chooser(app)
-    def pick(r):
-        c = cards[lst.row_map[r]]
-        app.hmi_go_to_destination(hmi.HmiState.entry(c["name"], c["lon"], c["lat"]))
-    lst = single_list(app, "Menu_NAV_SD_DEST_VCARDS_CHOOSER", None, rows, pick,
-                      extra_handlers={"Button_Switch_1": switch})
+        picture_chooser(app, None if root else folder)
+    lst = sd_browser(app, screen, folder, subs, rows, lambda k: sd_vcard_details(app, cards, k),
+                     lambda name: sd_destinations(app, os.path.join(folder, name)),
+                     extra_handlers={"Button_Switch_1": switch},
+                     title=None if root else os.path.basename(folder.rstrip("\\/")))
     tx = app.hmi_fw.text
     # Search -> Menu_NAV_SD_DEST_SEARCH_SEARCHSPELLER, then "All" (Menu_NAV_SD_DEST_VCARDS_LISTRules)
-    list_search(app, lst, rows, "Menu_NAV_SD_DEST_SEARCH_SEARCHSPELLER", "Overlay_PO_NAV_SD_DEST_SEARCH_NOTFOUND",
-                "Button_Search_1", tx(800), tx(798))
-    if more:
-        popup(app, "Overlay_PO_NAV_DEST_INPUT_VCARDS_HINT")
+    list_search(app, lst, list(subs) + rows, "Menu_NAV_SD_DEST_SEARCH_SEARCHSPELLER",
+                "Overlay_PO_NAV_SD_DEST_SEARCH_NOTFOUND", "Button_Search_1", tx(800), tx(798))
+    lst.cards = cards
+    _too_many(app, root, more, more_subs, ("Overlay_PO_NAV_DEST_INPUT_VCARDS_HINT_BOTH",
+                                           "Overlay_PO_NAV_DEST_INPUT_VCARDS_HINT_FOLDER",
+                                           "Overlay_PO_NAV_DEST_INPUT_VCARDS_HINT",
+                                           "Overlay_PO_NAV_DEST_INPUT_VCARDS_HINT_1"))
     return lst
+
+
+def sd_vcard_details(app, cards, k):
+    """Menu_NAV_SD_DEST_VCARDS_DETAILS with ScreenArea_NAV_DEST_INPUT_
+    PICTURE_INFO2: a vCard's name, address and position, "%1/%2", Prev /
+    Next, Start: it becomes the destination - one the map data does not
+    cover: Overlay_PO_NAV_SD_DEST_ERROR."""
+    screen = "Menu_NAV_SD_DEST_VCARDS_DETAILS"
+    tree = _with_area(app, screen, "ScreenArea_NAV_DEST_INPUT_PICTURE_INFO2")
+    cur = [k]
+
+    def texts():
+        c = cards[cur[0]]
+        data = "\n".join(x for x in (c["name"], c.get("address") or "") if x) + "\n\n" + _object_text(app, c)
+        return {"LabelText_1": c["name"], "LabelText_2": _rule(app, screen, 2, cur[0] + 1, len(cards)),
+                "Text_2": data}
+
+    def states():
+        return {"PrevBtn_1": "normal" if cur[0] > 0 else "disabled",
+                "NextBtn_1": "normal" if cur[0] < len(cards) - 1 else "disabled"}
+
+    def step(d):
+        cur[0] = max(0, min(len(cards) - 1, cur[0] + d))
+        p.set_content(texts(), states())
+
+    def start():
+        c = cards[cur[0]]
+        if not on_map_data(app, c["lon"], c["lat"]):
+            popup(app, "Overlay_PO_NAV_SD_DEST_ERROR")
+            return
+        app.hmi_go_to_destination(hmi.HmiState.entry(c["name"], c["lon"], c["lat"]), memory=True)
+    p = FwPanel(app, tree, handlers={"PrevBtn_1": lambda: step(-1), "NextBtn_1": lambda: step(1),
+                                     "Start_1": start}, texts=texts(), states=states())
+    p.current = cur
+    return p
 
 
 # Destination memory size for the import's "Free memory" (the unit reports
@@ -4673,74 +5852,168 @@ def sd_destinations(app):
 DEST_MEMORY_LIMIT = 250
 # The import list marks a chosen vCard with this in front of its name.
 IMPORT_MARK = "+ "
+# Importing: one vCard per step of this many ms (the "Importing
+# destination %1 / %2" pop-up shows meanwhile).
+IMPORT_STEP_MS = 1
 
 
 def sd_import(app):
     """Memory -> Import destinations: Overlay_PO_NAV_MEM_MANAGE_SD_IMPORT_HINT
     (free memory), then Menu_NAV_MEM_MANAGE_SD_IMPORT_CHOOSER with the SD
-    folder's vCards: a row toggles it, Select all / Deselect all, OK imports
-    them into the destination memory and shows the result
-    (Menu_NAV_MEM_SD_IMPORT_MORE_SUCCESS)."""
-    cards, more = hmi.read_vcards(app.sd_folder())
+    folder's subfolders (each Menu_NAV_MEM_MANAGE_SD_IMPORT_SUBFOLDER,
+    "Import dest.: %1") and vCards: a row toggles it (beyond the free
+    memory: Overlay_PO_NAV_MEM_MANAGE_SD_IMPORT_FAILED), Select all /
+    Deselect all, OK imports the chosen ones (Overlay_PO_NAV_MEM_SD_IMPORT_
+    MORE_WAIT counting, Cancel stops) and shows the result
+    (Menu_NAV_MEM_SD_IMPORT_MORE_SUCCESS); vCards that could not be
+    imported (already in the memory): Overlay_PO_NAV_MEM_SD_IMPORT_SINGLE_
+    ERROR for one, Menu_NAV_MEM_SD_IMPORT_MORE_ERROR for several."""
+    root_folder = app.sd_folder()
+    cards, more = hmi.read_vcards(root_folder, limit=SD_ITEM_LIMIT)
     free = max(0, DEST_MEMORY_LIMIT - len(app.hmi.memory))
-    chosen = set()
+    chosen = []                      # chosen vCards, all folders together, in order
 
-    def rows():
-        return [(IMPORT_MARK if k in chosen else "") + c["name"] for k, c in enumerate(cards)]
+    def is_chosen(c):
+        return any(x is c for x in chosen)
 
-    def show():
-        lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=rows())})
+    def open_folder(folder, items, sub):
+        def rows():
+            return [(IMPORT_MARK if is_chosen(c) else "") + c["name"] for c in items]
 
-    def toggle(r):
-        chosen.symmetric_difference_update({r})
-        show()
+        def show():
+            labels = rows()
+            if getattr(lst, "rows_all", None) is not None:
+                n = len(lst.rows_all) - len(items)
+                lst.rows_all[n:] = labels
+                spec = dict(lst.lists["List_1"], rows=lst.rows_all)
+            else:
+                spec = dict(lst.lists["List_1"], rows=labels)
+            lst.set_content(lists={"List_1": spec})
 
-    def select_all(on):
-        chosen.clear()
-        if on:
-            chosen.update(range(min(len(cards), free)))
-        show()
+        def toggle(k):
+            c = items[k]
+            if is_chosen(c):
+                chosen[:] = [x for x in chosen if x is not c]
+            elif len(chosen) >= free:
+                pu = popup(app, "Overlay_PO_NAV_MEM_MANAGE_SD_IMPORT_FAILED")
+                pu.set_content({"Text_1": _rule(app, "Overlay_PO_NAV_MEM_MANAGE_SD_IMPORT_FAILED", 1, free)})
+                return
+            else:
+                chosen.append(c)
+            show()
 
-    def ok():
-        picked = [cards[k] for k in sorted(chosen)][:free]
-        n0 = len(app.hmi.memory)
-        for c in picked:
-            app.hmi.add_to_memory(hmi.HmiState.entry(c["name"], c["lon"], c["lat"]))
-        done = len(app.hmi.memory) - n0
-        lst.destroy()
-        names = "\n".join(c["name"] for c in picked)
-        res = FwPanel(app, "Menu_NAV_MEM_SD_IMPORT_MORE_SUCCESS",
-                      texts={"Text_2": app.hmi_fw.text(612, done, len(picked), names)})
-        res.handlers["ButtonSave_1"] = res.destroy
-        app.hmi_map_option_changed()
+        def select_all(on):
+            if on:
+                for c in items:
+                    if not is_chosen(c) and len(chosen) < free:
+                        chosen.append(c)
+            else:
+                chosen[:] = [x for x in chosen if not any(x is c for c in items)]
+            show()
+        handlers = {"SelectAll_1": lambda: select_all(True), "DeselectAll_1": lambda: select_all(False),
+                    "OK_1": ok}
+        if sub:
+            screen = "Menu_NAV_MEM_MANAGE_SD_IMPORT_SUBFOLDER"
+            title = _rule(app, screen, 1, os.path.basename(folder.rstrip("\\/")))
+            subs = []
+        else:
+            screen = "Menu_NAV_MEM_MANAGE_SD_IMPORT_CHOOSER"
+            title = None
+            subs, more_subs = sd_subfolders(folder)
 
-    def open_list():
-        nonlocal lst
-        lst = single_list(app, "Menu_NAV_MEM_MANAGE_SD_IMPORT_CHOOSER", None, rows(), toggle, extra_handlers={
-            "SelectAll_1": lambda: select_all(True), "DeselectAll_1": lambda: select_all(False), "OK_1": ok})
+        def into(name):
+            path = os.path.join(folder, name)
+            sub_cards, sub_more = hmi.read_vcards(path, limit=SD_ITEM_LIMIT)
+            open_folder(path, sub_cards, True)
+            if sub_more:
+                popup(app, "Overlay_PO_NAV_DEST_INPUT_VCARDS_HINT_1")
+        lst = sd_browser(app, screen, folder, subs, rows(), toggle, into, extra_handlers=handlers, title=title)
         lst.set_content(states={"Button_Search_1": "disabled"})
         lst.chosen = chosen
-    lst = None
+        lists.append(lst)
+        return lst
+    lists = []
+
+    def ok():
+        picked = list(chosen[:free])
+        for w in lists:
+            if w.winfo_exists():
+                w.destroy()
+        state = {"k": 0, "stop": False, "done": [], "failed": []}
+
+        def cancel():
+            state["stop"] = True
+        wait = popup(app, "Overlay_PO_NAV_MEM_SD_IMPORT_MORE_WAIT", {"Button1_1": cancel})
+
+        def step():
+            k = state["k"]
+            if state["stop"] or k >= len(picked):
+                if wait.winfo_exists():
+                    wait.destroy()
+                return finish()
+            wait.set_content({"Text_1": _rule(app, "Overlay_PO_NAV_MEM_SD_IMPORT_MORE_WAIT", 2, k + 1, len(picked))})
+            c = picked[k]
+            n0 = len(app.hmi.memory)
+            app.hmi.add_to_memory(hmi.HmiState.entry(c["name"], c["lon"], c["lat"]))
+            (state["done"] if len(app.hmi.memory) > n0 else state["failed"]).append(c)
+            state["k"] = k + 1
+            app.root.after(IMPORT_STEP_MS, step)
+
+        def finish():
+            done, failed = state["done"], state["failed"]
+            if len(picked) == 1 and failed:
+                pu = popup(app, "Overlay_PO_NAV_MEM_SD_IMPORT_SINGLE_ERROR")
+                pu.set_content({"Text_1": _rule(app, "Overlay_PO_NAV_MEM_SD_IMPORT_SINGLE_ERROR", 1, failed[0]["name"])})
+            else:
+                names = "\n".join(c["name"] for c in done)
+                res = FwPanel(app, "Menu_NAV_MEM_SD_IMPORT_MORE_SUCCESS",
+                              texts={"Text_2": app.hmi_fw.text(612, len(done), state["k"], names)})
+                res.handlers["ButtonSave_1"] = res.destroy
+                if failed:
+                    err = FwPanel(app, "Menu_NAV_MEM_SD_IMPORT_MORE_ERROR", texts={"Text_2": "\n".join(
+                        _rule(app, "Menu_NAV_MEM_SD_IMPORT_MORE_ERROR", 1, c["name"]) for c in failed)})
+                    err.handlers["ButtonSave_1"] = err.destroy
+            app.hmi_map_option_changed()
+        step()
+
+    def open_list():
+        open_folder(root_folder, cards, False)
     hint = popup(app, "Overlay_PO_NAV_MEM_MANAGE_SD_IMPORT_HINT", {"Button1_1": open_list})
     hint.set_content({"Text_1": app.hmi_fw.text(1136 if more else 1137, free)})
     return hint
 
 
-def picture_chooser(app):
-    """Menu_NAV_DEST_INPUT_PICTURE_CHOOSER "Select a picture:": the JPEG
-    photos of the SD-card folder with a GPS position (hmi.read_gps_pictures);
-    a row opens the picture; the switch button goes back to the vCards."""
-    pics = hmi.read_gps_pictures(app.sd_folder())
-    if not pics:
-        app._set_status("SD destinations: no pictures with a GPS position in %s." % app.sd_folder())
+def picture_chooser(app, folder=None):
+    """Menu_NAV_DEST_INPUT_PICTURE_CHOOSER "Select a picture:": the
+    subfolders and the JPEG photos with a GPS position (hmi.
+    read_gps_pictures) of the SD-card folder; a subfolder opens
+    Menu_NAV_DEST_INPUT_PICTURE_THUMBS (its subfolders and pictures, Up:
+    back), a picture its view. More than 98 / 20: Overlay_PO_NAV_DEST_
+    INPUT_PICTURE_HINT (_1 in a subfolder, _FOLDER, _BOTH). The switch
+    button goes back to the vCards."""
+    root = folder is None
+    folder = app.sd_folder() if root else folder
+    screen = "Menu_NAV_DEST_INPUT_PICTURE_CHOOSER" if root else "Menu_NAV_DEST_INPUT_PICTURE_THUMBS"
+    pics = hmi.read_gps_pictures(folder, limit=SD_ITEM_LIMIT + 1)
+    more = len(pics) > SD_ITEM_LIMIT
+    pics = pics[:SD_ITEM_LIMIT]
+    subs, more_subs = sd_subfolders(folder)
+    if not pics and not subs:
+        app._set_status("SD destinations: no pictures with a GPS position in %s." % folder)
 
     def switch():
         lst.destroy()
-        sd_destinations(app)
-    lst = single_list(app, "Menu_NAV_DEST_INPUT_PICTURE_CHOOSER", None, [e["name"] for e in pics],
-                      lambda r: picture_view(app, pics, r), extra_handlers={"Button_Switch_1": switch})
+        sd_destinations(app, None if root else folder)
+    lst = sd_browser(app, screen, folder, subs, [e["name"] for e in pics], lambda r: picture_view(app, pics, r),
+                     lambda name: picture_chooser(app, os.path.join(folder, name)),
+                     extra_handlers={"Button_Switch_1": switch},
+                     title=None if root else os.path.basename(folder.rstrip("\\/")))
     lst.set_content(states={"Button_Search_1": "disabled"})
     lst.pictures = pics
+    _too_many(app, root, more, more_subs, ("Overlay_PO_NAV_DEST_INPUT_PICTURE_HINT_BOTH",
+                                           "Overlay_PO_NAV_DEST_INPUT_PICTURE_HINT_FOLDER",
+                                           "Overlay_PO_NAV_DEST_INPUT_PICTURE_HINT",
+                                           "Overlay_PO_NAV_DEST_INPUT_PICTURE_HINT_1"))
     return lst
 
 
@@ -4828,6 +6101,9 @@ def picture_view(app, pics, k, info=False):
 
     def start():
         e = pics[cur[0]]
+        if not on_map_data(app, e["lon"], e["lat"]):
+            popup(app, "Overlay_PO_NAV_DEST_INPUT_PICTURE_ERROR")      # "Route guidance not possible."
+            return
         app.hmi_go_to_destination(hmi.HmiState.entry(e["name"], e["lon"], e["lat"]))
     p = FwOverlay(app, tree, [(0, 0, 800, 480)], handlers={
         "PrevBtn_1": lambda: step(-1), "NextBtn_1": lambda: step(1), "Play_1": play,
@@ -4835,6 +6111,442 @@ def picture_view(app, pics, k, info=False):
         texts=texts(), states=states(), opaque=True, extra=picture)
     p.current = cur
     return p
+
+
+# ------------------------------- destinations, memory, tours: more screens
+
+def _rule(app, screen, nargs, *args, k=0, need=None):
+    """`screen`'s k-th Rules text with places %1..%nargs, filled with
+    `args` (the args on their own lines without such a text)."""
+    idx = app.hmi_fw.rule_text(screen, nargs, k, need=need)
+    return app.hmi_fw.text(idx, *args) if idx is not None else "\n".join(str(a) for a in args)
+
+
+def on_map_data(app, lon, lat):
+    """True where the disc has map tiles (route guidance is possible);
+    True too while no tile boxes are loaded (nothing to tell)."""
+    data = getattr(app, "data", None)
+    arrays = getattr(data, "_bbox_arrays", None) or {}
+    if not arrays:
+        return True
+    return any(data.tile_ids_in_bbox(layer, lon, lon, lat, lat) for layer in arrays)
+
+
+def home_stored(app, entry):
+    """Overlay_PO_NAV_SETUP_HOME_STORED "Home address saved: %1"."""
+    pu = popup(app, "Overlay_PO_NAV_SETUP_HOME_STORED")
+    pu.set_content({"Text_1": _rule(app, "Overlay_PO_NAV_SETUP_HOME_STORED", 1, entry["name"])})
+    return pu
+
+
+def home_hint(app):
+    """Menu_NAV_SETUP_HOME_HINT "Enter home address" (Home in the
+    destination input without one): the current position, or a destination
+    entry, becomes the home address (then "Home address saved")."""
+    def store(entry):
+        app.hmi.home = hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"])
+        app.hmi.save()
+        if p.winfo_exists():
+            p.destroy()
+        home_stored(app, app.hmi.home)
+
+    def current():
+        lon, lat = app.hmi_view_center()
+        store(hmi.HmiState.entry(app.hmi_place_name(lon, lat), lon, lat))
+    p = FwPanel(app, "Menu_NAV_SETUP_HOME_HINT", handlers={
+        "Button_2_1": current, "Button_1_1": lambda: app.hmi_open_address_entry(on_done=store)})
+    return p
+
+
+def store_in_memory(app, entry, on_saved=None, flag=False):
+    """Save `entry` in the destination memory. Memory full
+    (DEST_MEMORY_LIMIT): Overlay_PO_NAV_SAVE_DEST_MEM_FULL, whose Delete
+    picks an entry to overwrite (save_dest_delete); for the current
+    position (`flag`, the flagged destination) Overlay_PO_NAV_EDIT_DEST_
+    MEM_FULL. A flagged destination saved: Overlay_PO_NAV_SAVE_FLAGDEST
+    names it. on_saved(entry) after saving; returns whether it was saved
+    now."""
+    e = hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"])
+    mem = app.hmi.memory
+    known = any((m["lon"], m["lat"]) == (e["lon"], e["lat"]) for m in mem)
+    if not known and len(mem) >= DEST_MEMORY_LIMIT:
+        if flag:
+            popup(app, "Overlay_PO_NAV_EDIT_DEST_MEM_FULL")
+        else:
+            popup(app, "Overlay_PO_NAV_SAVE_DEST_MEM_FULL",
+                  {"Button1_1": lambda: save_dest_delete(app, e, on_saved)})
+        return False
+    app.hmi.add_to_memory(e)
+    _stored(app, e, on_saved, flag)
+    return True
+
+
+def _stored(app, e, on_saved, flag):
+    if flag:
+        pu = popup(app, "Overlay_PO_NAV_SAVE_FLAGDEST")
+        pu.set_content({"Text_1": _rule(app, "Overlay_PO_NAV_SAVE_FLAGDEST", 1, e["name"])})
+    if on_saved:
+        on_saved(e)
+    app.hmi_map_option_changed()
+
+
+def save_dest_delete(app, entry, on_saved=None):
+    """Menu_NAV_SAVE_DEST_DELETE "Overwrite" (the memory is full): the
+    memory entries; a row's data (save_dest_delete_detail) with Select puts
+    `entry` in its place."""
+    mem = app.hmi.memory
+    lst = single_list(app, "Menu_NAV_SAVE_DEST_DELETE", None, [m["name"] for m in mem],
+                      lambda r: save_dest_delete_detail(app, entry, r, lst, on_saved))
+    lst.set_content(hidden={"ListOrder_ControlDropDown_1"})
+    return lst
+
+
+def save_dest_delete_detail(app, entry, k, lst=None, on_saved=None):
+    """Menu_NAV_SAVE_DEST_DELETE_DETAIL "Destination data": memory entry k
+    with Prev / Next, Show on map (Menu_NAV_SAVE_DEST_DELETE_MAP) and
+    Select (`entry` overwrites it)."""
+    screen = "Menu_NAV_SAVE_DEST_DELETE_DETAIL"
+    mem = app.hmi.memory
+    cur = [k]
+
+    def texts():
+        m = mem[cur[0]]
+        return {"Text_2": "%s\n\n%s" % (_rule(app, screen, 1, m["name"]), _object_text(app, m))}
+
+    def states():
+        return {"PrevBtn_1": "normal" if cur[0] > 0 else "disabled",
+                "NextBtn_1": "normal" if cur[0] < len(mem) - 1 else "disabled"}
+
+    def step(d):
+        cur[0] = max(0, min(len(mem) - 1, cur[0] + d))
+        p.set_content(texts(), states())
+
+    def show():
+        m = mem[cur[0]]
+        preview_map(app, "Menu_NAV_SAVE_DEST_DELETE_MAP", m, _rule(app, "Menu_NAV_SAVE_DEST_DELETE_MAP", 1, m["name"]))
+
+    def select():
+        mem[cur[0]] = dict(entry)
+        mem.sort(key=lambda x: x["name"].upper())
+        app.hmi.save()
+        p.destroy()
+        if lst is not None and lst.winfo_exists():
+            lst.destroy()
+        _stored(app, entry, on_saved, False)
+    p = FwPanel(app, screen, handlers={"PrevBtn_1": lambda: step(-1), "NextBtn_1": lambda: step(1),
+                                       "MAPBtn_1": show, "SelectBtn_1": select},
+                texts=texts(), states=states())
+    return p
+
+
+def save_tour_delete(app, name):
+    """Menu_NAV_SAVE_TOUR_DELETE "Overwrite" (the tour memory is full): the
+    saved tours; a row's details (Menu_NAV_SAVE_TOUR_DETAIL, Next / Prev)
+    with Select: the current tour is saved as `name` in its place."""
+    tours = app.hmi.tours
+    screen = "Menu_NAV_SAVE_TOUR_DETAIL"
+
+    def detail(k):
+        cur = [k]
+
+        def texts():
+            t = tours[cur[0]]
+            return {"Text_2": tour_lines(app, screen, t["name"], t["entries"])}
+
+        def states():
+            return {"Button_Prev_1": "normal" if cur[0] > 0 else "disabled",
+                    "Button_Next_1": "normal" if cur[0] < len(tours) - 1 else "disabled"}
+
+        def step(d):
+            cur[0] = max(0, min(len(tours) - 1, cur[0] + d))
+            d_.set_content(texts(), states())
+
+        def select():
+            del tours[cur[0]]
+            d_.destroy()
+            if lst.winfo_exists():
+                lst.destroy()
+            app.hmi.save_tour(name)
+            popup(app, "Overlay_PO_NAV_TOUR_SAVED_SUCCESS")
+            refresh_all(app)
+        d_ = FwPanel(app, screen, handlers={"Button_Prev_1": lambda: step(-1), "Button_Next_1": lambda: step(1),
+                                            "Button_Select_1": select}, texts=texts(), states=states())
+        return d_
+    lst = single_list(app, "Menu_NAV_SAVE_TOUR_DELETE", None, [t["name"] for t in tours], detail)
+    return lst
+
+
+def tour_details(app, t):
+    """Menu_NAV_TOUR_DETAIL "Tour details": a saved tour's stops."""
+    return FwPanel(app, "Menu_NAV_TOUR_DETAIL",
+                   texts={"Text_2": tour_lines(app, "Menu_NAV_TOUR_DETAIL", t["name"], t["entries"])})
+
+
+def guidance_stop_first(app, screen, then, wp=False):
+    """With route guidance running, the "Route guidance is active. Do you
+    want to stop route guidance?" pop-up `screen` first (Stop: guidance
+    ends, then `then`); without guidance `then` straight away. `wp`: the
+    waypoint tour guidance."""
+    running = getattr(app, "wp_guiding", False) if wp else bool(app.hmi.guidance and app.hmi.destination)
+    if not running:
+        return then()
+
+    def stop():
+        if wp:
+            app.wp_stop_guidance()
+        else:
+            app.hmi_stop_guidance()
+        then()
+    return popup(app, screen, {"Button1_1": stop})
+
+
+def new_tour(app):
+    """"New tour" (the tour-mode Memory push-up): guidance running,
+    Overlay_PO_NAV_TOUR_STOP_NEW first; then Overlay_PO_NAV_NEW_TOUR
+    ("Unsaved stopover destinations will be lost."), Create empties the
+    tour and opens the destination input for its first destination."""
+    def create():
+        app.hmi.stopovers = []
+        app.hmi.destination = None
+        app.hmi.tour_name = None
+        app.hmi.guidance = False
+        app.hmi.save()
+        app.hmi_route_changed()
+        refresh_all(app)
+        dest_input(app)
+    return guidance_stop_first(app, "Overlay_PO_NAV_TOUR_STOP_NEW",
+                               lambda: popup(app, "Overlay_PO_NAV_NEW_TOUR", {"Button1_1": create}))
+
+
+def new_destination(app, entry, memory=False):
+    """"New destination" in the destination push-up: in tour mode
+    Overlay_PO_NAV_TOUR_LEAVE_DEST ("leave tour mode?") first; running
+    guidance to the old destination stops ("Route guidance stopped.",
+    Overlay_PO_NAV_DEST_REQUEST_NEW_OR_INTDEST_CONFIRM, _LOAD for a
+    destination loaded from a list) and `entry` becomes the destination."""
+    def go():
+        was = bool(app.hmi.guidance and app.hmi.destination)
+        app.hmi_go_to_destination(entry, ask=False)
+        if was:
+            popup(app, "Overlay_PO_NAV_DEST_REQUEST_NEW_OR_INTDEST_CONFIRM_LOAD" if memory
+                  else "Overlay_PO_NAV_DEST_REQUEST_NEW_OR_INTDEST_CONFIRM")
+    if app.hmi.stopovers:
+        return popup(app, "Overlay_PO_NAV_TOUR_LEAVE_DEST", {"Button1_1": go})
+    return go()
+
+
+def request_stopover(app, entry, memory=False):
+    """`entry` as a stopover: the tour already full (STOPOVER_LIMIT):
+    Overlay_PO_NAV_DEST_INPUT_INTDEST_HINT. Else the type: Menu_NAV_DEST_
+    REQUEST_INTDESTTYPE (Menu_NAV_MEMORY_LOAD_REQUEST_INTDESTTYPE for one
+    loaded from a list) "Exactly" / "Close to" (the tour plan's "(direct)"
+    / "(nearby)"); with stopovers already there, Overlay_PO_NAV_TP_INTDEST_
+    MOVE_HINT and Menu_NAV_TP_INTDEST_MOVE_SEL: the station it follows."""
+    if len(app.hmi.stopovers) >= hmi.STOPOVER_LIMIT:
+        return popup(app, "Overlay_PO_NAV_DEST_INPUT_INTDEST_HINT")
+    screen = "Menu_NAV_MEMORY_LOAD_REQUEST_INTDESTTYPE" if memory else "Menu_NAV_DEST_REQUEST_INTDESTTYPE"
+
+    def chosen(near):
+        p.destroy()
+        e = hmi.HmiState.entry(entry["name"], entry["lon"], entry["lat"])
+        if near:
+            e["near"] = True
+        if not app.hmi.stopovers:
+            app.hmi_add_stopover(e)
+            if near and app.hmi.stopovers:          # hmi_add_stopover keeps name and place only
+                app.hmi.stopovers[-1]["near"] = True
+                app.hmi.save()
+            return None
+
+        def place():
+            lon, lat = app.hmi_view_center()
+            start = app.hmi_place_name(lon, lat).split(" (")[0]
+            rows = [start] + [s["name"] for s in app.hmi.stopovers]
+
+            def pick(r):
+                sel.destroy()
+                app.hmi.stopovers.insert(r, e)
+                app.hmi.guidance = True
+                app.hmi.save()
+                app.hmi_close_all()
+                app.hmi_show_on_map(e["lon"], e["lat"])
+                app._set_status("NAV: stopover %s added." % e["name"])
+                app.hmi_route_changed()
+            sel = single_list(app, "Menu_NAV_TP_INTDEST_MOVE_SEL", None, rows, pick)
+        popup(app, "Overlay_PO_NAV_TP_INTDEST_MOVE_HINT", {"Button1_1": place})
+    p = FwPanel(app, screen, handlers={"Button1_1": lambda: chosen(False), "Button2_1": lambda: chosen(True)})
+    return p
+
+
+def stopover_type(app, e, on_change=None):
+    """The tour plan's Type button: Menu_NAV_DEST_REQUEST_INTDESTTYPE for
+    stopover `e` ("Exactly" / "Close to")."""
+    def chosen(near):
+        p.destroy()
+        if near:
+            e["near"] = True
+        else:
+            e.pop("near", None)
+        app.hmi.save()
+        if on_change:
+            on_change()
+    p = FwPanel(app, "Menu_NAV_DEST_REQUEST_INTDESTTYPE",
+                handlers={"Button1_1": lambda: chosen(False), "Button2_1": lambda: chosen(True)})
+    return p
+
+
+def load_destination(app):
+    """Menu_NAV_LOAD_DEST_SEL_MEM "Load destination" (tour mode's Memory
+    push-up: a stopover from a list): Last / Favourite destinations,
+    Destination memory, SD destinations; the entry chosen there becomes a
+    stopover (request_stopover)."""
+    def open_(fn):
+        def go():
+            app._next_dest_stopover = True
+            fn()
+        return go
+    p = FwPanel(app, "Menu_NAV_LOAD_DEST_SEL_MEM", handlers={
+        "Button_1_1": open_(lambda: dest_list(app, "last")), "Button_2_1": open_(lambda: dest_list(app, "fav")),
+        "Button_3_1": open_(lambda: dest_list(app, "memory")), "Button_4_1": open_(lambda: sd_destinations(app))})
+    p.set_content(states={"Button_1_1": "normal" if app.hmi.last else "disabled",
+                          "Button_2_1": "normal" if app.hmi.favourites else "disabled",
+                          "Button_3_1": "normal" if app.hmi.memory else "disabled"})
+    return p
+
+
+def gps_data(app, lon, lat, on_ok):
+    """Menu_NAV_DEST_INPUT_MAP_GPS_DATA "GPS coordinates entry": Latitude /
+    Longitude (their spellers) with the values beside them; OK hands the
+    point on - one the map data does not cover:
+    Overlay_PO_NAV_DEST_INPUT_MAP_GPS_DATA_INVALID."""
+    val = {"lat": lat, "lon": lon}
+
+    def texts():
+        return {"Text_2": hmi.format_dms(val["lat"], "N", "S"), "Text_1": hmi.format_dms(val["lon"], "E", "W")}
+
+    def set_(which, v):
+        val[which] = v
+        if p.winfo_exists():
+            p.set_content(texts())
+
+    def ok():
+        if not on_map_data(app, val["lon"], val["lat"]):
+            popup(app, "Overlay_PO_NAV_DEST_INPUT_MAP_GPS_DATA_INVALID")
+            return
+        p.destroy()
+        on_ok(val["lon"], val["lat"])
+    p = FwPanel(app, "Menu_NAV_DEST_INPUT_MAP_GPS_DATA", handlers={
+        "LatButton_1": lambda: gps_speller(app, "lat", val["lat"], lambda v: set_("lat", v)),
+        "LonButton_1": lambda: gps_speller(app, "lon", val["lon"], lambda v: set_("lon", v)),
+        "OKButton_1": ok}, texts=texts())
+    p.values = val
+    return p
+
+
+# --------------------------------------------- waypoint tours: more screens
+
+# Waypoints kept in all waypoint tours together (the viewer's choice; the
+# unit reports its own free memory), and from how few free ones recording
+# warns (Overlay_PO_NAV_TEMP_WP_WP_MEMORY_RUNS_SHORT).
+WP_MEMORY_LIMIT = 2000
+WP_MEMORY_LOW = 50
+
+
+def wp_begin(app, t, start, step):
+    """Start waypoint tour `t` at waypoint `start` (step 1 forwards, -1
+    turned around): Menu_NAV_WP_START_TOUR_SEL "reach the first point
+    on-road or off-road?" (On-road: a route to it as well), then, with
+    Setup's demo mode on, Menu_NAV_WP_START_TOUR_DEMO (demo: the car drives
+    the tour)."""
+    def go(onroad):
+        def run(demo):
+            app.wp_start_guidance(t, start, step, demo=demo)
+            if onroad:
+                q = t["points"][max(0, min(len(t["points"]) - 1, start))]
+                app.hmi.stopovers = []
+                app.hmi.set_destination(hmi.HmiState.entry(_wp_point_name(app, q), q["lon"], q["lat"]))
+                app.hmi_route_changed()
+        if app.hmi.settings.get("demo_mode"):
+            FwPanel(app, "Menu_NAV_WP_START_TOUR_DEMO", handlers={
+                "Button_Demo_Mode_1": lambda: run(True), "Button_Normal_Mode_1": lambda: run(False)})
+        else:
+            run(False)
+    sel = FwPanel(app, "Menu_NAV_WP_START_TOUR_SEL", handlers={
+        "Button_21_1": lambda: (sel.destroy(), go(True)), "Button_22_1": lambda: (sel.destroy(), go(False))})
+    return sel
+
+
+def wp_select_start(app, t):
+    """Menu_NAV_WP_START_TOUR_SEL_START "Select next waypoint" (Start tour
+    -> Select waypoint): the tour's waypoints, number and name."""
+    screen = "Menu_NAV_WP_START_TOUR_SEL_START"
+    rows = [(str(i + 1), _wp_point_name(app, q)) for i, q in enumerate(t["points"])]
+
+    def pick(r):
+        if r < len(rows):
+            wp_begin(app, t, r, getattr(app, "wp_step", 1))
+    return FwPanel(app, screen, handlers={"List_1": pick},
+                   lists={"List_1": {"templates": app.hmi_fw.templates(screen), "rows": rows}})
+
+
+def wp_memory_free(app):
+    """Free waypoints: WP_MEMORY_LIMIT less those of the saved tours and of
+    the one being recorded."""
+    used = sum(len(t["points"]) for t in app.hmi.wp_tours)
+    rec = getattr(app, "wp_recording", None)
+    if rec:
+        used += len(rec["points"])
+    return WP_MEMORY_LIMIT - used
+
+
+def wp_memory_check(app, manual=False):
+    """Before a waypoint is recorded: True if there is room. No room:
+    Overlay_PO_NAV_WP_WAYPOINT_MEM_FULL (added by hand) or, while
+    recording, Overlay_PO_NAV_TEMP_WP_WP_MEMORY_FULL ("Recording will be
+    stopped.": its OK asks the tour's name); a few left:
+    Overlay_PO_NAV_TEMP_WP_WP_MEMORY_RUNS_SHORT once per recording."""
+    free = wp_memory_free(app)
+    rec = getattr(app, "wp_recording", None) or {}
+    if free <= 0:
+        if manual or not rec:
+            popup(app, "Overlay_PO_NAV_WP_WAYPOINT_MEM_FULL")
+        elif not rec.get("full"):
+            rec["full"] = True
+            popup(app, "Overlay_PO_NAV_TEMP_WP_WP_MEMORY_FULL", {"Button1_1": lambda: wp_save_recording(app)})
+        return False
+    if rec and free <= WP_MEMORY_LOW and not rec.get("warned"):
+        rec["warned"] = True
+        pu = popup(app, "Overlay_PO_NAV_TEMP_WP_WP_MEMORY_RUNS_SHORT")
+        pu.set_content({"Text_1": _rule(app, "Overlay_PO_NAV_TEMP_WP_WP_MEMORY_RUNS_SHORT", 1, free)})
+    return True
+
+
+def wp_recording_stop_first(app, then):
+    """Deleting while a tour is being recorded: Overlay_PO_NAV_WP_TOUR_REC_STOP
+    ("To delete tour being recorded, first stop recording."); Stop ends the
+    recording (not saved), then `then`."""
+    if getattr(app, "wp_recording", None) is None:
+        return then()
+
+    def stop():
+        app.wp_stop_recording(None)
+        refresh_all(app)
+        then()
+    return popup(app, "Overlay_PO_NAV_WP_TOUR_REC_STOP", {"Button1_1": stop})
+
+
+def wp_leave_for_destination(app):
+    """A new (on-road) destination in waypoint mode: Overlay_PO_NAV_WP_LEAVE
+    ("will end Waypoint Navigation Mode"); "On-rd. dest." leaves the mode
+    (a recording is dropped) and opens the destination input."""
+    def leave():
+        app.hmi.wp_mode = False
+        app.hmi.save()
+        app.wp_guiding = False
+        app.wp_recording = None
+        refresh_all(app)
+        dest_input(app)
+    return popup(app, "Overlay_PO_NAV_WP_LEAVE", {"Button1_1": leave})
 
 
 # ------------------------------------------- screens no menu on the unit opens
@@ -4998,20 +6710,30 @@ def own_map(app):
             user_map_import(app, refresh)
 
     def export():
-        import shutil
+        """Overlay_PO_MAP_SETUP_USERMAP_SD_EXPORT_WAIT while it is written
+        (Cancel stops it), then _COMPLETE or _FAILED; the SD folder gone
+        while writing: Overlay_PO_TEMP_FILEBROWSER_SD_WRITE_ERROR."""
         name = um.get("name") or "user map"
-        try:
-            dst = os.path.join(app.sd_folder(), os.path.basename(um["path"]))
-            if os.path.abspath(dst) != os.path.abspath(um["path"]):
-                shutil.copyfile(um["path"], dst)
-            with open(os.path.splitext(dst)[0] + ".calib.json", "w", encoding="utf-8") as f:
-                import json
-                json.dump({k: um.get(k) for k in ("name", "p1", "p2")}, f, indent=1)
+        wait = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_EXPORT_WAIT")
+        wait.set_content({"Text_1": fwh.text(998, name)})
+
+        def write():
+            if not wait.winfo_exists():          # cancelled
+                return
+            wait.destroy()
+            folder = app.sd_folder()
+            try:
+                _user_map_write_sd(um, folder)
+            except OSError as e:
+                if not os.path.isdir(folder):
+                    popup(app, "Overlay_PO_TEMP_FILEBROWSER_SD_WRITE_ERROR")
+                    return
+                pu = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_EXPORT_FAILED")
+                pu.set_content({"Text_1": fwh.text(996, name, e.strerror or str(e))})
+                return
             pu = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_EXPORT_COMPLETE")
             pu.set_content({"Text_1": fwh.text(994, name)})
-        except OSError as e:
-            pu = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_EXPORT_FAILED")
-            pu.set_content({"Text_1": fwh.text(996, name, e.strerror or str(e))})
+        app.root.after(USER_MAP_SD_MS, write)
     p = FwPanel(app, "Menu_MAP_SETUP_USERMAP_MAIN", handlers={
         "ButtonActive_1": activate, "ButtonImportMap_1": import_,
         "ButtonCalibrate_1": lambda: user_map_calibrate(app, refresh), "ButtonExportMap_1": export},
@@ -5020,9 +6742,25 @@ def own_map(app):
     return p
 
 
+USER_MAP_SD_MS = 150     # the SD import / export wait pop-up shows at least this long
+
+
+def _user_map_write_sd(um, folder):
+    """The own map's picture and its calibration (<name>.calib.json) to
+    `folder` (the SD card)."""
+    import json
+    import shutil
+    dst = os.path.join(folder, os.path.basename(um["path"]))
+    if os.path.abspath(dst) != os.path.abspath(um["path"]):
+        shutil.copyfile(um["path"], dst)
+    with open(os.path.splitext(dst)[0] + ".calib.json", "w", encoding="utf-8") as f:
+        json.dump({k: um.get(k) for k in ("name", "p1", "p2")}, f, indent=1)
+
+
 def user_map_import(app, on_done):
     """Menu_MAP_SETUP_USERMAP_SD_IMPORT_SEL "Select own map for import": the
-    SD folder's pictures; the chosen one is copied in, uncalibrated."""
+    SD folder's pictures; the chosen one is copied in, uncalibrated, under
+    Overlay_PO_MAP_SETUP_USERMAP_SD_IMPORT_WAIT (Cancel stops it)."""
     import shutil
     folder = app.sd_folder()
     try:
@@ -5033,23 +6771,30 @@ def user_map_import(app, on_done):
     def pick(r):
         name = files[r]
         lst.destroy()
-        um = _user_map(app)
-        try:
-            dst = os.path.join(_user_map_dir(app), name)
-            shutil.copyfile(os.path.join(folder, name), dst)
-            with Image.open(dst) as im:
-                size = "%d x %d" % im.size
-        except (OSError, ValueError) as e:
-            pu = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_IMPORT_FAILED")
-            pu.set_content({"Text_1": app.hmi_fw.text(1002, name, getattr(e, "strerror", None) or str(e))})
-            return
-        um.clear()
-        um.update(name=os.path.splitext(name)[0], path=dst, size=size, active=False, p1=None, p2=None)
-        app.hmi.save()
-        app.hmi_map_option_changed()
-        pu = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_IMPORT_COMPLETE", {"Button1_1": on_done})
-        pu.set_content({"Text_1": app.hmi_fw.text(1000, um["name"])})
-        on_done()
+        wait = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_IMPORT_WAIT")
+
+        def copy_in():
+            if not wait.winfo_exists():          # cancelled
+                return
+            wait.destroy()
+            um = _user_map(app)
+            try:
+                dst = os.path.join(_user_map_dir(app), name)
+                shutil.copyfile(os.path.join(folder, name), dst)
+                with Image.open(dst) as im:
+                    size = "%d x %d" % im.size
+            except (OSError, ValueError) as e:
+                pu = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_IMPORT_FAILED")
+                pu.set_content({"Text_1": app.hmi_fw.text(1002, name, getattr(e, "strerror", None) or str(e))})
+                return
+            um.clear()
+            um.update(name=os.path.splitext(name)[0], path=dst, size=size, active=False, p1=None, p2=None)
+            app.hmi.save()
+            app.hmi_map_option_changed()
+            pu = popup(app, "Overlay_PO_MAP_SETUP_USERMAP_SD_IMPORT_COMPLETE", {"Button1_1": on_done})
+            pu.set_content({"Text_1": app.hmi_fw.text(1000, um["name"])})
+            on_done()
+        app.root.after(USER_MAP_SD_MS, copy_in)
     lst = single_list(app, "Menu_MAP_SETUP_USERMAP_SD_IMPORT_SEL", None, files, pick)
     return lst
 
@@ -5174,12 +6919,23 @@ def user_map_gps_data(app, key, label, px, py, on_done):
                     "Menu_MAP_SETUP_USERMAP_CALIBRATE_LON")
 
     def here():
-        if app.center_lon is not None:
-            val["lon"], val["lat"] = app.car_position()
-            p.set_content(texts())
+        if app.center_lon is None:               # no position to take
+            popup(app, "Overlay_PO_MAP_SETUP_USERMAP_CALIBRATE_GPS_DATA_INVALID")
+            return
+        val["lon"], val["lat"] = app.car_position()
+        p.set_content(texts())
 
     def ok():
-        um[key] = {"px": round(px, 2), "py": round(py, 2), "lon": round(val["lon"], 6), "lat": round(val["lat"], 6)}
+        """The point is stored unless the coordinates cannot calibrate: off
+        the globe, or on the other point's longitude or latitude (the
+        picture's scale would be undefined) - then
+        Overlay_PO_MAP_SETUP_USERMAP_CALIBRATE_GPS_DATA_INVALID."""
+        other = um.get("p2" if key == "p1" else "p1") or {}
+        lon, lat = round(val["lon"], 6), round(val["lat"], 6)
+        if not (-180 <= lon <= 180 and -90 <= lat <= 90) or lon == other.get("lon") or lat == other.get("lat"):
+            popup(app, "Overlay_PO_MAP_SETUP_USERMAP_CALIBRATE_GPS_DATA_INVALID")
+            return
+        um[key] = {"px": round(px, 2), "py": round(py, 2), "lon": lon, "lat": lat}
         app.hmi.save()
         p.destroy()
         on_done()
@@ -5208,9 +6964,17 @@ def lane_guidance_shown(app):
     return getattr(app, "_route_off_since", None) is None
 
 
+def clear_lane_plate(app):
+    """Take the lane plate off the map, with its tap area (map_clicked)."""
+    app.canvas.set_screen_overlay("lane_plate", [])
+    app._lane_plate_rect = None
+
+
 def set_lane_guidance(app, on):
     app.hmi.settings["lane_guidance"] = bool(on)
     app.hmi.save()
+    if not on:              # also when no map bar is open just now
+        clear_lane_plate(app)
     for w in app.hmi_widgets:
         bar = getattr(w, "map_bar", None)
         if bar is not None:
@@ -5280,9 +7044,518 @@ def map_extras(app):
                 app.hmi_show_on_map(d["lon"], d["lat"])
         elif ev == "MAP_ControlBar_XTRA_POI":
             p.destroy()
-            poi_select(app)
+            poi_select(app, from_map=True)
     p = FwOverlay(app, screen, [(0, 0, 800, 480)], handlers={"PushUpList_9": pick},
                   lists={"PushUpList_9": {"templates": tpls, "rows": rows, "button_states": button_states()}})
     p.is_pushup = True
     p.on_background_tap = lambda x, y: p.destroy()
     return p
+
+
+# ------------------------------------------- route, map and guidance flows
+# Traced from the firmware's Rules classes: Menu_MAP_MAINRules (the map's
+# Navigation push-up), MenuNet_MAP_DESKTOPRules (which event opens which
+# screen from the map), Handler_MAP_OBJECT_OPTIONSRules (which options
+# screen a touched object gets), Handler_NAV_CALC_ROUTERules (demo mode /
+# three routes after a route calculation) and the list items' classes.
+
+# "As dest." on a touched object asks before it replaces the route
+# (LogicalEvtPlugin: the _SINGLE, _TOUR and _WPTOUR screens' button).
+OBJECT_REPLACE_POPUPS = {"SINGLE": "Overlay_PO_MAP_OBJECT_OPTIONS_REPLACE_DEST_CONFIRM",
+                         "TOUR": "Overlay_PO_MAP_OBJECT_OPTIONS_REPLACE_TOUR",
+                         "WPTOUR": "Overlay_PO_MAP_OBJECT_OPTIONS_REPLACE_WPTOUR"}
+# Temporary congestions kept at once (the viewer's choice; the firmware's
+# Overlay_PO_NAV_ROUTE_BLOCK_TEMP_MEM_FULL says when its memory is full,
+# Nav_BlockageList_TemporaryMemoryFull).
+TEMP_BLOCK_LIMIT = 5
+# Nav_AddressBook_ShowDateTimeForFlagMemory: a flag destination is named by
+# the time it was saved, after the firmware's "Flagdest." (text 34).
+FLAG_DEST_TEXT = 34
+FLAG_DEST_TIME = "%d.%m.%Y %H:%M"
+# Menu_NAV_CALC_ROUTE_SHOW: route k on button Route<k+1>_Button_1 (bottom
+# first), its texts (%1 distance | %2 time) and its route-type picture.
+CALC_ROUTE_BUTTONS = (("Route1_Button_1", "LabelText_4", 76, "LabelBitmap_8"),
+                      ("Route2_Button_1", "LabelText_3", 75, "LabelBitmap_7"),
+                      ("Route3_Button_1", "LabelText_2", 74, "LabelBitmap_6"))
+# the route types' pictures (stopwatch / arrows / leaf, Nav_Journey_CalcRouteDataColor)
+CALC_ROUTE_IMAGES = {"fastest": 14302, "shortest": 14303, "economic": 14301}
+CALC_ROUTE_TIMEOUT_MS = 60000          # Utility_Timer_1: then the first route
+# VWList_Item_1_124 (route list): the extended-information icon of a road
+ROUTE_LIST_ICONS = {"toll": 14322, "ferry": 14317, "tunnel": 14324, "border": 13948}
+ROUTE_LIST_CONGESTION_ICON = 14405
+LIST_MAP_ICON = 13828                  # the rows' map button (VWList_Item_1_120)
+# VWList_Item_1_119: a permanent exclusion's type picture
+PERMANENT_BLOCK_ICON = 14299
+# VWList_Item_4_174 (split-screen tour plan): start, stopover, destination
+TOURPLAN_ICONS = {"start": 13810, "stop": 13809, "dest": 13808}
+
+
+def object_journey(app):
+    """Which options a touched POI / favourite gets (Handler_MAP_OBJECT_
+    OPTIONSRules): NOGUIDANCE without guidance and without a waypoint
+    recording; else by the journey (Nav_Journey_GlobalJourneyState): SINGLE,
+    TOUR (stopovers) or WPTOUR (waypoint navigation)."""
+    recording = getattr(app, "wp_recording", None) is not None
+    wp_guiding = bool(getattr(app, "wp_guiding", False))
+    if not (app.hmi.guidance and app.hmi.destination) and not wp_guiding and not recording:
+        return "NOGUIDANCE"
+    if app.hmi.wp_mode and (wp_guiding or recording):
+        return "WPTOUR"
+    return "TOUR" if app.hmi.stopovers else "SINGLE"
+
+
+def map_route_options(app):
+    """Route options from the map (ShowMenu_NAV_ROUTE_OPTIONS_MAP_MAIN /
+    _MAP_TRAFFICEVENT): the map's own Menu_MAP_ROUTE_OPTIONS."""
+    return route_options(app, "Menu_MAP_ROUTE_OPTIONS")
+
+
+def congestion_from_menu(app, screen="Menu_MAP_ROUTE_CONGESTION_AHEAD"):
+    """"Congestion ahead" (map push-up / NAV Route push-up): with the
+    temporary memory full Overlay_PO_NAV_ROUTE_BLOCK_TEMP_MEM_FULL (Delete:
+    the list to remove one), else the length screen."""
+    if len(app.blocks) >= TEMP_BLOCK_LIMIT:
+        return popup(app, "Overlay_PO_NAV_ROUTE_BLOCK_TEMP_MEM_FULL", {"Button1_1": lambda: block_list(app)})
+    return congestion_ahead(app, screen)
+
+
+def save_flag_dest(app):
+    """Save the current position as a flag destination (Nav_AddressBook_
+    SaveFlag): into the destination memory, then Overlay_PO_NAV_SAVE_FLAGDEST
+    "Your current position has been saved in destination memory as %1."."""
+    lon, lat = app.car_position()
+    if lon is None:
+        lon, lat = app.hmi_view_center()
+    name = "%s %s" % (app.hmi_fw.text(FLAG_DEST_TEXT), time.strftime(FLAG_DEST_TIME))
+    app.hmi.add_to_memory(hmi.HmiState.entry(name, lon, lat))
+    pop = popup(app, "Overlay_PO_NAV_SAVE_FLAGDEST")
+    idx = app.hmi_fw.rule_text("Overlay_PO_NAV_SAVE_FLAGDEST", 1)
+    pop.set_content({"Text_1": app.hmi_fw.text(idx, name) if idx is not None else name})
+    return pop
+
+
+def traffic_event_manual(app, o):
+    """Menu_MAP_OBJECT_OPTIONS_TRAFFICEVENT_MANUEL "User-defined congestion"
+    for a congestion the user set (a touched ClickedObjectType 1/3 without a
+    TMC message): Remove takes a temporary one away at once
+    (Nav_MapConfig_RemoveTempCongestion), a permanent exclusion after
+    Overlay_PO_MAP_OBJECT_OPTIONS_TRAFFICEVENT_DEL_CONFIRM; Route options:
+    Menu_MAP_ROUTE_OPTIONS."""
+    from rns510_route import format_distance
+    ref = o.get("ref")
+    lines = [o["name"]] + ([format_distance(o["length"])] if o.get("length") else []) + ["", _object_text(app, o)]
+
+    def remove():
+        if o.get("perm"):
+            def ok():
+                p.destroy()
+                blocks = app.hmi.permanent_blocks
+                k = next((i for i, b in enumerate(blocks) if b is ref), None)
+                if k is not None:
+                    app.hmi_remove_permanent_block(k)
+            return popup(app, "Overlay_PO_MAP_OBJECT_OPTIONS_TRAFFICEVENT_DEL_CONFIRM", {"Button1_1": ok})
+        p.destroy()
+        k = next((i for i, b in enumerate(app.blocks) if b is ref), None)
+        if k is not None:
+            app.hmi_remove_block(k)
+    p = FwPanel(app, "Menu_MAP_OBJECT_OPTIONS_TRAFFICEVENT_MANUEL",
+                handlers={"ButtonRemove_1": remove, "ButtonRoute_1": lambda: map_route_options(app)},
+                texts={"Text_2": "\n".join(lines)})
+    return p
+
+
+def route_calc_error(app):
+    """No route found (SystemEvent_NAV_CALC_ERROR): Overlay_PO_NAV_TEMP_
+    ROUTE_CALC_ERROR "No route recommendations for this destination."."""
+    if not available(app) or any(getattr(w, "screen", None) == "Overlay_PO_NAV_TEMP_ROUTE_CALC_ERROR"
+                                 for w in app.hmi_widgets if w.winfo_exists()):
+        return None
+    return popup(app, "Overlay_PO_NAV_TEMP_ROUTE_CALC_ERROR")
+
+
+def calc_route_demo(app):
+    """Starting guidance with Setup's demo mode on (Handler_NAV_CALC_ROUTE,
+    Nav_Setup_DemoOn): Menu_NAV_CALC_ROUTE_DEMO asks Demo mode
+    (Nav_Journey_StartDemo: the car drives the route) or Normal mode."""
+    if not available(app):
+        return None
+
+    def choose(demo):
+        p.destroy()
+        app.demo_normal = not demo
+    app.demo_normal = True          # nothing drives until the choice
+    p = FwPanel(app, "Menu_NAV_CALC_ROUTE_DEMO", handlers={
+        "Button_Demo_Mode_1": lambda: choose(True), "Button_Normal_Mode_1": lambda: choose(False)})
+    return p
+
+
+def calc_route_show(app):
+    """Menu_NAV_CALC_ROUTE_SHOW "Select calculated route" (Setup's "Suggest
+    3 alternative routes", Nav_Journey_CalcAlternativeRoute): the three
+    routes on the map, each on a button with its distance and time and its
+    route-type picture; a button picks that route, after a minute the first
+    one is taken (Utility_Timer_1); Close cancels the calculation."""
+    from rns510_route import format_distance, format_duration
+    alts = list(app.route_alternatives)
+    skin = app.hmi_fw.skin
+    texts, hidden = {}, set()
+    for k, (button, label, idx, pic) in enumerate(CALC_ROUTE_BUTTONS):
+        if k >= len(alts):
+            hidden.add(button)
+            continue
+        mode, r = alts[k]
+        texts[label] = app.hmi_fw.text(idx, format_distance(r.length), format_duration(r.time))
+        im = skin.image(CALC_ROUTE_IMAGES.get(mode, 14302))
+        if im is not None:
+            texts[pic] = im
+    state = {"done": False}
+
+    def pick(k):
+        if state["done"]:
+            return
+        state["done"] = True
+        ov.destroy()
+        app.hmi_pick_route(k)
+
+    def cancel():
+        if state["done"]:
+            return
+        state["done"] = True
+        ov.destroy()
+        app.route_alternatives = []
+        app.hmi_stop_guidance()
+    handlers = {b[0]: (lambda k=k: pick(k)) for k, b in enumerate(CALC_ROUTE_BUTTONS)}
+    handlers.update({"ZoomPlus_Button_1": lambda: app.on_knob_zoom(1),
+                     "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
+                     "RocketZoom_Button_1": app.hmi_overview, "CenterPosition_Button_1": app.hmi_car_centre,
+                     "Close_Button_1": cancel, "Title_2": cancel})
+    ov = FwOverlay(app, "Menu_NAV_CALC_ROUTE_SHOW",
+                   [(0, 0, 800, 75), (10, 75, 100, 160), (10, 315, 100, 160), (570, 75, 220, 400)],
+                   handlers=handlers, texts=texts, hidden=hidden | {"ProgressBar_1"},
+                   # the rules make the route buttons visible once the routes are there
+                   shown={b[0] for b in CALC_ROUTE_BUTTONS} - hidden)
+    ov.calc_alternatives = alts
+    app.root.after(CALC_ROUTE_TIMEOUT_MS, lambda: ov.winfo_exists() and pick(0))
+    return ov
+
+
+def _distance_parts(m):
+    """format_distance split into the lists' value and unit columns."""
+    from rns510_route import format_distance
+    value, _, unit = format_distance(m).partition(" ")
+    return value, unit
+
+
+def maneuver_list(app, screen="Menu_NAV_ROUTE_MANEUVERLIST_LIST"):
+    """Menu_NAV_ROUTE_MANEUVERLIST_LIST (from the map, the split screen's
+    manoeuvre list: Menu_MAP_ROUTE_MANEUVERLIST_LIST): the route's manoeuvres
+    in the firmware's rows (VWList_Item_1_204: pictogram, distance, unit,
+    road); a row opens the details ("In %1 %2:\n%3")."""
+    route = getattr(app, "route", None)
+    if route is None:
+        return None
+    along = app.route_along()
+    mans = [m for m in route.maneuvers if m["at"] >= along]
+    detail = screen.replace("_LIST", "_DETAIL")
+    rows = []
+    for m in mans:
+        value, unit = _distance_parts(m["at"] - along)
+        row = {"LabelText_1_1": value, "LabelText_2_1": unit, "LabelText_3_1": m["name"] or ""}
+        pic = pictogram_image(app, m["pictogram"])
+        if pic is not None:
+            row["LabelBitmap_2"] = pic.crop(pic.getbbox() or (0, 0, pic.width, pic.height))
+        rows.append(row)
+
+    def pick(r):
+        m = mans[r]
+        value, unit = _distance_parts(m["at"] - along)
+        idx = app.hmi_fw.rule_text(detail, 3)
+        body = app.hmi_fw.text(idx, value, unit, m["name"] or "—") if idx is not None else \
+            "%s %s %s" % (value, unit, m["name"])
+        p = FwPanel(app, detail, texts={"Text_2": body})
+
+        def icon(cw, ch, name=m["pictogram"]):
+            pic = pictogram_image(app, name)
+            node = hfw.find_node(app.hmi_fw.screens[detail], "Icon_5") or {}
+            if pic is None or not node:
+                return []
+            bbox = pic.getbbox() or (0, 0, pic.width, pic.height)
+            x, y, w, h = node["Bounds"]
+            sx, sy = cw / 800.0, ch / 480.0
+            sw, sh = max(1, int(w * 2 * sx)), max(1, int(h * 2 * sy))
+            return [(pic.crop(bbox).resize((sw, sh), Image.LANCZOS), int(x * sx), int(y * sy), sw, sh)]
+        p.extra = icon
+        p.refresh()
+        return p
+    return FwPanel(app, screen, handlers={"List_1": lambda r: pick(r) if r < len(rows) else None},
+                   lists={"List_1": {"templates": app.hmi_fw.templates(screen), "rows": rows, "offset": 0}})
+
+
+def map_maneuver_list(app):
+    """The split screen's manoeuvre list tapped (SS_MAP_MANEUVERLIST):
+    Menu_MAP_ROUTE_MANEUVERLIST_LIST."""
+    return maneuver_list(app, "Menu_MAP_ROUTE_MANEUVERLIST_LIST")
+
+
+def _route_roads_info(route):
+    """The route's roads in order with what the route list shows of them:
+    [(name, length m, extended info or None)], consecutive steps on the same
+    road joined; a toll step marks its road as toll road."""
+    roads = []
+    for leg in route.legs:
+        for st in leg.steps:
+            name = st.name or "—"
+            try:
+                toll = bool(st.tg.toll[st.i])
+            except Exception:
+                toll = False
+            if roads and roads[-1][0] == name:
+                roads[-1] = (name, roads[-1][1] + st.length, roads[-1][2] or ("toll" if toll else None))
+            else:
+                roads.append((name, st.length, "toll" if toll else None))
+    return roads
+
+
+def route_list(app):
+    """Menu_NAV_ROUTE_ROUTELIST_LIST: the roads of the route in the
+    firmware's rows (VWList_Item_1_124: length, unit, road, the toll-road
+    icon), then the destination; a road opens Menu_NAV_ROUTE_ROUTELIST_DETAIL
+    ("%1 %2, %3" with "Toll road" when it is one)."""
+    route = getattr(app, "route", None)
+    if route is None:
+        return None
+    skin = app.hmi_fw.skin
+    roads = _route_roads_info(route)
+    rows = []
+    for name, length, info in roads:
+        value, unit = _distance_parts(length)
+        row = {"LabelText_1_1": value, "LabelText_2_1": unit, "LabelText_3_1": name}
+        if info in ROUTE_LIST_ICONS:
+            im = skin.image(ROUTE_LIST_ICONS[info])
+            if im is not None:
+                row["Icon_3"] = im
+        rows.append(row)
+    d = app.hmi.destination
+    if d:
+        idx = app.hmi_fw.rule_text("Menu_NAV_ROUTE_ROUTELIST_LIST", 1)
+        rows.append({"LabelText_3_1": (app.hmi_fw.text(idx, d["name"]) if idx is not None
+                                       else d["name"]).replace("\n", " ")})
+
+    def pick(r):
+        if r >= len(roads):
+            return None
+        name, length, info = roads[r]
+        value, unit = _distance_parts(length)
+        detail = "Menu_NAV_ROUTE_ROUTELIST_DETAIL"
+        need = {"toll": "Toll road", "ferry": "Ferries", "tunnel": "Tunnel", "border": "Border station"}.get(info)
+        idx = None
+        if need:
+            idx = next((i for i in app.hmi_fw.fw.rule_text_ids(detail)
+                        if app.hmi_fw.text(i).endswith(need) and "Traffic" not in app.hmi_fw.text(i)), None)
+        if idx is None:
+            idx = next((i for i in app.hmi_fw.fw.rule_text_ids(detail)
+                        if app.hmi_fw.text(i) == "%1 %2, %3"), None)
+        body = app.hmi_fw.text(idx, value, unit, name) if idx is not None else "%s %s, %s" % (value, unit, name)
+        return FwPanel(app, detail, texts={"Text_2": body})
+    return FwPanel(app, "Menu_NAV_ROUTE_ROUTELIST_LIST", handlers={"List_1": pick},
+                   lists={"List_1": {"templates": app.hmi_fw.templates("Menu_NAV_ROUTE_ROUTELIST_LIST"),
+                                     "rows": rows, "offset": 0}})
+
+
+def block_map(app, screen, block):
+    """Menu_NAV_ROUTE_DEL_TEMP_CONGESTION_MAP / _DEL_PERMANENT_CONGESTION_MAP
+    (a row's map button): the congestion on the map, "Congestion name: %1"
+    in the title, with the zoom buttons."""
+    pts = block.get("points") or []
+    if pts:
+        q = pts[len(pts) // 2]
+        app.hmi_show_on_map(q[0], q[1])
+    idx = app.hmi_fw.rule_text(screen, 1)
+    title = _label_of(app.hmi_fw.screens[screen], "Title_2")
+    auto = "BT_Auto_Zoom_1" if hfw.find_node(app.hmi_fw.screens[screen], "BT_Auto_Zoom_1") else \
+        "CenterPosition_Button_1"
+    app.hmi_hide_screens_temporarily()
+    ov = FwOverlay(app, screen, [(0, 0, 800, 75), (10, 75, 100, 160), (10, 315, 100, 160)],
+                   handlers={"ZoomPlus_Button_1": lambda: app.on_knob_zoom(1),
+                             "ZoomMinus_Button_1": lambda: app.on_knob_zoom(-1),
+                             "RocketZoom_Button_1": app.hmi_overview, auto: app.hmi_car_centre},
+                   texts={title: app.hmi_fw.text(idx, block["name"]) if idx is not None else block["name"]})
+    ov._on_destroy = [app.hmi_restore_screens]
+    return ov
+
+
+def block_list(app):
+    """Menu_NAV_ROUTE_DEL_TEMP_CONGESTION_LIST "Remove exclusion": the
+    temporary congestions in the firmware's rows (VWList_Item_1_120: road,
+    length, unit, map button); a row asks to delete it, its map button shows
+    it (Menu_NAV_ROUTE_DEL_TEMP_CONGESTION_MAP)."""
+    blocks = app.blocks
+    screen = "Menu_NAV_ROUTE_DEL_TEMP_CONGESTION_LIST"
+    map_icon = app.hmi_fw.skin.image(LIST_MAP_ICON)
+
+    def rows():
+        out = []
+        for b in blocks:
+            value, unit = _distance_parts(b["length"])
+            row = {"LabelText_1_1": b["name"], "LabelText_2_1": value, "LabelText_3_1": unit}
+            if map_icon is not None:
+                row["LabelBitmap_3"] = map_icon
+            out.append(row)
+        return out
+
+    def pick(r):
+        if r >= len(blocks):
+            return
+        if getattr(lst, "last_event", None) == "MapButton":
+            lst.last_event = None
+            return block_map(app, "Menu_NAV_ROUTE_DEL_TEMP_CONGESTION_MAP", blocks[r])
+        idx = app.hmi_fw.rule_text("Overlay_PO_NAV_ROUTE_DEL_TEMP_CONGESTION_CONFIRM", 1)
+        b = blocks[r]
+
+        def ok():
+            app.hmi_remove_block(r)
+            if lst.winfo_exists():
+                lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=rows())})
+        pop = popup(app, "Overlay_PO_NAV_ROUTE_DEL_TEMP_CONGESTION_CONFIRM", {"Button1_1": ok})
+        pop.set_content({"Text_1": app.hmi_fw.text(idx, b["name"]) if idx is not None else b["name"]})
+    lst = FwPanel(app, screen, handlers={"List_1": pick},
+                  lists={"List_1": {"templates": app.hmi_fw.templates(screen), "rows": rows(), "offset": 0}})
+    return lst
+
+
+def permanent_block_list(app):
+    """Menu_NAV_ROUTE_DEL_PERMANENT_CONGESTION_MAIN: the excluded sections in
+    the firmware's rows (VWList_Item_1_119: type picture, name, map button);
+    a row asks to delete it (Overlay_PO_NAV_ROUTE_DEL_PERMANENT_CONGESTION_
+    CONFIRM), its map button shows it (..._DEL_PERMANENT_CONGESTION_MAP)."""
+    blocks = app.hmi.permanent_blocks
+    screen = "Menu_NAV_ROUTE_DEL_PERMANENT_CONGESTION_MAIN"
+    skin = app.hmi_fw.skin
+    kind_icon, map_icon = skin.image(PERMANENT_BLOCK_ICON), skin.image(LIST_MAP_ICON)
+
+    def rows():
+        out = []
+        for b in blocks:
+            row = {"LabelText_2": b["name"]}
+            if kind_icon is not None:
+                row["LabelBitmap_2"] = kind_icon
+            if map_icon is not None:
+                row["LabelBitmap_3"] = map_icon
+            out.append(row)
+        return out
+
+    def pick(r):
+        if r >= len(blocks):
+            return
+        if getattr(lst, "last_event", None) == "Button_Detail":
+            lst.last_event = None
+            return block_map(app, "Menu_NAV_ROUTE_DEL_PERMANENT_CONGESTION_MAP", blocks[r])
+
+        def ok():
+            app.hmi_remove_permanent_block(r)
+            if lst.winfo_exists():
+                lst.set_content(lists={"List_1": dict(lst.lists["List_1"], rows=rows())})
+        pop = popup(app, "Overlay_PO_NAV_ROUTE_DEL_PERMANENT_CONGESTION_CONFIRM", {"Button1_1": ok})
+        idx = app.hmi_fw.rule_text("Overlay_PO_NAV_ROUTE_DEL_PERMANENT_CONGESTION_CONFIRM", 1)
+        pop.set_content({"Text_1": app.hmi_fw.text(idx, blocks[r]["name"]) if idx is not None else blocks[r]["name"]})
+    lst = FwPanel(app, screen, handlers={"List_1": pick},
+                  lists={"List_1": {"templates": app.hmi_fw.templates(screen), "rows": rows(), "offset": 0}})
+    return lst
+
+
+def nav_route_pushup(app, guided):
+    """NAV main's Route push-up (VWList_ItemT_2_86 / _89 with guidance, _96 /
+    _99 without): Congestion ahead (Menu_NAV_ROUTE_CONGESTION_AHEAD, or the
+    memory-full pop-up), Manage blocked routes, Route list, Manoeuvre list;
+    without guidance only Manage blocked routes."""
+    tx = app.hmi_fw.text
+    has_route = getattr(app, "route", None) is not None
+    if not guided:
+        return pushup(app, [(tx(567), lambda: blocked_routes(app), True)])
+    return pushup(app, [
+        (tx(565), lambda: congestion_from_menu(app, "Menu_NAV_ROUTE_CONGESTION_AHEAD"), has_route),
+        (tx(566), lambda: blocked_routes(app), True),
+        (tx(571), lambda: route_list(app), has_route),
+        (tx(570), lambda: maneuver_list(app), has_route)])
+
+
+def destination_details(app, screen):
+    """NAV main single-destination mode, the text area tapped
+    (Show_NAV_MAIN_<GUIDANCE|NOGUIDANCE>_SINGLEDESTMODE_DETAIL):
+    "Destination details" with the destination's name, place and position."""
+    d = app.hmi.destination
+    if not d:
+        return None
+    body = "%s\n%s\n\n%s  %s\n%s  %s" % (d["name"], app.hmi_place_name(d["lon"], d["lat"]).split(" (")[0],
+                                          T(252), hmi.format_dms(d["lat"], "N", "S"),
+                                          T(253), hmi.format_dms(d["lon"], "E", "W"))
+    return FwPanel(app, screen + "_DETAIL", texts={"Text_2": body})
+
+
+def tmc_list_update(app):
+    """TRAFFIC while the messages are being gathered: Menu_TRAFFIC_TMC_LIST_
+    UPDATE "Updating message list."; it turns into the list when done."""
+    p = FwPanel(app, "Menu_TRAFFIC_TMC_LIST_UPDATE")
+
+    def wait():
+        if not p.winfo_exists():
+            return
+        if getattr(app, "_traffic_busy", False):
+            app.root.after(300, wait)
+            return
+        p.destroy()
+        traffic(app)
+    app.root.after(300, wait)
+    return p
+
+
+def tmc_station_notfound(app):
+    """No TMC location found for the test traffic: Overlay_PO_TRAFFIC_TEMP_
+    TMC_STATION_NOTFOUND "No TMC station found."."""
+    return popup(app, "Overlay_PO_TRAFFIC_TEMP_TMC_STATION_NOTFOUND") if available(app) else None
+
+
+def split_tourplan_rows(app):
+    """The split screen's tour plan (Nav_Tour_TpSplitScreen, VWList_Item_4_174):
+    for each stop of the tour its picture, number, name, distance and
+    arrival (or remaining) time."""
+    from rns510_route import format_distance
+    skin = app.hmi_fw.skin
+    r = getattr(app, "route", None)
+    along = app.route_along() if r is not None else 0.0
+    tour = app.hmi.tour()
+    rows = []
+    for i, e in enumerate(tour):
+        kind = "dest" if i == len(tour) - 1 else "stop"
+        row = {"LabelText_1_3": str(i + 1), "LabelText_2_3": e["name"]}
+        im = skin.image(TOURPLAN_ICONS[kind])
+        if im is not None:
+            row["LabelBitmap_1_1"] = im
+        if r is not None and i < len(r.leg_end):
+            end = r.leg_end[i]
+            secs = max(0.0, r.time_at(end) - r.time_at(along))
+            row["LabelText_3_2"] = format_distance(max(0.0, end - along))
+            if app.hmi.settings.get("time_display") == "Remaining time":
+                row["LabelText_4_1"] = "%d:%02d h" % (secs // 3600, (secs % 3600) // 60)
+            else:
+                row["LabelText_4_1"] = time.strftime("%H:%M", time.localtime(time.time() + secs))
+        rows.append(row)
+    return rows
+
+
+def new_route_suggested(app, alt):
+    """Dynamic route "Manual" with traffic news on the route: Overlay_PO_NAV_
+    TEMP_NEW_ROUTE_SUGGESTED "New route suggestion in response to traffic
+    news ... alternative route (%1, %2) or remain on the current route
+    (indeterminable delay)?" (the viewer's traffic has no delay); Bypass
+    takes the route around it, Current route keeps the route."""
+    from rns510_route import format_distance, format_duration
+    if not available(app):
+        return None
+    pop = popup(app, "Overlay_PO_NAV_TEMP_NEW_ROUTE_SUGGESTED",
+                {"Button1_1": lambda: app.hmi_take_traffic_bypass(alt)})
+    idx = next((i for i in app.hmi_fw.fw.rule_text_ids("Overlay_PO_NAV_TEMP_NEW_ROUTE_SUGGESTED")
+                if "%3" not in app.hmi_fw.text(i)), None)
+    if idx is not None:
+        pop.set_content({"Text_1": app.hmi_fw.text(idx, format_distance(alt.length), format_duration(alt.time))})
+    return pop

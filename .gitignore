@@ -2,6 +2,8 @@ BASE/
 c166-dis/
 tools/
 viewer_config.json
+# the viewer's "hard disk" (imported personal POI database), beside its config
+HDD/
 5238_ALL
 readme.txt
 version.txt

@@ -258,61 +258,49 @@ def _connect(db_path):
     return native_core.NativeDb(db_path)
 
 
-def _compact_even_bits_np(v):
-    """Pack every-other-bit (positions 0,2,4,...,62) of a uint64 array
-    into the low 32 bits of each element -- the standard O(log n)
-    bit-mask "compact" trick (5 mask-and-merge steps, each still a
-    whole-array numpy op), not a per-bit loop. Verified bit-exact
-    against the scalar `_deinterleave()` reference across 20,000+
-    random uint64 values plus edge cases (0, all-ones, alternating-bit
-    patterns) before replacing the old 32-iteration version below."""
-    v = v & np.uint64(0x5555555555555555)
-    v = (v | (v >> np.uint64(1))) & np.uint64(0x3333333333333333)
-    v = (v | (v >> np.uint64(2))) & np.uint64(0x0f0f0f0f0f0f0f0f)
-    v = (v | (v >> np.uint64(4))) & np.uint64(0x00ff00ff00ff00ff)
-    v = (v | (v >> np.uint64(8))) & np.uint64(0x0000ffff0000ffff)
-    v = (v | (v >> np.uint64(16))) & np.uint64(0x00000000ffffffff)
-    return v
+# Category names as the unit shows them: a category's Name_String_ID is a
+# lower-case base name ("gas station"); String_TranslationString_Relation
+# gives it per Language_BaseAttributes language ("en": "Petrol stations",
+# "de": "Tankstellen"). The viewer's firmware texts are English (0809).
+POI_LANGUAGE = "en"
 
 
-def decode_coordinates_np(coords):
-    """Vectorized decode_coordinate(): `coords` is any array-like of
-    signed 64-bit ints (e.g. a numpy int64 array straight from sqlite3
-    fetch results); returns (lon, lat) as two numpy float64 arrays, same
-    shape as `coords`.
-
-    **UPDATE, a later session, perf fix**: the original "32 numpy ops
-    total" bit-by-bit loop was still measured at 6-10s on the real
-    4,733,183-row POI set (each of the 32 iterations allocates several
-    full-size temporary arrays -- real, non-negligible overhead at this
-    scale, despite being "vectorized"). Replaced with the standard
-    O(log 32) = 5-step bit-compact trick (`_compact_even_bits_np()`),
-    verified bit-exact against the old implementation (and the scalar
-    `_deinterleave()` reference) across 20,000+ random values plus edge
-    cases -- same result, ~6x fewer whole-array passes."""
-    u = np.asarray(coords, dtype=np.uint64)
-    x = _compact_even_bits_np(u)
-    y = _compact_even_bits_np(u >> np.uint64(1))
-    lon = x.astype(np.float64) / 2.0**32 * 360.0 - 180.0
-    lat = y.astype(np.float64) / 2.0**32 * 360.0 - 180.0
-    return lon, lat
+def _name_sql(string_id):
+    """SQL for the shown name of String_ID `string_id`: its translation into
+    the language whose Language_ID is the (one) parameter, else the base
+    string."""
+    return ("coalesce((SELECT t.Value FROM String_TranslationString_Relation tr "
+            "JOIN String_BaseAttributes t ON t.String_ID = tr.Translation_String_ID "
+            "WHERE tr.String_ID = %s AND tr.Language_ID = ? ORDER BY tr.Translation_String_ID LIMIT 1), "
+            "(SELECT s.Value FROM String_BaseAttributes s WHERE s.String_ID = %s))" % (string_id, string_id))
 
 
-def _load_poi_partitions_from_conn(conn):
+def _language_id(conn, lang):
+    """Language_BaseAttributes id of ISO code `lang`, or -1 (no translations)."""
+    try:
+        for lid, code in conn.execute("SELECT Language_ID, IsoLanguageCode FROM Language_BaseAttributes").fetchall():
+            if (code or "").lower() == lang:
+                return int(lid)
+    except (sqlite3.Error, RuntimeError):
+        pass
+    return -1
+
+
+def _load_poi_partitions_from_conn(conn, lang=POI_LANGUAGE):
     """The real query behind `load_poi_partitions()`, against an ALREADY-
     OPEN connection -- factored out (a later session, perf fix) so
     `load_poi_cache()` can reuse its own single connection instead of
     calling `load_poi_partitions(db_path)`, which used to reconnect from
     scratch (see that function's own comment for why that's expensive
-    for an `IsoFileRef` source)."""
+    for an `IsoFileRef` source). Category names are the shown ones
+    (POI_LANGUAGE)."""
     cur = conn.cursor()
     cur.execute("""
-        SELECT p.PoiPartition_ID, p.MapZoomLevel, p.MapPriority, s.Value, c.Category_ID
+        SELECT p.PoiPartition_ID, p.MapZoomLevel, p.MapPriority, %s, c.Category_ID
         FROM PoiPartition_BaseAttributes p
         LEFT JOIN PoiPartition_Category_Relation r ON r.PoiPartition_ID = p.PoiPartition_ID
         LEFT JOIN Category_BaseAttributes c ON c.Category_ID = r.Category_ID
-        LEFT JOIN String_BaseAttributes s ON s.String_ID = c.Name_String_ID
-    """)
+    """ % _name_sql("c.Name_String_ID"), (_language_id(conn, lang),))
     partitions = {}
     for partition_id, zoom_level, priority, category_name, category_id in cur.fetchall():
         partitions[partition_id] = {
@@ -324,18 +312,79 @@ def _load_poi_partitions_from_conn(conn):
     return partitions
 
 
-def _load_poi_categories_from_conn(conn):
-    """The category tree: {Category_ID: {"name", "icon_id", "sortorder",
-    "brand" (bit mask: 1 SEAT, 2 Skoda, 4 VW, 8 Bentley; 255 = all),
-    "children": [ids by sortorder], "parents": [ids],
+def database_attributes(conn):
+    """DatabaseAttribute rows of category "database" ({Name: Value}: "id"
+    (e.g. EDB_20190607), "DatabaseName", "DateCreated" (ms since 1970),
+    "DateCreatedIso", "CountCategories", "CountPoi"), {} without the table."""
+    try:
+        rows = conn.execute("SELECT Name, Value FROM DatabaseAttribute WHERE Category = 'database'").fetchall()
+    except (sqlite3.Error, RuntimeError):
+        return {}
+    return {name: value for name, value in rows}
+
+
+def read_database_info(db_path):
+    """database_attributes() of a POI database file (opened and closed)."""
+    conn = _connect(db_path)
+    try:
+        return database_attributes(conn)
+    finally:
+        conn.close()
+
+
+# Personal POIs: the unit's import (vdo.rns.app.nav.std.ctrls.personalpoi,
+# PersonalPOIStartCopy) looks for POI databases in the SD card's
+# PersonalPOI folder (/sda/PersonalPOI, ".db" / ".db3" files, the same EDB
+# schema as POI.DB3) and installs the chosen one on the hard disk
+# (/hdb3/edb/ppoi/), replacing the one installed before.
+PERSONAL_POI_FOLDER = "PersonalPOI"
+PERSONAL_POI_EXTENSIONS = (".db3", ".db")
+
+
+def personal_poi_databases(sd_folder):
+    """The personal POI databases on an SD card folder: [{"path", "file",
+    "name", "created", "version", "categories", "pois"}] by file name;
+    unreadable files are left out."""
+    import os
+    folder = os.path.join(sd_folder, PERSONAL_POI_FOLDER)
+    try:
+        files = sorted(f for f in os.listdir(folder) if f.lower().endswith(PERSONAL_POI_EXTENSIONS))
+    except OSError:
+        return []
+    out = []
+    for f in files:
+        path = os.path.join(folder, f)
+        try:
+            a = read_database_info(path)
+        except (OSError, RuntimeError, sqlite3.Error):
+            continue
+        out.append(database_entry(path, a))
+    return out
+
+
+def database_entry(path, attrs):
+    """A database's attributes as shown in the personal POI screens."""
+    import os
+    base = os.path.splitext(os.path.basename(path))[0]
+    return {"path": path, "file": os.path.basename(path), "name": attrs.get("DatabaseName") or base,
+            "created": attrs.get("DateCreatedIso") or "", "version": attrs.get("id") or "",
+            "categories": attrs.get("CountCategories") or "", "pois": attrs.get("CountPoi") or ""}
+
+
+def _load_poi_categories_from_conn(conn, lang=POI_LANGUAGE):
+    """The category tree: {Category_ID: {"name" (as the unit shows it,
+    POI_LANGUAGE), "base_name" (the database's own lower-case name),
+    "icon_id", "sortorder", "brand" (bit mask: 1 SEAT, 2 Skoda, 4 VW,
+    8 Bentley; 255 = all), "children": [ids by sortorder], "parents": [ids],
     "partitions": [PoiPartition_ID, ...]}}. A category sits under several
     parents (each brand's tree, and "all <brand>" lists every category)."""
     cats = {}
-    for cid, name, icon, sortorder, brand in conn.execute(
-            "SELECT c.Category_ID, s.Value, c.Icon_ID, c.sortorder, c.brand FROM Category_BaseAttributes c "
-            "LEFT JOIN String_BaseAttributes s ON s.String_ID = c.Name_String_ID"):
-        cats[cid] = {"name": name, "icon_id": icon, "sortorder": sortorder or 0, "brand": brand,
-                     "children": [], "parents": [], "partitions": []}
+    for cid, name, base, icon, sortorder, brand in conn.execute(
+            "SELECT c.Category_ID, %s, s.Value, c.Icon_ID, c.sortorder, c.brand FROM Category_BaseAttributes c "
+            "LEFT JOIN String_BaseAttributes s ON s.String_ID = c.Name_String_ID" % _name_sql("c.Name_String_ID"),
+            (_language_id(conn, lang),)):
+        cats[cid] = {"name": name, "base_name": base, "icon_id": icon, "sortorder": sortorder or 0,
+                     "brand": brand, "children": [], "parents": [], "partitions": []}
     for cid, parent in conn.execute("SELECT Category_ID, Parent_Category_ID FROM Category_ParentCategory_Relation"):
         if cid in cats and parent in cats:
             cats[parent]["children"].append(cid)
@@ -417,19 +466,24 @@ def load_poi_cache_and_icons(db_path, icons=True, image_set_id=1):
     try:
         cur = conn.cursor()
         # One table scan in the native core: every column at once, the
-        # names also upper-cased on the way (for search_pois()).
+        # names read once and also upper-cased on the way (for search_pois()).
         poi_id, coord, partition_id, names, name_upper_blob, phone = conn.columns(
-            "SELECT Poi_ID, ifnull(Coordinate, 0), ifnull(PoiPartition_ID, -1), Name, Name, PhoneNumber "
-            "FROM Poi_BaseAttributes", "iiitUp")
+            "SELECT Poi_ID, ifnull(Coordinate, 0), ifnull(PoiPartition_ID, -1), Name, PhoneNumber "
+            "FROM Poi_BaseAttributes", "iiit^p")
         partitions = _load_poi_partitions_from_conn(conn)
         try:
             categories = _load_poi_categories_from_conn(conn)
         except (sqlite3.Error, RuntimeError):
             categories = {}
         icon_map = _load_poi_icons_from_conn(conn, image_set_id) if icons else None
+        attributes = database_attributes(conn)
         # Poi_Relation: Related_Poi_ID (a link or entry point) -> Poi_ID
         # (the POI it belongs to); sorted by the point for searchsorted.
-        rel = np.stack(conn.columns("SELECT Related_Poi_ID, Poi_ID FROM Poi_Relation", "ii"), axis=1)
+        # (A personal POI database may not have the table.)
+        try:
+            rel = np.stack(conn.columns("SELECT Related_Poi_ID, Poi_ID FROM Poi_Relation", "ii"), axis=1)
+        except (sqlite3.Error, RuntimeError):
+            rel = np.zeros((0, 2), np.int64)
         # Partitions without a category hold such points: their POIs have
         # no name, only a Name_String_ID ("Link Point", "Entry Point").
         for pid, meta in partitions.items():
@@ -450,7 +504,7 @@ def load_poi_cache_and_icons(db_path, icons=True, image_set_id=1):
         raise ValueError("POI columns do not line up (%d names, %d phones, %d rows)" % (len(names), len(phone), n_rows))
     name = native_core.StringList(names)   # decoded on access, no 4.7M Python strings
     del names
-    lon, lat = decode_coordinates_np(coord)
+    lon, lat = native_core.morton_decode(coord)   # decode_coordinate() of every row, in C++
     # Precompute each POI's own partition zoom threshold, aligned 1:1 with
     # the POI arrays above -- avoids a per-partition dict lookup on every
     # viewport query later. Missing/unknown partition -> 0 (never shown by
@@ -483,6 +537,7 @@ def load_poi_cache_and_icons(db_path, icons=True, image_set_id=1):
         "rel_point": rel_point,
         "rel_parent": rel_parent,
         "id_order": np.argsort(poi_id, kind="stable"),
+        "attributes": attributes,
     }, icon_map
 
 

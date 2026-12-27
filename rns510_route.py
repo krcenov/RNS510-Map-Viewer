@@ -14,7 +14,6 @@ Details: wiki Map Viewer Tool."""
 import collections
 import math
 import threading
-import zlib
 
 import numpy as np
 
@@ -152,15 +151,18 @@ class Router:
         self.avoid_rects = []
         recs = data.si_records
         l2r, r2l = data.si_drivable_arrays()
-        toll = np.fromiter((bool(r.toll_road or r.toll_vignette) for r in recs), dtype=bool, count=len(recs))
+        # "Toll roads" (the unit's only toll option) are roads with a toll
+        # to pay on them (eeu.si toll_road): Croatia's motorways, the Danube
+        # bridges. Not vignette roads (toll_vignette), which in Bulgaria,
+        # Romania, Hungary ... are the motorways and most national roads.
+        toll = np.fromiter((bool(r.toll_road) for r in recs), dtype=bool, count=len(recs))
         # The search's graph and its tiles, in the native core: tiles are
-        # decoded there straight from the parcel bytes (rns510tiles.cpp).
+        # read from the map files and decoded there (rns510tiles.cpp).
         self.tiles = native_core.RouteTiles(l2r, r2l, data.si_class_array(), toll)
         self.native = native_core.NativeRouter()
         self.tiles.serve(self.native)
         self._boxes = {}         # layer -> the MapData._bbox_arrays entry handed to self.tiles
-        self._files = {}         # open map layer files: path -> file
-        self._files_lock = threading.Lock()
+        self._sources = {}       # layer -> the MapData directory handed to self.tiles
 
     @property
     def blocked_pts(self):
@@ -191,20 +193,12 @@ class Router:
     # tiles -------------------------------------------------------------------
     def _parcel(self, layer, tid):
         """Tile `tid` of `layer` decompressed (its parcel bytes)."""
-        offset, _declen, complen = self.data.directories[layer]["entries"][tid]
-        ref = self.data.layer_paths[layer]
-        path, base = (ref.image_path, ref.offset) if hasattr(ref, "image_path") else (ref, 0)
-        with self._files_lock:
-            f = self._files.get(path)
-            if f is None:
-                f = self._files[path] = open(path, "rb")
-            f.seek(base + offset)
-            comp = f.read(complen)
-        return zlib.decompress(comp)
+        self._sync_boxes()
+        return self.tiles.parcel(LAYER_INDEX[layer], tid)
 
     def _sync_boxes(self):
-        """Hand the layers' tile boxes to the native tiles (again when
-        MapData has read a layer's boxes since)."""
+        """Hand the layers' tile boxes and directories to the native tiles
+        (again when MapData has read a layer's since)."""
         changed = False
         for k, layer in enumerate(LAYERS):
             boxes = self.data._bbox_arrays.get(layer)
@@ -212,6 +206,12 @@ class Router:
                 self.tiles.set_boxes(k, *boxes)
                 self._boxes[layer] = boxes
                 changed = True
+            directory = self.data.directories.get(layer)
+            if directory is not None and self._sources.get(layer) is not directory:
+                ref = self.data.layer_paths[layer]
+                path, base = (ref.image_path, ref.offset) if hasattr(ref, "image_path") else (ref, 0)
+                self.tiles.set_source(k, path, base, directory["entries"])
+                self._sources[layer] = directory
         if changed:
             self.native.clear()  # its cells were looked up in the old boxes
 
@@ -410,21 +410,13 @@ class Router:
 
     # native search -----------------------------------------------------------
     def _native_tile(self, layer, tid):
-        """Hand tile `tid` of `layer` to the native search (once): decoded
-        there from its parcel bytes."""
-        lay = LAYER_INDEX[layer]
-        if not self.native.has_tile(lay, tid):
-            self.tiles.add_parcel(self.native, lay, tid, self._parcel(layer, tid))
+        """Tile `tid` of `layer` in the native search (read once)."""
+        self.tiles.load(self.native, LAYER_INDEX[layer], tid)
 
     def _native_run(self):
-        """Run the native search, handing over the tiles it asks for, until
-        it finishes; True if it found a path."""
-        while True:
-            st = self.native.run()
-            if st != 2:
-                return st == 0
-            for lay, tid in self.tiles.fill(self.native):
-                self.tiles.add_parcel(self.native, lay, tid, self._parcel(LAYERS[lay], tid))
+        """Run the native search (it reads the tiles it reaches itself);
+        True if it found a path."""
+        return self.native.run()
 
     def _native_begin(self, variant, opts, src, dst, radii=None, limit_m=float("inf"), max_expanded=400000):
         self._sync_boxes()

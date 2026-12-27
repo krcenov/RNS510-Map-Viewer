@@ -14,6 +14,20 @@
 
 #include "sqlite3.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 // ---- the slice VFS ------------------------------------------------------
@@ -22,7 +36,62 @@ struct SliceFile {
     FILE* f;
     int64_t offset;
     int64_t length;
+    // the slice memory-mapped on first xFetch (read-only, file-backed): SQLite
+    // then reads pages in place instead of copying them through xRead
+    bool map_tried;
+    void* view;          // the mapping's start (allocation-aligned)
+    size_t view_len;
+    const uint8_t* map;  // the slice's first byte inside the view
+#ifdef _WIN32
+    HANDLE hmap;
+#endif
 };
+
+void slice_map(SliceFile* s) {
+    s->map_tried = true;
+    if (s->length <= 0) return;
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const int64_t gran = si.dwAllocationGranularity;
+    HANDLE fh = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(s->f)));
+    if (fh == INVALID_HANDLE_VALUE) return;
+    s->hmap = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!s->hmap) return;
+    const int64_t base = s->offset - s->offset % gran;
+    const int64_t delta = s->offset - base;
+    s->view_len = static_cast<size_t>(delta + s->length);
+    s->view = MapViewOfFile(s->hmap, FILE_MAP_READ, static_cast<DWORD>(static_cast<uint64_t>(base) >> 32),
+                            static_cast<DWORD>(base & 0xFFFFFFFF), s->view_len);
+    if (!s->view) {
+        CloseHandle(s->hmap);
+        s->hmap = nullptr;
+        return;
+    }
+    s->map = static_cast<const uint8_t*>(s->view) + delta;
+#else
+    const int64_t gran = sysconf(_SC_PAGESIZE);
+    const int64_t base = s->offset - s->offset % gran;
+    const int64_t delta = s->offset - base;
+    s->view_len = static_cast<size_t>(delta + s->length);
+    void* v = mmap(nullptr, s->view_len, PROT_READ, MAP_SHARED, fileno(s->f), static_cast<off_t>(base));
+    if (v == MAP_FAILED) return;
+    s->view = v;
+    s->map = static_cast<const uint8_t*>(v) + delta;
+#endif
+}
+
+void slice_unmap(SliceFile* s) {
+#ifdef _WIN32
+    if (s->view) UnmapViewOfFile(s->view);
+    if (s->hmap) CloseHandle(s->hmap);
+    s->hmap = nullptr;
+#else
+    if (s->view) munmap(s->view, s->view_len);
+#endif
+    s->view = nullptr;
+    s->map = nullptr;
+}
 
 int64_t file_size(FILE* f) {
 #ifdef _WIN32
@@ -36,10 +105,21 @@ int64_t file_size(FILE* f) {
 
 int x_close(sqlite3_file* p) {
     auto* s = reinterpret_cast<SliceFile*>(p);
+    slice_unmap(s);
     if (s->f) fclose(s->f);
     s->f = nullptr;
     return SQLITE_OK;
 }
+
+int x_fetch(sqlite3_file* p, sqlite3_int64 ofst, int amt, void** pp) {
+    auto* s = reinterpret_cast<SliceFile*>(p);
+    *pp = nullptr;
+    if (!s->map_tried) slice_map(s);
+    if (s->map && ofst >= 0 && ofst + amt <= s->length) *pp = const_cast<uint8_t*>(s->map + ofst);
+    return SQLITE_OK;
+}
+
+int x_unfetch(sqlite3_file*, sqlite3_int64, void*) { return SQLITE_OK; }
 
 int x_read(sqlite3_file* p, void* buf, int amt, sqlite3_int64 ofst) {
     auto* s = reinterpret_cast<SliceFile*>(p);
@@ -80,14 +160,21 @@ int x_sector_size(sqlite3_file*) { return 4096; }
 int x_device_chars(sqlite3_file*) { return SQLITE_IOCAP_IMMUTABLE; }
 
 const sqlite3_io_methods kSliceIo = {
-    1, x_close, x_read, x_write, x_truncate, x_sync, x_filesize, x_lock, x_unlock, x_check_reserved,
-    x_file_control, x_sector_size, x_device_chars, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    3, x_close, x_read, x_write, x_truncate, x_sync, x_filesize, x_lock, x_unlock, x_check_reserved,
+    x_file_control, x_sector_size, x_device_chars, nullptr, nullptr, nullptr, nullptr, x_fetch, x_unfetch};
 
 // file name: "<offset>|<length>|<path>" (length <= 0: to the end of the file)
 int v_open(sqlite3_vfs*, sqlite3_filename name, sqlite3_file* p, int flags, int* out_flags) {
     auto* s = reinterpret_cast<SliceFile*>(p);
     s->base.pMethods = nullptr;
     s->f = nullptr;
+    s->map_tried = false;
+    s->view = nullptr;
+    s->view_len = 0;
+    s->map = nullptr;
+#ifdef _WIN32
+    s->hmap = nullptr;
+#endif
     if (!name || !(flags & SQLITE_OPEN_MAIN_DB)) return SQLITE_CANTOPEN;
     const char* a = std::strchr(name, '|');
     const char* b = a ? std::strchr(a + 1, '|') : nullptr;
@@ -177,7 +264,10 @@ rc_db* rc_db_open(const char* path, int64_t offset, int64_t length) {
         if (d->db) sqlite3_close(d->db);
         d->db = nullptr;
     } else {
-        sqlite3_exec(d->db, "PRAGMA query_only=1; PRAGMA cache_size=-65536;", nullptr, nullptr, nullptr);
+        // pages read in place from the mapped slice (up to SQLite's 2 GB mmap
+        // limit; past it, the rest through xRead and the page cache)
+        sqlite3_exec(d->db, "PRAGMA query_only=1; PRAGMA cache_size=-65536; PRAGMA mmap_size=2147418112;",
+                     nullptr, nullptr, nullptr);
     }
     return d;
 }
@@ -259,7 +349,18 @@ rc_cols* rc_db_columns(rc_db* d, const char* sql, const char* kinds) {
     auto* r = new rc_cols();
     r->kinds = kinds;
     size_t nc = r->kinds.size();
-    if (static_cast<int>(nc) != sqlite3_column_count(st)) {
+    // '^' is no query column: the upper-cased copy of the text column before it
+    std::vector<int> src(nc, -1);
+    int ncols_sql = 0;
+    bool bad = false;
+    for (size_t c = 0; c < nc; ++c) {
+        if (r->kinds[c] == '^') {
+            if (c == 0 || r->kinds[c - 1] != 't') bad = true;
+        } else {
+            src[c] = ncols_sql++;
+        }
+    }
+    if (bad || ncols_sql != sqlite3_column_count(st)) {
         d->error = "column kinds do not match the query";
         sqlite3_finalize(st);
         delete r;
@@ -268,12 +369,22 @@ rc_cols* rc_db_columns(rc_db* d, const char* sql, const char* kinds) {
     r->ints.resize(nc);
     r->blobs.assign(nc, nullptr);
     for (size_t c = 0; c < nc; ++c)
-        if (r->kinds[c] == 't' || r->kinds[c] == 'U') r->blobs[c] = new rc_blob();
+        if (r->kinds[c] == 't' || r->kinds[c] == 'U' || r->kinds[c] == '^') r->blobs[c] = new rc_blob();
     std::string tmp;
     int rc;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
         for (size_t c = 0; c < nc; ++c) {
-            int ci = static_cast<int>(c);
+            if (r->kinds[c] == '^') {
+                rc_blob* from = r->blobs[c - 1];
+                rc_blob* b = r->blobs[c];
+                std::string_view sv = from->item(from->count() - 1);
+                tmp.clear();
+                rc_fold_utf8(sv, 1, tmp);
+                b->add(tmp);
+                b->aux.push_back(from->aux.back());
+                continue;
+            }
+            int ci = src[c];
             int t = sqlite3_column_type(st, ci);
             switch (r->kinds[c]) {
             case 'i':

@@ -33,61 +33,16 @@ Usage:
     import flat_compressed_reader as fcr
     doc = fcr.open_flat(r"D:\\DB\\eeuz.rt")
     data = fcr.decompress_all(doc)          # full logical file, bytes
-    block = fcr.decompress_block(doc, 5)    # just block 5
+    part = fcr.decompress_range(doc, 5, 6)  # just block 5
 """
 
-import os
 import struct
 from dataclasses import dataclass
 
 
-def _open(path):
-    """Return a context-manager binary handle for `path` -- a plain
-    filesystem path (str/os.PathLike, opened normally), or an
-    rns510_iso.IsoFileRef (duck-typed here, no import, to keep this
-    module dependency-free -- same pattern as research/
-    map_compressed_reader.py's own `_open()`): presents a windowed view
-    over just its own byte range inside a bigger ISO image, so
-    open_flat() can address a FLAT_COMPRESSED file directly inside the
-    ISO with NO extraction to a temp file first (README §4
-    "direct-from-ISO reading")."""
-    if hasattr(path, "image_path") and hasattr(path, "offset"):
-        ref = path
-
-        class _Handle:
-            def __enter__(self):
-                self._f = open(ref.image_path, "rb")
-                self._f.seek(ref.offset)
-                self._pos = 0
-                return self
-
-            def __exit__(self, *exc):
-                self._f.close()
-                return False
-
-            def seek(self, pos, whence=0):
-                if whence == 1:
-                    pos = self._pos + pos
-                elif whence == 2:
-                    pos = ref.length + pos
-                self._pos = pos
-                self._f.seek(ref.offset + pos)
-                return self._pos
-
-            def read(self, size=-1):
-                remaining = max(0, ref.length - self._pos)
-                n = remaining if size is None or size < 0 else min(size, remaining)
-                data = self._f.read(n)
-                self._pos += len(data)
-                return data
-
-        return _Handle()
-    return open(path, "rb")
-
-
 @dataclass
 class FlatDoc:
-    data: bytes          # raw bytes of the .z file (mmap-friendly if needed)
+    data: object         # the compressed file, memory-mapped (native_core.MappedBytes)
     version: int
     block_size: int
     total_size: int
@@ -96,8 +51,13 @@ class FlatDoc:
 
 
 def open_flat(path):
-    with _open(path) as f:
-        data = f.read()
+    """`path`: a filesystem path or an rns510_iso.IsoFileRef (its byte range
+    inside the ISO, no extraction). The compressed bytes are memory-mapped,
+    not read: file-backed pages the system can drop under memory pressure
+    (eeuz.prd alone is 279 MB compressed). The file stays open (and on
+    Windows cannot be deleted) while the FlatDoc lives."""
+    import native_core
+    data = native_core.MappedBytes(path)
     assert data[:3] == b"zip", f"unexpected magic {data[:3]!r}"
     version = data[3]
     block_size, total_size, val3 = struct.unpack_from("<3I", data, 4)
@@ -127,22 +87,6 @@ def decompress_all(doc: FlatDoc, threads: int | None = None) -> bytes:
     n_blocks = len(doc.offsets) - 1
     return native_core.inflate_blocks(doc.data, offs, 0, n_blocks, doc.block_size, doc.total_size,
                                       threads=threads)
-
-
-def iter_decompressed(doc: FlatDoc, piece_blocks: int = 8192, threads: int | None = None):
-    """The logical file in order, as pieces of `piece_blocks` blocks each
-    (each piece inflated on all cores in the native core) -- for walking a
-    big file without holding all of it."""
-    import native_core
-    import numpy as np
-    offs = np.asarray(doc.offsets, dtype=np.uint32)
-    n_blocks = len(doc.offsets) - 1
-    buf = bytearray(piece_blocks * doc.block_size)
-    for a in range(0, n_blocks, piece_blocks):
-        b = min(a + piece_blocks, n_blocks)
-        n = native_core.inflate_blocks(doc.data, offs, a, b, doc.block_size, doc.total_size, out=buf,
-                                       threads=threads)
-        yield memoryview(buf)[:n]
 
 
 def byte_offset_to_block(doc: FlatDoc, logical_offset: int):

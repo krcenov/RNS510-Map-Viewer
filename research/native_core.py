@@ -98,9 +98,6 @@ _sig("rc_cols_ints", _P, _P, _I32)
 _sig("rc_cols_take_blob", _P, _P, _I32)
 _sig("rc_cols_free", None, _P)
 _sig("rc_inflate_blocks", _I64, _P, _P, _I64, _I64, _I64, _I64, _P, _I32)
-_sig("rc_prd_stream_new", _P, _I64)
-_sig("rc_prd_stream_feed", None, _P, _P, _I64)
-_sig("rc_prd_stream_finish", _P, _P)
 _sig("rc_router_new", _P)
 _sig("rc_router_free", None, _P)
 _sig("rc_router_clear", None, _P)
@@ -110,7 +107,6 @@ _sig("rc_router_begin", None, _P, _I32, _I32, _I32, _I32, _I32, _P, _I64, _I64, 
 _sig("rc_router_add_start", None, _P, _I64, _I64, ctypes.c_double, _I32, _I64, _I32, _I32)
 _sig("rc_router_add_goal", None, _P, _I64, _I64, ctypes.c_double, _I32)
 _sig("rc_router_run", _I32, _P)
-_sig("rc_router_need", _I64, _P, _P, _I64)
 _sig("rc_router_path", _I64, _P, _P, _I64, _P, _P)
 
 VERSION = _lib.rc_version()
@@ -345,31 +341,6 @@ def inflate_blocks(comp, offsets, first, last, block_size, total_size, out=None,
     return got if out is not None else bytes(buf)
 
 
-class PrdStream:
-    """eeuz.prd's house-number ranges walked piece by piece (see
-    rns510core.h): feed() the decompressed file in order, then finish() ->
-    (road ids, min, max) uint32 arrays of the records with a range, in file
-    order -- without ever holding the whole decompressed file."""
-
-    def __init__(self, header=94):
-        self._h = _lib.rc_prd_stream_new(header)
-
-    def feed(self, data):
-        buf = data if isinstance(data, bytes) else bytes(data)
-        _lib.rc_prd_stream_feed(self._h, _ptr(buf), len(buf))
-
-    def finish(self):
-        r, self._h = _lib.rc_prd_stream_finish(self._h), None
-        try:
-            nr, nc = _I64(0), _I64(0)
-            _lib.rc_ints_shape(r, ctypes.byref(nr), ctypes.byref(nc))
-            flat = _arr(_lib.rc_ints_data(r), _I64, 3 * nr.value, np.int64)
-        finally:
-            _lib.rc_ints_free(r)
-        n = nr.value
-        return tuple(flat[k * n:(k + 1) * n].astype(np.uint32) for k in range(3))
-
-
 # ------------------------------------------------------------ SQLite in place
 
 def _arr(ptr, ctype, n, dtype):
@@ -458,7 +429,8 @@ class NativeDb:
     def columns(self, sql, kinds):
         """`sql`'s columns read in one pass, one kind letter per column:
         'i' integer (NULL -> -1) and 'p' phone number -> int64 arrays, 't'
-        text and 'U' upper-cased text -> Blobs (aux 1 where NULL)."""
+        text and 'U' upper-cased text -> Blobs (aux 1 where NULL). A '^'
+        after a 't' is no query column: that text upper-cased, as a Blob."""
         r = self._check(_lib.rc_db_columns(self._h, sql.encode("utf-8"), kinds.encode("ascii")))
         try:
             n = _lib.rc_cols_nrows(r)
@@ -523,8 +495,8 @@ class StringList:
 
 class NativeRouter:
     """The route search's graph and A* in the native core (see rns510core.h
-    rc_router_*): tiles are added from their parcel bytes (RouteTiles),
-    the search is resumed after handing over the tiles it asks for."""
+    rc_router_*): its tiles are read from the map files (RouteTiles) when
+    the search first reaches them."""
 
     def __init__(self):
         self._h = _lib.rc_router_new()
@@ -559,7 +531,11 @@ class NativeRouter:
         _lib.rc_router_add_goal(self._h, key[0], key[1], float(cost), int(fwd))
 
     def run(self):
-        return _lib.rc_router_run(self._h)
+        """True if a path was found; raises OSError if a tile could not be read."""
+        st = _lib.rc_router_run(self._h)
+        if st == 3:
+            raise OSError("route search: a map tile could not be read")
+        return st == 0
 
     def path(self):
         end = np.zeros(2, np.int64)
@@ -578,9 +554,10 @@ _sig("rc_rtiles_set_boxes", None, _P, _I32, _I64, _P, _P, _P, _P, _P)
 _sig("rc_rtiles_set_blocked", None, _P, _P, _I64)
 _sig("rc_rtiles_cell", _I64, _P, _I32, _I64, _I64, _P, _I64)
 _sig("rc_router_set_rtiles", None, _P, _P)
-_sig("rc_rtiles_fill", _I64, _P, _P)
-_sig("rc_rtiles_pending", None, _P, _P)
-_sig("rc_router_add_parcel", _I32, _P, _P, _I32, _I64, _P, _I64)
+_sig("rc_rtiles_set_source", None, _P, _I32, ctypes.c_char_p, _I64, _I64, _P, _P, _P)
+_sig("rc_rtiles_parcel", _I64, _P, _I32, _I64, ctypes.POINTER(_P))
+_sig("rc_rtiles_free_parcel", None, _P)
+_sig("rc_rtiles_load", _I32, _P, _P, _I32, _I64, _I32)
 _sig("rc_rgraph_decode", _P, _P, _I32, _P, _I64)
 _sig("rc_rgraph_status", _I32, _P)
 _sig("rc_rgraph_ints", _P, _P, _I32, ctypes.POINTER(_I64))
@@ -624,25 +601,37 @@ class RouteTiles:
         return out[:n].tolist()
 
     def serve(self, router):
-        """NativeRouter `router`'s search looks its map cells up here (keep
-        this object alive as long as `router`)."""
+        """NativeRouter `router`'s search looks its map cells and tiles up
+        here (keep this object alive as long as `router`)."""
         _lib.rc_router_set_rtiles(router._h, self._h)
 
-    def fill(self, router):
-        """After NativeRouter.run() returned 2: [(layer, tile id)] of the
-        tiles it asked for, to add (add_parcel())."""
-        n = _lib.rc_rtiles_fill(self._h, router._h)
-        if not n:
-            return []
-        out = np.empty(2 * n, np.int64)
-        _lib.rc_rtiles_pending(self._h, out.ctypes.data)
-        return out.reshape(-1, 2).tolist()
+    def set_source(self, layer, path, base, entries):
+        """Where `layer`'s tiles are: file `path`, the layer's start `base`
+        in it, and its directory entries [(offset, declen, complen)] by tile id."""
+        e = np.ascontiguousarray(np.asarray(entries, np.int64).reshape(-1, 3).T)
+        self._entries = getattr(self, "_entries", {})
+        self._entries[layer] = e
+        _lib.rc_rtiles_set_source(self._h, layer, os.fsdecode(path).encode("utf-8"), int(base), e.shape[1],
+                                  e[0].ctypes.data, e[1].ctypes.data, e[2].ctypes.data)
 
-    def add_parcel(self, router, layer, tile_id, blob):
-        """Adds one tile to NativeRouter `router` from its decompressed
-        parcel bytes; returns the graph status (rns510core.h)."""
-        buf = blob if isinstance(blob, bytes) else bytes(blob)
-        return _lib.rc_router_add_parcel(router._h, self._h, layer, tile_id, _ptr(buf), len(buf))
+    def parcel(self, layer, tile_id):
+        """Tile `tile_id` of `layer` decompressed (bytes)."""
+        p = _P()
+        n = _lib.rc_rtiles_parcel(self._h, layer, tile_id, ctypes.byref(p))
+        if n < 0:
+            raise OSError("map tile %d of layer %d could not be read" % (tile_id, layer))
+        try:
+            return ctypes.string_at(p, n)
+        finally:
+            _lib.rc_rtiles_free_parcel(p)
+
+    def load(self, router, layer, tile_id):
+        """Reads the tile into NativeRouter `router` (if not there yet);
+        returns the graph status (rns510core.h)."""
+        st = _lib.rc_rtiles_load(self._h, router._h, layer, tile_id, 0)
+        if st < 0:
+            raise OSError("map tile %d of layer %d could not be read" % (tile_id, layer))
+        return st
 
     def graph(self, layer, blob):
         """The tile's route graph as numpy arrays: {RGRAPH_INTS name: int64,
@@ -854,3 +843,85 @@ def box_query(lon_min, lon_max, lat_min, lat_max, area, q_lon_min, q_lon_max, q_
                           float(q_lat_max), float(min_area), int(max_area is not None),
                           float(max_area) if max_area is not None else 0.0, out.ctypes.data)
     return out[:c]
+
+
+# ------------------------------------- loads after the disc opens (rns510loads)
+
+_sig("rc_morton_decode", None, _P, _I64, _P, _P)
+_sig("rc_prd_ranges", _P, _P, _P, _I64, _I64, _I64, _I64, _I32)
+_sig("rc_rd_distinct_names", _P, _P, _I64, _I64, _I64, _I64)
+
+
+def morton_decode(coords):
+    """(lon, lat) float64 arrays of POI.DB3 Coordinate values (int64 Morton
+    codes), in degrees."""
+    c = np.ascontiguousarray(coords, np.int64)
+    lon = np.empty(len(c), np.float64)
+    lat = np.empty(len(c), np.float64)
+    if len(c):
+        _lib.rc_morton_decode(c.ctypes.data, len(c), lon.ctypes.data, lat.ctypes.data)
+    return lon, lat
+
+
+def prd_ranges(comp, offsets, n_blocks, block_size, total_size, header=94, threads=None):
+    """eeuz.prd's house-number ranges in one native pass over the compressed
+    file `comp` (its block `offsets`, a uint32 array): (road ids, min, max)
+    uint32 arrays, one row per road with a range, sorted by road id."""
+    c = _u8(comp)
+    offs = np.ascontiguousarray(offsets, np.uint32)
+    r = _lib.rc_prd_ranges(_ptr(c), offs.ctypes.data, int(n_blocks), int(block_size), int(total_size), int(header),
+                           threads or (os.cpu_count() or 1))
+    if not r:
+        raise ValueError("a compressed eeuz.prd block failed to inflate")
+    try:
+        nr, nc = _I64(0), _I64(0)
+        _lib.rc_ints_shape(r, ctypes.byref(nr), ctypes.byref(nc))
+        n = nr.value
+        flat = np.ctypeslib.as_array(ctypes.cast(_lib.rc_ints_data(r), ctypes.POINTER(_I64)), shape=(3 * n,)) \
+            if n else np.zeros(0, np.int64)
+        return tuple(flat[k * n:(k + 1) * n].astype(np.uint32) for k in range(3))
+    finally:
+        _lib.rc_ints_free(r)
+
+
+def rd_distinct_names(body, n, rec_size, off, size):
+    """The distinct non-empty name fields (Latin-1, cut at the first NUL) of
+    n fixed records, UTF-8 in byte order, as a Blob (one native pass)."""
+    buf = _u8(body)
+    return Blob(_lib.rc_rd_distinct_names(_ptr(buf), int(n), int(rec_size), int(off), int(size)))
+
+# ---------------------------------------- drawing tiles (rns510tiles_draw.cpp)
+
+_sig("rc_dtile_decode", _P, _P, _I64)
+_sig("rc_dtile_status", _I32, _P)
+_sig("rc_dtile_pack", _I64, _P, _P, _P)
+_sig("rc_dtile_xy", _P, _P, ctypes.POINTER(_I64))
+_sig("rc_dtile_free", None, _P)
+
+DTILE_ARRAYS = ("starts", "left", "right", "seginfo", "road_id", "marker", "speed", "speed_lr", "speed_rl",
+                "ban_from", "ban_to", "ban_side", "ban_multi", "path_off", "path", "keep",
+                "raw_left", "raw_right", "raw_marker", "node_id", "node_count", "node_pt", "info")
+
+
+def draw_tile(raw):
+    """One decompressed tile's drawing arrays (rns510core.h rc_dtile_*):
+    (status, {name: int64 array} for DTILE_ARRAYS, xy (N, 2) float64);
+    status 0 decoded, 1 the tile does not decode, 2 the segment decoder
+    refused it."""
+    buf = _u8(raw)
+    h = _lib.rc_dtile_decode(_ptr(buf), len(buf))
+    try:
+        status = _lib.rc_dtile_status(h)
+        if status:
+            return status, None, None
+        sizes = np.empty(len(DTILE_ARRAYS), np.int64)
+        total = _lib.rc_dtile_pack(h, sizes.ctypes.data, None)
+        flat = np.empty(max(total, 1), np.int64)
+        _lib.rc_dtile_pack(h, None, flat.ctypes.data)
+        n = _I64(0)
+        p = _lib.rc_dtile_xy(h, ctypes.byref(n))
+        xy = _arr(p, ctypes.c_double, n.value, np.float64).reshape(-1, 2)
+    finally:
+        _lib.rc_dtile_free(h)
+    ends = np.cumsum(sizes)
+    return 0, {k: flat[e - s:e] for k, s, e in zip(DTILE_ARRAYS, sizes.tolist(), ends.tolist())}, xy

@@ -104,6 +104,22 @@ bool is_space(uint32_t cp) {
 
 // Python str.lower (mode 0) / str.upper (mode 1) of valid UTF-8.
 void fold_into(std::string_view s, int mode, std::string& out) {
+    // all ASCII (most names): change the letters' case in place
+    size_t k = 0;
+    while (k < s.size() && static_cast<unsigned char>(s[k]) < 0x80) ++k;
+    if (k == s.size()) {
+        size_t at = out.size();
+        out.append(s.data(), s.size());
+        char* p = &out[at];
+        if (mode == 1) {
+            for (size_t j = 0; j < s.size(); ++j)
+                if (p[j] >= 'a' && p[j] <= 'z') p[j] = static_cast<char>(p[j] - 32);
+        } else {
+            for (size_t j = 0; j < s.size(); ++j)
+                if (p[j] >= 'A' && p[j] <= 'Z') p[j] = static_cast<char>(p[j] + 32);
+        }
+        return;
+    }
     size_t i = 0;
     while (i < s.size()) {
         size_t start = i;
@@ -259,20 +275,36 @@ rc_blob* rc_distinct(const rc_blob* in) {
 }
 
 rc_blob* rc_upper_sorted_unique(const rc_blob* in) {
-    std::vector<std::string> items;
-    items.reserve(static_cast<size_t>(in->count()));
+    // every item folded into one buffer, then the item order sorted
+    std::string all;
+    all.reserve(in->data.size());
+    std::vector<int64_t> starts;
+    starts.reserve(static_cast<size_t>(in->count()) + 1);
     for (int64_t i = 0; i < in->count(); ++i) {
         std::string_view s = in->item(i);
         if (s.empty()) continue;
-        std::string u;
-        fold_into(strip(s), 1, u);
-        items.push_back(std::move(u));
+        starts.push_back(static_cast<int64_t>(all.size()));
+        fold_into(strip(s), 1, all);
     }
+    starts.push_back(static_cast<int64_t>(all.size()));
+    const size_t n = starts.size() - 1;
+    auto view = [&](uint32_t k) {
+        return std::string_view(all.data() + starts[k], static_cast<size_t>(starts[k + 1] - starts[k]));
+    };
     // UTF-8 byte order is code point order: the same as Python's sorted().
-    std::sort(items.begin(), items.end());
-    items.erase(std::unique(items.begin(), items.end()), items.end());
+    std::vector<uint32_t> order = rc_sorted_order(n, view);
     auto* b = new rc_blob();
-    for (auto& s : items) b->add(s);
+    b->data.reserve(all.size() + n);
+    b->offs.reserve(n + 1);
+    bool first = true;
+    std::string_view last;
+    for (uint32_t k : order) {
+        std::string_view s = view(k);
+        if (!first && s == last) continue;
+        b->add(s);
+        last = s;
+        first = false;
+    }
     return b;
 }
 
@@ -411,82 +443,7 @@ rc_blob* rc_il_entries(const uint8_t* body, int64_t size) {
 
 }  // extern "C"
 
-struct rc_prd_stream {
-    int64_t skip;                 // header bytes still to skip
-    std::vector<uint8_t> tail;    // an unfinished record from the last piece
-    std::vector<int64_t> ids, lo, hi;
-};
-
-namespace {
-// Walks the complete records of data[0, size); returns where the first
-// unfinished one starts.
-int64_t prd_records(rc_prd_stream* s, const uint8_t* d, int64_t size) {
-    int64_t pos = 0;
-    while (pos < size) {
-        int64_t p = pos;
-        p += 1 + d[p];
-        if (p >= size) break;
-        p += 1 + d[p];
-        if (p + 12 > size) break;
-        uint32_t r = rd_u32(d + p), a = rd_u32(d + p + 4), c = rd_u32(d + p + 8);
-        if (c) {
-            s->ids.push_back(r);
-            s->lo.push_back(a);
-            s->hi.push_back(c);
-        }
-        pos = p + 12;
-    }
-    return pos;
-}
-}  // namespace
-
 extern "C" {
-
-rc_prd_stream* rc_prd_stream_new(int64_t header) {
-    auto* s = new rc_prd_stream();
-    s->skip = header;
-    return s;
-}
-
-void rc_prd_stream_feed(rc_prd_stream* s, const uint8_t* data, int64_t size) {
-    if (s->skip > 0) {
-        int64_t k = std::min(s->skip, size);
-        data += k;
-        size -= k;
-        s->skip -= k;
-    }
-    if (size <= 0) return;
-    if (!s->tail.empty()) {
-        // finish the carried record with the start of this piece (a record
-        // is at most 1 + 255 + 1 + 255 + 12 bytes)
-        size_t need = std::min<int64_t>(size, 600);
-        std::vector<uint8_t> joined(s->tail);
-        joined.insert(joined.end(), data, data + need);
-        int64_t used = prd_records(s, joined.data(), static_cast<int64_t>(joined.size()));
-        if (used < static_cast<int64_t>(s->tail.size())) {   // still unfinished: keep collecting
-            s->tail.assign(joined.begin(), joined.end());
-            return;
-        }
-        int64_t from_piece = used - static_cast<int64_t>(s->tail.size());
-        s->tail.clear();
-        data += from_piece;
-        size -= from_piece;
-    }
-    int64_t used = prd_records(s, data, size);
-    s->tail.assign(data + used, data + size);
-}
-
-rc_ints* rc_prd_stream_finish(rc_prd_stream* s) {
-    auto* r = new rc_ints();
-    r->ncols = 3;
-    r->nrows = static_cast<int64_t>(s->ids.size());
-    r->v.reserve(static_cast<size_t>(3 * r->nrows));
-    r->v.insert(r->v.end(), s->ids.begin(), s->ids.end());
-    r->v.insert(r->v.end(), s->lo.begin(), s->lo.end());
-    r->v.insert(r->v.end(), s->hi.begin(), s->hi.end());
-    delete s;
-    return r;
-}
 
 int64_t rc_kd_tile_boxes(const uint8_t* nodes, int64_t kd_cnt, int32_t min_long, int32_t min_lat, int32_t max_long,
                          int32_t max_lat, int64_t num_tiles, double* lon_min, double* lon_max, double* lat_min,

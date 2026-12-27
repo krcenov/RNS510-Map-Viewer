@@ -84,18 +84,10 @@ RC_API rc_blob* rc_il_entries(const uint8_t* body, int64_t size);
 RC_API int64_t rc_inflate_blocks(const uint8_t* comp, const uint32_t* offsets, int64_t first, int64_t last,
                                  int64_t block_size, int64_t total_size, uint8_t* out, int32_t threads);
 
-// --- eeuz.prd (house-number ranges) ------------------------------------------
-// Records after `header` bytes: u8 len + name, u8 len + phonetic text,
-// u32 road id, u32 min, u32 max.
-// Streaming walk: feed the decompressed file in order, piece by piece (a
-// record may span pieces); the first `header` bytes are skipped. Then
-// rc_prd_stream_finish(): road id / min / max of the records with max != 0,
-// as an rc_ints (3 columns); the stream is freed.
-typedef struct rc_prd_stream rc_prd_stream;
+// --- integer tables -----------------------------------------------------------
+// (eeuz.prd's records after `header` bytes: u8 len + name, u8 len + phonetic
+// text, u32 road id, u32 min, u32 max -- see rc_prd_ranges below.)
 typedef struct rc_ints rc_ints;
-RC_API rc_prd_stream* rc_prd_stream_new(int64_t header);
-RC_API void rc_prd_stream_feed(rc_prd_stream* s, const uint8_t* data, int64_t size);
-RC_API rc_ints* rc_prd_stream_finish(rc_prd_stream* s);
 RC_API void rc_ints_shape(const rc_ints* r, int64_t* nrows, int64_t* ncols);
 RC_API const int64_t* rc_ints_data(const rc_ints* r);   // column after column
 RC_API void rc_ints_free(rc_ints* r);
@@ -163,11 +155,11 @@ RC_API rc_blob* rc_cols_take_blob(rc_cols* r, int32_t col);
 RC_API void rc_cols_free(rc_cols* r);
 
 // --- route search (rns510route.cpp) --------------------------------------------
-// rns510_route.Router's A* over tile graphs handed over by Python (layers 0-4:
-// mp0, mg1..mg4; keys in 1e-5 degrees). Resumable: rc_router_run() returns 0
-// (found), 1 (no route) or 2 (needs data: rc_router_need() gives (layer, -1,
-// tile id) tiles; add them and run again). Its map cells are looked up in the
-// rc_rtiles set with rc_router_set_rtiles() (below).
+// rns510_route.Router's A* over the map tiles (layers 0-4: mp0, mg1..mg4;
+// keys in 1e-5 degrees). Its map cells and tiles come from the rc_rtiles set
+// with rc_router_set_rtiles() (below), tiles read from the map files when
+// first reached. rc_router_run() returns 0 (found), 1 (no route) or 3 (a
+// tile could not be read).
 typedef struct rc_router rc_router;
 RC_API rc_router* rc_router_new(void);
 RC_API void rc_router_free(rc_router* r);
@@ -190,7 +182,6 @@ RC_API void rc_router_add_start(rc_router* r, int64_t x, int64_t y, double cost,
                                 int32_t edge, int32_t fwd);
 RC_API void rc_router_add_goal(rc_router* r, int64_t x, int64_t y, double cost, int32_t fwd);
 RC_API int32_t rc_router_run(rc_router* r);
-RC_API int64_t rc_router_need(const rc_router* r, int64_t* out, int64_t cap);
 // The path: (layer, tile id, edge, fwd) per step, start to end; end junction
 // and the number of expanded junctions.
 RC_API int64_t rc_router_path(const rc_router* r, int64_t* out, int64_t cap, int64_t* end_xy, int64_t* expanded);
@@ -213,16 +204,21 @@ RC_API void rc_rtiles_set_blocked(rc_rtiles* rt, const double* lonlat, int64_t n
 // The sorted tile ids of map cell (cx, cy) (Router.tiles_at): call with out
 // NULL to look them up and get the count, then again to copy them.
 RC_API int64_t rc_rtiles_cell(rc_rtiles* rt, int32_t layer, int64_t cx, int64_t cy, int64_t* out, int64_t cap);
-// The search's map cells come from `rt` (kept alive by the caller).
+// The search's map cells and tiles come from `rt` (kept alive by the caller).
 RC_API void rc_router_set_rtiles(rc_router* r, rc_rtiles* rt);
-// After rc_router_run() returned 2: how many tiles the search asked for
-// (distinct, not added yet); rc_rtiles_pending() copies them as (layer, tile
-// id) pairs, for rc_router_add_parcel().
-RC_API int64_t rc_rtiles_fill(rc_rtiles* rt, rc_router* r);
-RC_API void rc_rtiles_pending(const rc_rtiles* rt, int64_t* out);
-// Adds the tile from its decompressed parcel bytes; returns the graph status.
-RC_API int32_t rc_router_add_parcel(rc_router* r, const rc_rtiles* rt, int32_t layer, int64_t tile_id,
-                                    const uint8_t* blob, int64_t blen);
+// Where `layer`'s tiles are: the file (UTF-8 path), the layer's start in it
+// (base: an ISO image's file offset, else 0) and the layer directory per
+// tile id (offset from base, decompressed and compressed length).
+RC_API void rc_rtiles_set_source(rc_rtiles* rt, int32_t layer, const char* path_utf8, int64_t base, int64_t n,
+                                 const int64_t* off, const int64_t* declen, const int64_t* complen);
+// Tile `tile_id` of `layer` decompressed (zlib) into a new buffer *out
+// (free with rc_rtiles_free_parcel()); returns its length, -1 if unreadable.
+RC_API int64_t rc_rtiles_parcel(rc_rtiles* rt, int32_t layer, int64_t tile_id, uint8_t** out);
+RC_API void rc_rtiles_free_parcel(uint8_t* p);
+// Reads, decodes and adds the tile to `r` (if not there yet); returns the
+// graph status, -1 if unreadable. ahead: also read the tiles around it on
+// worker threads, for the search to find ready (a long leg search).
+RC_API int32_t rc_rtiles_load(rc_rtiles* rt, rc_router* r, int32_t layer, int64_t tile_id, int32_t ahead);
 // The same graph for Python (TileGraph): ints 0 ax, 1 ay, 2 bx, 3 by, 4 l2r,
 // 5 r2l, 6 klass, 7 toll, 8 speed_lr, 9 speed_rl, 10 ban_from, 11 ban_to.
 RC_API rc_rgraph* rc_rgraph_decode(const rc_rtiles* rt, int32_t layer, const uint8_t* blob, int64_t blen);
@@ -275,6 +271,34 @@ RC_API int64_t rc_box_query(const double* lon_min, const double* lon_max, const 
                             const double* lat_max, const double* area, int64_t n, double q_lon_min, double q_lon_max,
                             double q_lat_min, double q_lat_max, double min_area, int32_t use_max, double max_area,
                             int64_t* out);
+
+// --- loads after the disc opens (rns510loads.cpp) --------------------------------
+// POI.DB3 Coordinate values (64-bit Morton codes: even bits longitude, odd
+// bits latitude, each over 360 degrees) as degrees.
+RC_API void rc_morton_decode(const int64_t* coords, int64_t n, double* lon, double* lat);
+// eeuz.prd's house-number ranges in one pass over the FLAT_COMPRESSED file
+// (inflated on threads while the records are walked): 3 columns, road id /
+// min / max, one row per road id with a range (its first entry), sorted by
+// road id. NULL when a block fails to inflate.
+RC_API rc_ints* rc_prd_ranges(const uint8_t* comp, const uint32_t* offsets, int64_t n_blocks, int64_t block_size,
+                              int64_t total_size, int64_t header, int32_t threads);
+// The distinct non-empty name fields of n fixed records (cut at the first NUL,
+// Latin-1) as UTF-8, in byte order -- de-duplicated on the raw bytes in one
+// pass, so only the distinct names are converted.
+RC_API rc_blob* rc_rd_distinct_names(const uint8_t* body, int64_t n, int64_t rec_size, int64_t off, int64_t size);
+
+// --- drawing tiles (rns510tiles_draw.cpp) ---------------------------------------
+// One decompressed tile -> map_compressed_reader.build_tile_arrays_from_parcel()'s
+// arrays. status 0 decoded; 1 the reference would raise (tile unresolved); 2
+// the segment decoder refused the parcel. rc_dtile_pack: 23 int64 arrays
+// back to back (sizes into `sizes`, data into `out`, either may be NULL; returns
+// the total); rc_dtile_xy: the kept points, lon, lat pairs in degrees.
+typedef struct rc_dtile rc_dtile;
+RC_API rc_dtile* rc_dtile_decode(const uint8_t* blob, int64_t blen);
+RC_API int32_t rc_dtile_status(const rc_dtile* t);
+RC_API int64_t rc_dtile_pack(const rc_dtile* t, int64_t* sizes, int64_t* out);
+RC_API const double* rc_dtile_xy(const rc_dtile* t, int64_t* n);
+RC_API void rc_dtile_free(rc_dtile* t);
 
 #ifdef __cplusplus
 }

@@ -416,12 +416,18 @@ class HmiFirmware:
         return names, sizes
 
     def fonts(self):
-        """{"arial", "VWThesisSans", "VWThesisSansLight", "VWThesisSansSemibold"}: TTF bytes."""
+        """{"arial", "VWThesisSans", "VWThesisSansLight", "VWThesisSansSemibold"}: TTF bytes
+        (found once per firmware image; every skin shares them)."""
+        if getattr(self, "_fonts", None) is not None:
+            return self._fonts
         out = {}
         d = self.data
         for m in re.finditer(rb"\x00\x01\x00\x00\x00[\x08-\x20]", d):
             p = m.start()
             nt = d[p + 5]
+            table_dir = d[p + 12:p + 12 + 16 * nt]
+            if b"glyf" not in table_dir or b"name" not in table_dir:
+                continue        # quick: neither tag anywhere in the table directory
             tags = [d[p + 12 + 16 * k:p + 16 + 16 * k] for k in range(nt)]
             if b"glyf" not in tags or b"name" not in tags:
                 continue
@@ -442,6 +448,7 @@ class HmiFirmware:
             else:
                 continue
             out.setdefault(key, blob)
+        self._fonts = out
         return out
 
     def image_sets(self, skin="HighLine/Day"):
@@ -1124,6 +1131,19 @@ class HmiSkin:
                         put(screen, part, (X, Y))
                     else:
                         put(screen, im, (X, Y))
+            if cls == "WProgressBar":
+                # BackgroundGraphic over the bar, IncrementBitmap filled from
+                # the left up to BitmapPositionMaxWidth x the value (texts:
+                # {bar name: 0.0 .. 1.0}), centred in the bar like the track.
+                bg_im = self.fitted(node.get("BackgroundGraphic"), w, h)
+                if bg_im is not None:
+                    put(screen, bg_im, (X, Y))
+                v = texts.get(node.get("name"))
+                maxw = node.get("BitmapPositionMaxWidth") or w
+                fill = int(round(maxw * min(1.0, max(0.0, float(v))))) if isinstance(v, (int, float)) else 0
+                inc = self.fitted(node.get("IncrementBitmap"), fill, h) if fill > 0 else None
+                if inc is not None:
+                    put(screen, inc, (X + (w - maxw) // 2, Y))
             if cls in ("WLabel",) or cls.startswith("VWGUITextfield") or "LabelIdx" in node:
                 bg = self.color(node.get("Background"))
                 if bg and bg[3]:

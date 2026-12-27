@@ -3,15 +3,33 @@
 // lengths, directions, class, toll, speeds, simple turn bans, "runs along a
 // block" flags), and the map cells -> tile ids lookup over the layers' k-d
 // tree boxes. The route search (rns510route.cpp) looks its cells up here
-// and asks for the tiles it does not have; rc_rtiles_fill() lists them,
-// Python hands their bytes to rc_router_add_parcel(). See rns510core.h.
+// and reads the tiles it reaches from the map files (rc_rtiles_load). See
+// rns510core.h.
 #include "rns510core.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include "zlib.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#undef near
+#undef far
+#endif
 
 namespace {
 
@@ -44,6 +62,7 @@ struct Boxes {
     double gx0 = 0, gy0 = 0;
     int64_t nx = 0, ny = 0;
     std::vector<int32_t> off, rows;
+    std::unordered_map<int64_t, int32_t> row_of;   // tile id -> row (prefetching)
 };
 
 struct Graph {
@@ -56,13 +75,56 @@ struct Graph {
 
 }  // namespace
 
+namespace {
+
+// Where a layer's tiles are: its file (a layer file, or the ISO with the
+// layer's start in it) and the directory (offset, decompressed and
+// compressed length per tile id, offsets from the layer's start).
+struct Source {
+    std::string path;
+    int64_t base = 0;
+    std::vector<int64_t> off, declen, complen;
+    FILE* f = nullptr;
+    std::mutex mu;
+    ~Source() { if (f) std::fclose(f); }
+};
+
+// Tiles read and decoded ahead on worker threads: when the search loads a
+// tile, the tiles next to it are queued; when it reaches one of them, the
+// graph is ready. Graphs depend only on the tile and the rc_rtiles state,
+// so a prefetched graph is the one the search would decode itself.
+struct Prefetch {
+    std::mutex mu;
+    std::condition_variable cv_job, cv_done;
+    std::deque<uint64_t> queue;                  // tile keys (layer << 40 | tile id), oldest first
+    std::unordered_map<uint64_t, int> state;     // 1 queued, 2 being decoded
+    std::unordered_map<uint64_t, Graph> done;    // decoded, not taken yet
+    std::vector<std::thread> workers;
+    int running = 0;
+    uint64_t gen = 0;                            // bumped when the rc_rtiles state changes
+    bool stop = false;
+    ~Prefetch() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            stop = true;
+        }
+        cv_job.notify_all();
+        for (auto& t : workers) t.join();
+    }
+};
+
+constexpr size_t kPrefetchMax = 256;   // decoded + queued tiles kept ahead at most
+
+}  // namespace
+
 struct rc_rtiles {
     std::vector<uint8_t> si_l2r, si_r2l, si_toll;
     std::vector<int32_t> si_klass;
     std::vector<double> blocked;   // lon, lat pairs (degrees)
     Boxes boxes[kLayers];
-    std::vector<int64_t> pending;  // (layer, tile id) pairs from the last rc_rtiles_fill()
+    Source sources[kLayers];
     std::vector<int64_t> found;    // the last rc_rtiles_cell() result
+    Prefetch pre;                  // last: its workers stop before the rest goes
 };
 
 struct rc_rgraph {
@@ -307,6 +369,172 @@ void cell_ids(rc_rtiles* rt, int layer, int64_t cx, int64_t cy, std::vector<int6
     out.erase(std::unique(out.begin(), out.end()), out.end());
 }
 
+FILE* open_utf8(const std::string& path) {
+#ifdef _WIN32
+    int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::wstring w(static_cast<size_t>(n > 0 ? n : 1), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &w[0], n);
+    FILE* f = nullptr;
+    return _wfopen_s(&f, w.c_str(), L"rb") == 0 ? f : nullptr;
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
+
+// Tile `tid` of `layer` decompressed into `out` (Router._parcel); false if
+// it cannot be read.
+bool read_parcel(rc_rtiles* rt, int layer, int64_t tid, std::vector<uint8_t>& out) {
+    if (layer < 0 || layer >= kLayers) return false;
+    Source& s = rt->sources[layer];
+    if (tid < 0 || tid >= static_cast<int64_t>(s.off.size())) return false;
+    std::vector<uint8_t> comp(static_cast<size_t>(s.complen[tid]));
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        if (!s.f) s.f = open_utf8(s.path);
+        if (!s.f) return false;
+#ifdef _WIN32
+        if (_fseeki64(s.f, s.base + s.off[tid], SEEK_SET) != 0) return false;
+#else
+        if (fseeko(s.f, s.base + s.off[tid], SEEK_SET) != 0) return false;
+#endif
+        if (std::fread(comp.data(), 1, comp.size(), s.f) != comp.size()) return false;
+    }
+    // as zlib.decompress(): the whole zlib stream, however long it turns out
+    z_stream z{};
+    if (inflateInit(&z) != Z_OK) return false;
+    out.resize(static_cast<size_t>(std::max<int64_t>(s.declen[tid], 64)));
+    z.next_in = comp.data();
+    z.avail_in = static_cast<uInt>(comp.size());
+    size_t got = 0;
+    int st;
+    for (;;) {
+        z.next_out = out.data() + got;
+        z.avail_out = static_cast<uInt>(out.size() - got);
+        st = inflate(&z, Z_FINISH);
+        got = out.size() - z.avail_out;
+        if (st == Z_STREAM_END) break;
+        if (st != Z_BUF_ERROR && st != Z_OK) break;
+        if (z.avail_out) {   // no progress possible: the input ended early
+            st = Z_DATA_ERROR;
+            break;
+        }
+        out.resize(out.size() * 2);
+    }
+    inflateEnd(&z);
+    if (st != Z_STREAM_END) return false;
+    out.resize(got);
+    return true;
+}
+
+// Adds a decoded tile to router `r` as tile `tid` of `layer`.
+int32_t add_graph(rc_router* r, int32_t layer, int64_t tid, const Graph& g) {
+    std::vector<uint8_t> l2r(g.l2r.begin(), g.l2r.end()), r2l(g.r2l.begin(), g.r2l.end()),
+        toll(g.toll.begin(), g.toll.end());
+    std::vector<int32_t> klass(g.klass.begin(), g.klass.end());
+    rc_router_add_tile(r, layer, tid, g.m, g.ax.data(), g.ay.data(), g.bx.data(), g.by.data(), g.length.data(),
+                       l2r.data(), r2l.data(), klass.data(), toll.data(), g.speed_lr.data(), g.speed_rl.data(),
+                       g.along.data(), static_cast<int64_t>(g.ban_from.size()), g.ban_from.data(), g.ban_to.data());
+    return g.status;
+}
+
+// Reads and decodes tile `tid` of `layer`; false if it cannot be read.
+bool read_graph(rc_rtiles* rt, int layer, int64_t tid, Graph& g) {
+    std::vector<uint8_t> buf;
+    if (!read_parcel(rt, layer, tid, buf)) return false;
+    decode_graph(rt, layer, buf.data(), static_cast<int64_t>(buf.size()), g);
+    return true;
+}
+
+inline uint64_t tkey(int layer, int64_t tid) { return (static_cast<uint64_t>(layer) << 40) | static_cast<uint64_t>(tid); }
+
+void prefetch_worker(rc_rtiles* rt) {
+    Prefetch& p = rt->pre;
+    std::unique_lock<std::mutex> lock(p.mu);
+    for (;;) {
+        p.cv_job.wait(lock, [&] { return p.stop || !p.queue.empty(); });
+        if (p.stop) return;
+        uint64_t key = p.queue.front();
+        p.queue.pop_front();
+        p.state[key] = 2;
+        p.running += 1;
+        const uint64_t gen = p.gen;
+        lock.unlock();
+        Graph g;
+        bool ok = read_graph(rt, static_cast<int>(key >> 40), static_cast<int64_t>(key & ((1ULL << 40) - 1)), g);
+        lock.lock();
+        p.running -= 1;
+        p.state.erase(key);
+        if (ok && gen == p.gen) p.done.emplace(key, std::move(g));
+        p.cv_done.notify_all();
+    }
+}
+
+// Drops everything read ahead and waits for the workers to be idle, so the
+// rc_rtiles state the graphs depend on can change.
+void prefetch_reset(rc_rtiles* rt) {
+    Prefetch& p = rt->pre;
+    std::unique_lock<std::mutex> lock(p.mu);
+    p.gen += 1;
+    for (uint64_t k : p.queue) p.state.erase(k);
+    p.queue.clear();
+    p.done.clear();
+    p.cv_done.wait(lock, [&] { return p.running == 0; });
+}
+
+// Queues the tiles of `layer` next to tile `tid` (boxes meeting its box)
+// that router `r` does not have yet.
+void prefetch_around(rc_rtiles* rt, const rc_router* r, int layer, int64_t tid) {
+    Boxes& bx = rt->boxes[layer];
+    if (bx.ids.empty()) return;
+    if (!bx.indexed) index_boxes(bx);
+    if (!bx.nx) return;
+    if (bx.row_of.empty()) {
+        for (size_t k = 0; k < bx.ids.size(); ++k) bx.row_of.emplace(bx.ids[k], static_cast<int32_t>(k));
+    }
+    auto ri = bx.row_of.find(tid);
+    if (ri == bx.row_of.end()) return;
+    const int32_t row = ri->second;
+    const double lo_x = bx.x0[row] - kCellPad, hi_x = bx.x1[row] + kCellPad;
+    const double lo_y = bx.y0[row] - kCellPad, hi_y = bx.y1[row] + kCellPad;
+    auto grid = [&](double v, double g0, int64_t n) {
+        return std::clamp<int64_t>(static_cast<int64_t>((v - g0) / kGrid), 0, n - 1);
+    };
+    const int64_t ax = grid(lo_x, bx.gx0, bx.nx), az = grid(hi_x, bx.gx0, bx.nx);
+    const int64_t ay = grid(lo_y, bx.gy0, bx.ny), aw = grid(hi_y, bx.gy0, bx.ny);
+    std::vector<int64_t> near_ids;
+    for (int64_t gy = ay; gy <= aw; ++gy)
+        for (int64_t gx = ax; gx <= az; ++gx) {
+            const int64_t c = gy * bx.nx + gx;
+            for (int32_t k = bx.off[c]; k < bx.off[c + 1]; ++k) {
+                const int32_t q = bx.rows[k];
+                if (bx.x1[q] >= lo_x && bx.x0[q] <= hi_x && bx.y1[q] >= lo_y && bx.y0[q] <= hi_y)
+                    near_ids.push_back(bx.ids[q]);
+            }
+        }
+    std::sort(near_ids.begin(), near_ids.end());
+    near_ids.erase(std::unique(near_ids.begin(), near_ids.end()), near_ids.end());
+    Prefetch& p = rt->pre;
+    bool queued = false;
+    {
+        std::lock_guard<std::mutex> lock(p.mu);
+        for (int64_t n : near_ids) {
+            if (p.done.size() + p.queue.size() >= kPrefetchMax) break;
+            if (rc_router_has_tile(r, layer, n)) continue;
+            uint64_t key = tkey(layer, n);
+            if (p.state.count(key) || p.done.count(key)) continue;
+            p.state[key] = 1;
+            p.queue.push_back(key);
+            queued = true;
+        }
+        if (queued && p.workers.empty()) {
+            unsigned hw = std::thread::hardware_concurrency();
+            unsigned n = std::max(1u, std::min(3u, hw > 1 ? hw - 1 : 1u));
+            for (unsigned k = 0; k < n; ++k) p.workers.emplace_back(prefetch_worker, rt);
+        }
+    }
+    if (queued) p.cv_job.notify_all();
+}
+
 }  // namespace
 
 extern "C" {
@@ -336,6 +564,7 @@ void rc_rtiles_set_boxes(rc_rtiles* rt, int32_t layer, int64_t n, const int64_t*
 }
 
 void rc_rtiles_set_blocked(rc_rtiles* rt, const double* lonlat, int64_t n) {
+    prefetch_reset(rt);   // the graphs' "runs along a block" flags change
     rt->blocked.assign(lonlat, lonlat + 2 * n);
 }
 
@@ -346,39 +575,64 @@ int64_t rc_rtiles_cell(rc_rtiles* rt, int32_t layer, int64_t cx, int64_t cy, int
     return n;
 }
 
-int64_t rc_rtiles_fill(rc_rtiles* rt, rc_router* r) {
-    int64_t n = rc_router_need(r, nullptr, 0);
-    std::vector<int64_t> need(static_cast<size_t>(n));
-    if (n) rc_router_need(r, need.data(), n);
-    rt->pending.clear();
-    std::unordered_set<uint64_t> listed;
-    for (int64_t k = 0; k + 2 < n; k += 3) {   // (layer, -1, tile id)
-        int64_t layer = need[k], tid = need[k + 2];
-        if (rc_router_has_tile(r, static_cast<int32_t>(layer), tid)) continue;
-        if (!listed.insert((static_cast<uint64_t>(layer) << 40) | static_cast<uint64_t>(tid)).second) continue;
-        rt->pending.push_back(layer);
-        rt->pending.push_back(tid);
-    }
-    return static_cast<int64_t>(rt->pending.size() / 2);
+void rc_rtiles_set_source(rc_rtiles* rt, int32_t layer, const char* path_utf8, int64_t base, int64_t n,
+                          const int64_t* off, const int64_t* declen, const int64_t* complen) {
+    if (layer < 0 || layer >= kLayers) return;
+    prefetch_reset(rt);   // tiles read ahead from the old source
+    Source& s = rt->sources[layer];
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.f) std::fclose(s.f);
+    s.f = nullptr;
+    s.path = path_utf8 ? path_utf8 : "";
+    s.base = base;
+    s.off.assign(off, off + n);
+    s.declen.assign(declen, declen + n);
+    s.complen.assign(complen, complen + n);
 }
 
-void rc_rtiles_pending(const rc_rtiles* rt, int64_t* out) {
-    std::copy(rt->pending.begin(), rt->pending.end(), out);
+int64_t rc_rtiles_parcel(rc_rtiles* rt, int32_t layer, int64_t tile_id, uint8_t** out) {
+    std::vector<uint8_t> buf;
+    *out = nullptr;
+    if (!read_parcel(rt, layer, tile_id, buf)) return -1;
+    *out = static_cast<uint8_t*>(std::malloc(buf.size() ? buf.size() : 1));
+    if (!buf.empty()) std::memcpy(*out, buf.data(), buf.size());
+    return static_cast<int64_t>(buf.size());
 }
 
-int32_t rc_router_add_parcel(rc_router* r, const rc_rtiles* rt, int32_t layer, int64_t tile_id, const uint8_t* blob,
-                             int64_t blen) {
+void rc_rtiles_free_parcel(uint8_t* p) { std::free(p); }
+
+int32_t rc_rtiles_load(rc_rtiles* rt, rc_router* r, int32_t layer, int64_t tile_id, int32_t ahead) {
     if (rc_router_has_tile(r, layer, tile_id)) return 0;
     Graph g;
-    decode_graph(rt, layer, blob, blen, g);
-    std::vector<uint8_t> l2r(g.l2r.begin(), g.l2r.end()), r2l(g.r2l.begin(), g.r2l.end()),
-        toll(g.toll.begin(), g.toll.end());
-    std::vector<int32_t> klass(g.klass.begin(), g.klass.end());
-    rc_router_add_tile(r, layer, tile_id, g.m, g.ax.data(), g.ay.data(), g.bx.data(), g.by.data(), g.length.data(),
-                       l2r.data(), r2l.data(), klass.data(), toll.data(), g.speed_lr.data(), g.speed_rl.data(),
-                       g.along.data(), static_cast<int64_t>(g.ban_from.size()), g.ban_from.data(), g.ban_to.data());
-    return g.status;
+    bool have = false;
+    {
+        Prefetch& p = rt->pre;
+        const uint64_t key = tkey(layer, tile_id);
+        std::unique_lock<std::mutex> lock(p.mu);
+        for (;;) {
+            auto d = p.done.find(key);
+            if (d != p.done.end()) {   // read ahead
+                g = std::move(d->second);
+                p.done.erase(d);
+                have = true;
+                break;
+            }
+            auto s = p.state.find(key);
+            if (s == p.state.end()) break;
+            if (s->second == 1) {      // queued: read it here instead
+                p.queue.erase(std::find(p.queue.begin(), p.queue.end(), key));
+                p.state.erase(s);
+                break;
+            }
+            p.cv_done.wait(lock);      // being read: wait for it
+        }
+    }
+    if (!have && !read_graph(rt, layer, tile_id, g)) return -1;
+    int32_t st = add_graph(r, layer, tile_id, g);
+    if (ahead) prefetch_around(rt, r, layer, tile_id);
+    return st;
 }
+
 
 rc_rgraph* rc_rgraph_decode(const rc_rtiles* rt, int32_t layer, const uint8_t* blob, int64_t blen) {
     auto* out = new rc_rgraph();

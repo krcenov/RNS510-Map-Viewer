@@ -252,10 +252,11 @@ class RdCache:
 
     def distinct_names_blob(self):
         """distinct_names() as a native_core.Blob (no Python strings), cut at
-        each record's first NUL so trailing garbage never matters; built in
-        the native core (C++)."""
-        return native_core.distinct(native_core.fixed_names(
-            self.body, self.record_count, RD_RECORD_SIZE, RD_NAME_OFFSET, RD_NAME_SIZE, 0))
+        each record's first NUL so trailing garbage never matters; one pass
+        in the native core over the mapped records, de-duplicating the raw
+        name bytes before any conversion."""
+        return native_core.rd_distinct_names(self.body, self.record_count, RD_RECORD_SIZE, RD_NAME_OFFSET,
+                                             RD_NAME_SIZE)
 
     def index_for_bbox(self, lon_min, lon_max, lat_min, lat_max, cell_deg=0.001):
         """Same contract/return type as build_rd_index(), over the

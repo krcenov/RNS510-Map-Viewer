@@ -163,6 +163,7 @@ import zlib
 
 import numpy as np
 
+import native_core
 import parcel_reader as _pr
 import parcel_fast as _pf
 
@@ -6088,41 +6089,6 @@ def build_tile_features_from_parcel(blob, name_lookup=None):
     return features, node_degree, node_coord
 
 
-def _adas_speed_limits(blob, seg_ids):
-    """ADAS speed limits for the given segment indices, as
-    (limits, conditions):
-
-    `limits` (3, len(seg_ids)) uint8 km/h from the parcel's `adas` section
-    (parcel_reader.decode_adas()): row 0 both directions, row 1 left->right
-    node, row 2 right->left node; 0 = no limit given.
-
-    `conditions` {position in seg_ids: [conditional limit, ...]} from
-    parcel_reader.decode_adas_conditions() (adas_speed + adas_oot),
-    decoded lazily (_LazySegmentMap).
-
-    All zero / empty if the tile has no ADAS data or it does not decode
-    (conditions alone are dropped if only they fail to decode)."""
-    out = np.zeros((3, len(seg_ids)), dtype=np.uint8)
-    try:
-        recs = _pr.decode_adas(blob)
-    except (ValueError, IndexError):
-        return out, {}
-    if not recs or not len(seg_ids):
-        return out, {}
-    n = int(seg_ids.max()) + 1
-    full = np.zeros((3, n), dtype=np.uint8)
-    for r in recs:
-        s = r["seg"]
-        if s < n:
-            full[0, s] = r["speed"] or 0
-            full[1, s] = r["speed_lr"] or 0
-            full[2, s] = r["speed_rl"] or 0
-    conditions = {}
-    if any(r["no_of_speed_limits"] for r in recs):
-        conditions = _LazySegmentMap(lambda: _pr.decode_adas_conditions(blob), seg_ids)
-    return full[:, seg_ids], conditions
-
-
 def _signposts_by_seg(section, cnt):
     out = {}
     for r in _pr.decode_signposts_section(section, cnt):
@@ -6218,51 +6184,6 @@ def _signposts(blob, seg_ids):
     return _LazySegmentMap(lambda: _signposts_by_seg(section, cnt), seg_ids)
 
 
-def _kept_turn_bans(bans, kept_seg_ids):
-    """Banned turns (parcel_fast._turn_bans() / parcel_reader.banned_turns()
-    form) re-indexed to kept segment positions, as arrays:
-    "ban_from"/"ban_to" (kept index), "ban_side" (0 left, 1 right: end of
-    the 'to' segment for a simple ban, of the 'from' segment for a multi
-    one, i.e. the junction), "ban_multi" (0/1) and "ban_paths" (kept-index
-    segment paths of the multi entries, in order). Entries touching a
-    dropped segment are dropped."""
-    multi = np.asarray(bans["multi"], dtype=np.int64)
-    n = len(kept_seg_ids)
-    if n and int(kept_seg_ids[-1]) == n - 1 and bool((np.diff(kept_seg_ids) == 1).all()):
-        # Every segment kept (the normal case): indices are unchanged.
-        f = np.asarray(bans["from"], dtype=np.int64)
-        t = np.asarray(bans["to"], dtype=np.int64)
-        ok = (f >= 0) & (f < n) & (t >= 0) & (t < n)
-        paths = [list(p) for p in bans["paths"]]
-        if ok.all() and all(min(p) >= 0 and max(p) < n for p in paths):
-            return {"ban_from": f, "ban_to": t, "ban_side": np.asarray(bans["side"], dtype=np.int64),
-                    "ban_multi": multi, "ban_paths": paths}
-        # otherwise: the general remap below drops the out-of-range entries
-    pos = np.full(int(kept_seg_ids.max()) + 1 if len(kept_seg_ids) else 0, -1, dtype=np.int64)
-    pos[kept_seg_ids] = np.arange(len(kept_seg_ids))
-
-    def remap(a):
-        a = np.asarray(a, dtype=np.int64)
-        ok = (a >= 0) & (a < len(pos))
-        out = np.full(len(a), -1, dtype=np.int64)
-        out[ok] = pos[a[ok]]
-        return out
-
-    f, t = remap(bans["from"]), remap(bans["to"])
-    paths = []
-    keep_path = np.ones(len(f), dtype=bool)
-    mi = np.flatnonzero(multi)
-    for k, path in zip(mi.tolist(), bans["paths"]):
-        p = remap(path)
-        if (p < 0).any():
-            keep_path[k] = False
-        else:
-            paths.append(p.tolist())
-    ok = (f >= 0) & (t >= 0) & keep_path
-    return {"ban_from": f[ok], "ban_to": t[ok], "ban_side": np.asarray(bans["side"], dtype=np.int64)[ok],
-            "ban_multi": multi[ok], "ban_paths": paths}
-
-
 class _LazySegmentMap(collections.abc.Mapping):
     """{position in seg_ids: [record, ...]}, built on first access by
     calling `decode()` -> {segment index: [record, ...]} (only a picked
@@ -6304,137 +6225,106 @@ class _LazySegmentMap(collections.abc.Mapping):
         return len(self._load())
 
 
+class _NodeMap(collections.abc.Mapping):
+    """{node id: value} of a tile's segment end nodes, in first-seen order
+    (left then right end of each segment in turn): `ids` (int64) and `vals`
+    (one row per node) as the native decoder gives them; the dict is built
+    on first item access. node_degree: vals = counts (int); node_coord:
+    vals = (lon, lat) rows (tuples)."""
+
+    __slots__ = ("ids", "vals", "_map")
+
+    def __init__(self, ids, vals):
+        self.ids, self.vals, self._map = ids, vals, None
+
+    def _load(self):
+        if self._map is None:
+            v = self.vals.tolist()
+            self._map = dict(zip(self.ids.tolist(), map(tuple, v) if self.vals.ndim == 2 else v))
+        return self._map
+
+    def __getitem__(self, key):
+        return self._load()[key]
+
+    def get(self, key, default=None):
+        return self._load().get(key, default)
+
+    def __contains__(self, key):
+        return key in self._load()
+
+    def __iter__(self):
+        return iter(self._load())
+
+    def __len__(self):
+        return len(self.ids)
+
+
 def build_tile_arrays_from_parcel(blob):
-    """Array form of build_tile_features_from_parcel(): the same segments
-    (those with >= 2 points, in the same order) as one dict of numpy
-    arrays instead of one dict per segment.
+    """One decompressed tile's road segments with >= 2 points, as one dict
+    of numpy arrays (decoded in the native core, rns510tiles_draw.cpp).
 
     Returns (arrays, node_degree, node_coord), where `arrays` holds
     "xy" (N, 2) float64 lon/lat degrees of every kept segment's points,
     concatenated; "starts" (m + 1) int64 offsets into "xy"; and per kept
-    segment int64 "left", "right", "seginfo" and "road_id" (-1 = no
-    address-list entry), uint8 km/h "speed"/"speed_lr"/"speed_rl"
-    (0 = none) and "speed_conditions" {kept segment index: [conditional
-    limit, ...]} (see _adas_speed_limits()), the banned turns
-    ("ban_*", _kept_turn_bans()) and "signposts" {kept segment index:
-    [signpost, ...]} (_signposts(), lazy) and "traffic_signs" likewise
-    (_traffic_signs(), lazy), "lanes" (_lanes(), lazy) and "z_levels"
-    (parcel_reader.decode_z_levels(): node z-levels, positions and exc
-    positions). node_degree/node_coord are the same dicts
-    build_tile_features_from_parcel() returns, in the same key order.
-    Names are not resolved here (the caller maps "road_id" itself)."""
-    fast = _pf.decode_arrays(blob)
-    if fast is not None:
-        seginfo, left, right, starts, lon, lat, seg_to_road_id, bans = fast
-        n_seg = len(seginfo)
-        seg_ids = np.arange(n_seg, dtype=np.int64)
-        road_id = np.full(n_seg, -1, dtype=np.int64)
-        if seg_to_road_id:
-            segs = np.fromiter(seg_to_road_id.keys(), dtype=np.int64, count=len(seg_to_road_id))
-            rids = np.fromiter(seg_to_road_id.values(), dtype=np.int64, count=len(seg_to_road_id))
-            ok = (segs >= 0) & (segs < n_seg)
-            road_id[segs[ok]] = rids[ok]
-    else:
-        parsed = _pr.parse_parcel(blob)
-        polylines = _pr.build_polylines(parsed)
-        try:
-            ref = _pr.banned_turns(parsed, blob)
-        except (ValueError, IndexError):  # turn_res unreadable: simple bans only
-            ref = _pr.banned_turns(parsed)
-        bans = {
-            "from": np.array([b["segs"][0] for b in ref], dtype=np.int64),
-            "to": np.array([b["segs"][1] for b in ref], dtype=np.int64),
-            "side": np.array([b["side"] for b in ref], dtype=np.int64),
-            "multi": np.array([b["kind"] == "multi" for b in ref], dtype=np.int64),
-            "paths": [b["segs"] for b in ref if b["kind"] == "multi"],
-            "marker": np.array([s["marker"] for s in parsed["segments"]], dtype=np.int64),
-        }
-        seg_to_road_id = {}
-        for key in ("abs", "short", "long"):
-            for rec in parsed["addresses"][key]:
-                seg_to_road_id[rec["seg"]] = rec["road_id"]
-        n_seg = len(polylines)
-        seg_ids = np.array([p["seg"] for p in polylines], dtype=np.int64)
-        road_id = np.array([seg_to_road_id.get(p["seg"], -1) for p in polylines], dtype=np.int64)
-        lens = np.array([len(p["points_deg"]) for p in polylines], dtype=np.int64)
-        starts = np.zeros(n_seg + 1, dtype=np.int64)
-        np.cumsum(lens, out=starts[1:])
-        flat = np.array([c for p in polylines for pt in p["points_deg"] for c in pt],
-                        dtype=np.float64).reshape(-1, 2)
-        lon, lat = flat[:, 0], flat[:, 1]
-        seginfo = np.array([p["seginfo_index"] for p in polylines], dtype=np.int64)
-        left = np.array([p["left_node"] for p in polylines], dtype=np.int64)
-        right = np.array([p["right_node"] for p in polylines], dtype=np.int64)
-
-    # Keep segments with >= 2 points (build_tile_features_from_parcel()'s
-    # own filter), then pack their points.
-    lens = np.diff(starts)
-    keep = np.flatnonzero(lens >= 2)
-    if len(keep) == n_seg:
-        xy = np.empty((int(starts[-1]), 2), dtype=np.float64)
-        xy[:, 0] = lon[:starts[-1]]
-        xy[:, 1] = lat[:starts[-1]]
-        new_starts = starts.astype(np.int64, copy=True)
-    else:
-        klens = lens[keep]
-        new_starts = np.zeros(len(keep) + 1, dtype=np.int64)
-        np.cumsum(klens, out=new_starts[1:])
-        total = int(new_starts[-1])
-        src = np.arange(total, dtype=np.int64) + np.repeat(starts[keep] - new_starts[:-1], klens)
-        xy = np.empty((total, 2), dtype=np.float64)
-        xy[:, 0] = lon[src]
-        xy[:, 1] = lat[src]
+    segment int64 "left", "right", "seginfo", "marker" (bit0 / bit1: the
+    left / right end lies in another parcel; absent for a tile without
+    segments) and "road_id" (-1 = no address-list entry), uint8 km/h
+    "speed"/"speed_lr"/"speed_rl" (ADAS, 0 = none) and "speed_conditions"
+    {kept segment index: [conditional limit, ...]}
+    (parcel_reader.decode_adas_conditions(), lazy), the banned turns
+    ("ban_from"/"ban_to" kept index, "ban_side" 0 left / 1 right: end of
+    the 'to' segment for a simple ban, of the 'from' segment for a multi
+    one, "ban_multi" 0/1, "ban_paths" the kept-index segment paths of the
+    multi entries; entries touching a dropped segment are dropped),
+    "signposts" {kept segment index: [signpost, ...]} (_signposts(), lazy)
+    and "traffic_signs" likewise (_traffic_signs(), lazy), "lanes"
+    (_lanes(), lazy), "z_levels" (parcel_reader.decode_z_levels(): node
+    z-levels, positions and exc positions) and "time_restrictions" (lazy).
+    node_degree / node_coord: {node id: segment ends touching it} and
+    {node id: (lon, lat)}, nodes in first-seen order (lazy mappings).
+    Names are not resolved here (the caller maps "road_id" itself).
+    Raises ValueError for a parcel that does not decode."""
+    status, a, xy = native_core.draw_tile(blob)
+    if status == 1:
+        raise ValueError("not a readable parcel")
+    if status:
+        raise ValueError("the segment decoder refused the parcel")
+    n_seg, has_conditions, lane_cnt = a["info"].tolist()
+    keep = a["keep"]
+    m = len(keep)
     lanes = {}
-    if len(seg_ids) and _pr.section_count(blob, "lane_offs_list"):
-        # per raw segment index (seg_ids give each polyline's raw index)
-        raw_n = int(seg_ids.max()) + 1
-        raw_left = np.zeros(raw_n, dtype=np.int64); raw_left[seg_ids] = left
-        raw_right = np.zeros(raw_n, dtype=np.int64); raw_right[seg_ids] = right
-        marker = bans.get("marker")
-        lanes = _lanes(blob, seg_ids[keep], raw_left, raw_right,
-                       marker if marker is not None and len(marker) >= raw_n else None)
-    left, right = left[keep], right[keep]
-    speed, conditions = _adas_speed_limits(blob, seg_ids[keep])
+    if n_seg and lane_cnt:
+        lanes = _lanes(blob, keep, a["raw_left"], a["raw_right"], a["raw_marker"])
+    conditions = {}
+    if has_conditions and m:
+        conditions = _LazySegmentMap(lambda: _pr.decode_adas_conditions(blob), keep)
+    po = a["path_off"].tolist()
+    path = a["path"].tolist()
     arrays = {
         "xy": xy,
-        "starts": new_starts,
-        "left": left,
-        "right": right,
-        "seginfo": seginfo[keep],
-        "road_id": road_id[keep],
-        "speed": speed[0],
-        "speed_lr": speed[1],
-        "speed_rl": speed[2],
+        "starts": a["starts"],
+        "left": a["left"],
+        "right": a["right"],
+        "seginfo": a["seginfo"],
+        "road_id": a["road_id"],
+        "speed": a["speed"].astype(np.uint8),
+        "speed_lr": a["speed_lr"].astype(np.uint8),
+        "speed_rl": a["speed_rl"].astype(np.uint8),
         "speed_conditions": conditions,
+        "ban_from": a["ban_from"],
+        "ban_to": a["ban_to"],
+        "ban_side": a["ban_side"],
+        "ban_multi": a["ban_multi"],
+        "ban_paths": [path[po[k]:po[k + 1]] for k in range(len(po) - 1)],
+        "signposts": _signposts(blob, keep),
+        "traffic_signs": _traffic_signs(blob, keep),
+        "lanes": lanes,
+        "z_levels": _pr.decode_z_levels(blob),
+        "time_restrictions": _time_restrictions(blob, keep),
     }
-    arrays.update(_kept_turn_bans(bans, seg_ids[keep]))
-    arrays["signposts"] = _signposts(blob, seg_ids[keep])
-    arrays["traffic_signs"] = _traffic_signs(blob, seg_ids[keep])
-    arrays["lanes"] = lanes
-    arrays["z_levels"] = _pr.decode_z_levels(blob)
-    arrays["time_restrictions"] = _time_restrictions(blob, seg_ids[keep])
-    mk = bans.get("marker")
-    if mk is not None and len(mk) and len(seg_ids):
-        mk = np.asarray(mk, dtype=np.int64)
-        arrays["marker"] = mk[seg_ids[keep]] if int(seg_ids.max()) < len(mk) else np.zeros(len(keep), np.int64)
-
-    # node_degree/node_coord in build_tile_features_from_parcel()'s own
-    # insertion order: left then right endpoint of each segment in turn.
-    m = len(keep)
-    if m:
-        seq = np.empty(2 * m, dtype=np.int64)
-        seq[0::2] = left
-        seq[1::2] = right
-        uniq, first, counts = np.unique(seq, return_index=True, return_counts=True)
-        order = np.argsort(first, kind="stable")
-        uniq, first, counts = uniq[order], first[order], counts[order]
-        # Endpoint point index of sequence entry k: segment k // 2's first
-        # point (even k) or last point (odd k).
-        seg_of = first // 2
-        pt = np.where(first % 2 == 0, new_starts[seg_of], new_starts[seg_of + 1] - 1)
-        ids = uniq.tolist()
-        node_degree = dict(zip(ids, counts.tolist()))
-        node_coord = dict(zip(ids, map(tuple, xy[pt].tolist())))
-    else:
-        node_degree, node_coord = {}, {}
+    if n_seg:
+        arrays["marker"] = a["marker"]
+    ids = a["node_id"]
+    node_degree = _NodeMap(ids, a["node_count"])
+    node_coord = _NodeMap(ids, xy[a["node_pt"]])
     return arrays, node_degree, node_coord

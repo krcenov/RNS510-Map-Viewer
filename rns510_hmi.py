@@ -169,6 +169,40 @@ class HmiState:
         except OSError:
             pass
 
+    # Setup System's "Factory settings" (Menu_SETUP_SYSTEM_FACTORY) parts the
+    # viewer has. System: its own Setup System / Display values; the
+    # viewer's own choices (skins, the SD folder, the own map) are never
+    # reset; Navigation: every other setting.
+    SYSTEM_SETTINGS = ("clock_offset", "time_format", "date_format", "clock_display", "brightness",
+                       "touch_feedback")
+    VIEWER_SETTINGS = ("skin_day", "skin_night", "sd_folder", "user_map")
+
+    def factory_reset(self, parts):
+        """Back to the delivery state for `parts` ("nav_memory": home, the
+        destination memories, tours, excluded sections, avoided areas;
+        "nav": the navigation / map / traffic settings; "system": the
+        system and display settings); "all" stops guidance too."""
+        parts = set(parts)
+        if "all" in parts:
+            parts |= {"nav_memory", "nav", "system"}
+            self.destination, self.stopovers, self.guidance, self.tour_name = None, [], False, None
+            self.wp_mode = False
+        if "nav_memory" in parts:
+            self.home = None
+            self.memory, self.last, self.favourites = [], [], []
+            self.tours, self.wp_tours = [], []
+            self.permanent_blocks, self.avoided_areas = [], []
+        keep = set(self.VIEWER_SETTINGS)
+        if "nav" not in parts:
+            keep |= {k for k in self.settings if k not in self.SYSTEM_SETTINGS}
+        if "system" not in parts:
+            keep |= set(self.SYSTEM_SETTINGS)
+        new = dict(self.DEFAULT_SETTINGS)
+        new.update({k: v for k, v in self.settings.items() if k in keep})
+        self.settings.clear()                 # the same dict: open screens keep reading it
+        self.settings.update(new)
+        self.save()
+
     @staticmethod
     def entry(name, lon, lat):
         return {"name": name, "lon": round(float(lon), 6), "lat": round(float(lat), 6)}
@@ -297,6 +331,40 @@ def read_gps_pictures(folder, limit=500):
         if len(out) >= limit:
             break
     return out
+
+
+# ------------------------------------------------------------- unit clock
+# Setup System "Time" / "Date" (Menu_SETUP_TIME / _DATE) set the unit's own
+# clock: kept as an offset from the computer's clock (setting
+# "clock_offset", seconds); "Time format" (Datetime_TimeFormat) is 24h or
+# 12h, "Date format" (Datetime_DateFormat) DMY or MDY.
+
+def unit_time(settings):
+    """The unit clock now (seconds since the epoch)."""
+    return time.time() + float(settings.get("clock_offset", 0) or 0)
+
+
+def unit_localtime(settings, ahead=0.0):
+    """time.struct_time of the unit clock, `ahead` seconds from now."""
+    return time.localtime(unit_time(settings) + ahead)
+
+
+def format_clock(settings, t=None, am="am", pm="pm"):
+    """The unit clock as the map bar shows it: "14:05" (24h) or "2:05 pm"
+    (12h, the firmware's am / pm texts)."""
+    t = t or unit_localtime(settings)
+    if settings.get("time_format") == "12h":
+        h = t.tm_hour % 12 or 12
+        return "%d:%02d %s" % (h, t.tm_min, pm if t.tm_hour >= 12 else am)
+    return "%02d:%02d" % (t.tm_hour, t.tm_min)
+
+
+def set_unit_clock(settings, t):
+    """Set the unit clock to struct / tuple `t` (local time fields; daylight
+    saving as the computer's zone has it on that day)."""
+    tt = list(tuple(t)[:9])
+    tt[8] = -1
+    settings["clock_offset"] = round(time.mktime(tuple(tt)) - time.time())
 
 
 def sun_times(lon, lat, now=None):

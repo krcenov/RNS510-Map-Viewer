@@ -103,19 +103,18 @@ def check_road_search():
 
 
 def check_house_numbers():
+    import numpy as np
     doc = fcr.open_flat(os.path.join(DB, "eeuz.prd"))
-
-    def walk():
-        stream = nc.PrdStream()
-        for piece in fcr.iter_decompressed(doc):
-            stream.feed(piece)
-        return stream.finish()
-    (ids, lo, hi), t_walk = timed(walk)
-    assert len(ids) == 8789272
-    assert ids[:3].tolist() == [3, 6, 7] and lo[:3].tolist() == [1, 47, 1] and hi[:3].tolist() == [9, 49, 3]
-    assert int(hi.max()) == 55308 and int(ids.sum() % 1000003) == 428970
-    log("house numbers: eeuz.prd decompressed on threads and walked piece by piece: %d ranges in %.1f s -- OK"
-        % (len(ids), t_walk))
+    offsets = np.asarray(doc.offsets, np.uint32)
+    (ids, lo, hi), t_walk = timed(lambda: nc.prd_ranges(doc.data, offsets, len(offsets) - 1, doc.block_size,
+                                                        doc.total_size))
+    # one row per road with a range (8,789,272 entries in the file)
+    assert len(ids) == 4232625 and ids.dtype == np.uint32 and bool((np.diff(ids.astype(np.int64)) > 0).all())
+    assert ids[:3].tolist() == [2, 3, 5] and lo[:3].tolist() == [1, 1, 1] and hi[:3].tolist() == [9, 9, 49]
+    assert int(hi.max()) == 55308
+    assert [int(a.astype(np.int64).sum() % 1000003) for a in (ids, lo, hi)] == [673478, 995638, 838654]
+    log("house numbers: eeuz.prd inflated on threads and walked in one native pass: %d roads with a range in "
+        "%.1f s -- OK" % (len(ids), t_walk))
 
 
 def check_tile_boxes():

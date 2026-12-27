@@ -1275,6 +1275,7 @@ def main(shared=None):
         iso.close()
     ct_doc = fcr.open_flat(ct_tmp)
     ct_body = fcr.decompress_all(ct_doc)[94:]
+    del ct_doc                      # its memory map holds the file open
     os.remove(ct_tmp)
     assert len(ct_body) == 16454990, "decompressed eeuz.ct body must match the documented reference-disc size"
     ct_entries = cr.ct_root()

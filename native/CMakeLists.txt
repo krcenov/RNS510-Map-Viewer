@@ -17,6 +17,10 @@ set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_DEFI
   "SQLITE_THREADSAFE=1;SQLITE_DEFAULT_MEMSTATUS=0;SQLITE_OMIT_LOAD_EXTENSION;SQLITE_OMIT_DEPRECATED;SQLITE_DQS=0")
 # area road naming and map drawing loops
 target_sources(rns510core PRIVATE src/rns510draw.cpp)
+# POI coordinates, house numbers and street names loaded after the disc opens
+target_sources(rns510core PRIVATE src/rns510loads.cpp)
+# drawing tiles
+target_sources(rns510core PRIVATE src/rns510tiles_draw.cpp)
 target_include_directories(rns510core PRIVATE src third_party/sqlite third_party/zlib)
 target_compile_definitions(rns510core PRIVATE RNS510CORE_BUILD)
 if(MSVC)
