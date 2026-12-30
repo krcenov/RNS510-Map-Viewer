@@ -60,11 +60,11 @@ def check_text_rules():
 def check_street_index():
     rd = rdn.RdCache(os.path.join(DB, "eeu.rd"))
     blob, t_names = timed(rd.distinct_names_blob)
-    assert len(blob) == 2674757, len(blob)
+    assert len(blob) == 2663605, len(blob)
     hw = rd.highway_names()
     assert isinstance(hw, set) and len(hw) == 42505, (type(hw), len(hw))
     idx, t_idx = timed(lambda: cty.PrefixNameIndex(blob))
-    assert len(idx._sorted) == 2674739 and idx._sorted[:2] == ["'56-OS", "'JORDAN'"], idx._sorted[:2]
+    assert len(idx._sorted) == 2663583 and idx._sorted[:2] == ["'56-OS", "'JORDAN'"], idx._sorted[:2]
     assert idx.count_matches("VITOS") == 23
     assert idx.enabled_next_chars("VITOS") == set(" ACEH")
     assert idx.enabled_next_chars("Ö") == set() and idx.count_matches("Ö") == 0

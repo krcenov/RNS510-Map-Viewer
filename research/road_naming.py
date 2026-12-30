@@ -165,7 +165,7 @@ RD_LON_OFFSET = 8
 RD_LAT_OFFSET = 12
 RD_ROADINFO_OFFSET = 7   # bit 0 = highway (wiki eeu-rd-Road-Routing-Graph.md)
 RD_NAME_OFFSET = 24
-RD_NAME_SIZE = 43
+RD_NAME_SIZE = 35
 
 METERS_PER_DEG_LAT = 111_320.0
 
@@ -280,7 +280,7 @@ class RdCache:
         one record (one per road segment/shape point sharing that name),
         so this deduplicates to distinct name strings before returning --
         NOT the raw per-record count. Implementation: reshapes the
-        already-resident raw byte body into (record_count, 43) name-column
+        already-resident raw byte body into (record_count, 35) name-column
         rows and dedupes them as RAW FIXED-WIDTH BINARY via
         `numpy.unique()` over a void-typed view (a single vectorized sort,
         not 8.8M individual Python string hashes) -- only the resulting
@@ -292,7 +292,7 @@ class RdCache:
         anything beyond exact byte equality here.
 
         **A real, measured gotcha this method must (and does) account for:
-        the 43-byte name field's bytes AFTER the NUL terminator are NOT
+        the 35-byte name field's bytes AFTER the NUL terminator are NOT
         reliably zero.** Directly checked against the reference disc: two
         real records both named "LINOSA" have byte-for-byte IDENTICAL
         6-byte strings + terminator, but different trailing garbage in the
@@ -300,7 +300,7 @@ class RdCache:
         whatever the original authoring tool last wrote there, not
         consistently zero-filled padding) -- e.g. one ends in
         `...\x00S\x16\x00\x00{\x02\x00\x00`, the other in
-        `...\x00\x27\x00\x00\x00`. A naive raw-43-byte dedup (this method's
+        `...\x00\x27\x00\x00\x00`. A naive raw-35-byte dedup (this method's
         first implementation, caught by this project's own "measure, don't
         assume" standard rather than shipped silently) is fooled by this:
         it found 8,808,597 "distinct" rows out of 8,809,081 records on the
@@ -313,13 +313,13 @@ class RdCache:
         `numpy.cumsum()` over the per-row zero-byte mask, not a Python
         loop) so two records encoding the same real string always compare
         byte-identical regardless of what garbage followed their own
-        terminator; a row with no NUL byte anywhere in its 43 bytes (the
+        terminator; a row with no NUL byte anywhere in its 35 bytes (the
         documented name-overflow-risk case, not observed on the reference
         disc but not proven impossible) is left untouched rather than
         assumed to have a safe truncation point.
 
         The work is done in the native core (`distinct_names_blob()`): the
-        earlier numpy version's `cumsum` over the 8.8M x 43 byte mask made a
+        earlier numpy version's `cumsum` over the 8.8M x 35 byte mask made a
         3 GB int64 array and took ~55 s on its own.
 
         Measured cost and the eager-vs-lazy load-timing decision this

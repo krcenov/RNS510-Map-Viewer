@@ -188,7 +188,7 @@ def rd_name_and_lonlat(rd_data, index, header_size=94, record_size=67):
     dependency for a handful of spot checks. For bulk cross-referencing,
     prefer road_naming.RdCache."""
     off = header_size + index * record_size
-    name = rd_data[off + 24:off + 24 + 43].split(b"\x00", 1)[0]
+    name = rd_data[off + 24:off + 24 + 35].split(b"\x00", 1)[0]
     lon = struct.unpack_from("<i", rd_data, off + 8)[0] / 100000.0
     lat = struct.unpack_from("<i", rd_data, off + 12)[0] / 100000.0
     return name, lon, lat

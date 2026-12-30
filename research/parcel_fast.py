@@ -33,8 +33,8 @@ def _kernel(blob, pos_off, pos_size, pos_cnt, exc_off, exc_size, exc_cnt,
     parcel needs the reference decoder. `starts` has seg_cnt + 1 entries;
     segment i's polyline is pt_lon/pt_lat[starts[i]:starts[i+1]] in
     1/100000 degree. ban_*: the simple turn bans of
-    parcel_reader.banned_turns() (from segment ban_from[k] into ban_to[k] at
-    its ban_side[k] end, 0 left / 1 right). ns_start/ns_count index node id
+    parcel_reader.banned_turns() (from segment ban_from[k], leaving it at its
+    ban_side[k] end (0 left / 1 right), into ban_to[k]). ns_start/ns_count index node id
     -> its slots in slot_seg/slot_side (ns_start -1 = no record)."""
     res = native_core.parcel_decode(blob, pos_off, pos_size, pos_cnt, exc_off, exc_size, exc_cnt,
                                     seg_off, seg_size, seg_cnt, nodes_off, nodes_size, shp_off, shp_cnt)

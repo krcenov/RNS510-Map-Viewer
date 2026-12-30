@@ -45,7 +45,7 @@ Record layout (79 bytes, all multi-byte fields little-endian):
                  its NUL terminator, this slot's fixed size is NOT
                  guaranteed to hold (not observed on the reference disc's
                  sampled records, but not proven absent either -- treat
-                 analogously to `eeu.rd`'s 43-byte name-overflow risk).
+                 analogously to `eeu.rd`'s 35-byte name-overflow risk).
     bytes[57:59] uint16  candidate coarser COUNTRY/region tag -- observed
                  CONSTANT across every record of one country's contiguous
                  block and DIFFERENT between countries (188 for every

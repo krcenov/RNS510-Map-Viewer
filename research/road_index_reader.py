@@ -27,7 +27,7 @@ example, Linosa, Sicily, prl body offset 84 and 156):
                            the type word "CONTRADA" is NOT in `.rd` at all)
     "GUITGIA;CONTRADA"   (re-sorted: core word first, type word after `;`)
 This confirms something not previously documented about `eeu.rd` itself:
-its 43-byte name field never includes the localized street-type word
+its 35-byte name field never includes the localized street-type word
 (VIA/CONTRADA/STRADA/...) -- those words live only in `eeu.typ` (§3.4) and
 in these `;`-suffixed `.prl` sort keys, and must be reassembled by
 whatever UI displays a full address. The exact word-boundary rule for

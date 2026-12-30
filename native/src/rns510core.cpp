@@ -309,7 +309,7 @@ rc_blob* rc_upper_sorted_unique(const rc_blob* in) {
 }
 
 void rc_rd_scan(const uint8_t* body, int64_t n, int32_t* lon, int32_t* lat, uint8_t* flags) {
-    constexpr int W = 43;   // name field width
+    constexpr int W = 35;   // name field width (eeu.mod: 35 bytes)
     auto letter = [](uint8_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
     auto digit = [](uint8_t c) { return c >= '0' && c <= '9'; };
     for (int64_t i = 0; i < n; ++i) {
@@ -653,8 +653,8 @@ rc_parcel* rc_parcel_decode(const uint8_t* b, int64_t blen, int64_t pos_off, int
                 if (node < max_nodes && ns_start[node] >= 0) {
                     for (int64_t j = 0; j < ns_count[node]; ++j) {
                         if ((mask >> j) & 1) {
-                            ban_from.push_back(slot_seg[ns_start[node] + j]);
-                            ban_to.push_back(s);
+                            ban_from.push_back(s);   // out of s at this end, into slot j
+                            ban_to.push_back(slot_seg[ns_start[node] + j]);
                             ban_side.push_back(side);
                         }
                     }

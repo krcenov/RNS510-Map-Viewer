@@ -6273,8 +6273,7 @@ def build_tile_arrays_from_parcel(blob):
     {kept segment index: [conditional limit, ...]}
     (parcel_reader.decode_adas_conditions(), lazy), the banned turns
     ("ban_from"/"ban_to" kept index, "ban_side" 0 left / 1 right: end of
-    the 'to' segment for a simple ban, of the 'from' segment for a multi
-    one, "ban_multi" 0/1, "ban_paths" the kept-index segment paths of the
+    the 'from' segment, "ban_multi" 0/1, "ban_paths" the kept-index segment paths of the
     multi entries; entries touching a dropped segment are dropped),
     "signposts" {kept segment index: [signpost, ...]} (_signposts(), lazy)
     and "traffic_signs" likewise (_traffic_signs(), lazy), "lanes"

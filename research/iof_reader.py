@@ -199,7 +199,7 @@ def rd_record(rd_data, index):
     module's full in-memory-cache machinery in for a handful of spot
     checks. For bulk work, prefer road_naming.RdCache."""
     off = RD_HEADER_SIZE + index * RD_RECORD_SIZE
-    name = rd_data[off + 24:off + 24 + 43].split(b"\x00", 1)[0]
+    name = rd_data[off + 24:off + 24 + 35].split(b"\x00", 1)[0]
     lon = struct.unpack_from("<i", rd_data, off + 8)[0] / 100000.0
     lat = struct.unpack_from("<i", rd_data, off + 12)[0] / 100000.0
     return name, lon, lat

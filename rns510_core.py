@@ -22,7 +22,7 @@ HEADER_SIZE = 94
 
 RD_RECORD_SIZE = 67
 RD_HDR_SIZE = 24
-RD_NAME_SIZE = 43  # 67 - 24
+RD_NAME_SIZE = 35  # eeu.mod; phoneRoadOffset and roadListIdMain follow
 
 IOF_RECORD_SIZE = 6
 
@@ -70,7 +70,7 @@ def _decode_rd_record(index, data):
     if len(data) != RD_RECORD_SIZE:
         raise MapToolError("bad record length %d at index %d" % (len(data), index))
     header = data[:RD_HDR_SIZE]
-    name = data[RD_HDR_SIZE:].split(b"\x00", 1)[0].decode("latin-1")
+    name = data[RD_HDR_SIZE:RD_HDR_SIZE + RD_NAME_SIZE].split(b"\x00", 1)[0].decode("latin-1")
     lon_i = struct.unpack_from("<i", header, 8)[0]
     lat_i = struct.unpack_from("<i", header, 12)[0]
     delta_lon_i = struct.unpack_from("<i", header, 16)[0]
@@ -90,7 +90,7 @@ def _decode_rd_record(index, data):
     if len(data) != RD_RECORD_SIZE:
         raise MapToolError("bad record length %d at index %d" % (len(data), index))
     header = data[:RD_HDR_SIZE]
-    name = data[RD_HDR_SIZE:].split(b"\x00", 1)[0].decode("latin-1")
+    name = data[RD_HDR_SIZE:RD_HDR_SIZE + RD_NAME_SIZE].split(b"\x00", 1)[0].decode("latin-1")
     lon_i = struct.unpack_from("<i", header, 8)[0]
     lat_i = struct.unpack_from("<i", header, 12)[0]
     delta_lon_i = struct.unpack_from("<i", header, 16)[0]

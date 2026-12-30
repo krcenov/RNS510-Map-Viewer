@@ -899,12 +899,11 @@ def banned_turns(parsed: dict, blob: bytes | None = None) -> list[dict]:
     """Banned manoeuvres of a parsed parcel, as segment paths:
     [{'kind': 'simple'|'multi', 'segs': [from, to, ...], 'node': first
     junction node id, 'side': 0|1}]. U-turns (to == from) are included
-    with 'uturn': True. 'side' is the end (0 left, 1 right) at the first
-    junction of the 'to' segment for simple bans, of the 'from' segment
-    for multi ones.
+    with 'uturn': True. 'side' is the end (0 left, 1 right) of the 'from'
+    segment at the first junction.
 
-    simple: a segment's restr_left/restr_right byte, bit j set = entering
-    this segment at that end from the junction's slot j is banned (DBAL
+    simple: a segment's restr_left/restr_right byte, bit j set = leaving
+    this segment at that end into the junction's slot j is banned (DBAL
     db_succ_restricted()). multi: decode_turn_res() records (needs `blob`),
     followed through the junction slot lists. Ends whose node is in another
     parcel (marker bit set) cannot be resolved locally and are skipped."""
@@ -919,11 +918,11 @@ def banned_turns(parsed: dict, blob: bytes | None = None) -> list[dict]:
                 continue
             node = s[side + '_node']
             r = refs.get(node, [])
-            for j, (from_seg, _) in enumerate(r):
+            for j, (to_seg, _) in enumerate(r):
                 if mask >> j & 1:
-                    out.append({'kind': 'simple', 'segs': [from_seg, s['seg']], 'node': node,
+                    out.append({'kind': 'simple', 'segs': [s['seg'], to_seg], 'node': node,
                                 'side': 0 if side == 'left' else 1,
-                                'uturn': from_seg == s['seg']})
+                                'uturn': to_seg == s['seg']})
     if blob is not None:
         for rec in decode_turn_res(blob):
             if rec['seg'] >= len(segs):

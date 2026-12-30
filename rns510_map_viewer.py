@@ -1213,8 +1213,9 @@ class TileSegments(collections.abc.Sequence):
         return (self,)
 
     def ban_points(self):
-        """Point index (into xy) of each banned turn's junction."""
-        seg = np.where(self.ban_multi == 1, self.ban_from, self.ban_to)
+        """Point index (into xy) of each banned turn's junction (ban_side is
+        the end of the 'from' segment)."""
+        seg = self.ban_from
         st = self.starts
         return np.where(self.ban_side == 1, st[seg + 1] - 1, st[seg])
 
@@ -1238,9 +1239,9 @@ class TileSegments(collections.abc.Sequence):
             if f == t == i:
                 out.append("no U-turn at the %s end" % end(side))
             elif t == i:
-                out.append("no turn onto this road (%s end) from %s" % (end(side), label(f)))
+                out.append("no turn onto this road from %s" % label(f))
             elif f == i:
-                out.append("no turn from this road onto %s" % label(t))
+                out.append("no turn from this road (%s end) onto %s" % (end(side), label(t)))
         return out
 
     def __len__(self):
@@ -2554,11 +2555,11 @@ class MapData:
             rank = np.fromiter((r.rank for r in recs), dtype=np.int64, count=len(recs))
             divided = np.fromiter((bool(r.divided) for r in recs), dtype=bool, count=len(recs))
             paved = np.fromiter((bool(r.paved) for r in recs), dtype=bool, count=len(recs))
-            # Direction of travel allowed (eeu.si drivables): drivable_upper
-            # = left node -> right node, driveable_lower = right -> left
-            # (from the turn-ban check, see the wiki's turn-restriction page).
-            l2r = np.fromiter((bool(r.drivable_upper) for r in recs), dtype=bool, count=len(recs))
-            r2l = np.fromiter((bool(r.driveable_lower) for r in recs), dtype=bool, count=len(recs))
+            # Direction of travel allowed (eeu.si drivables): driveable_lower
+            # = left node -> right node, drivable_upper = right -> left
+            # (dual carriageways keep right; see the wiki's turn-restriction page).
+            l2r = np.fromiter((bool(r.driveable_lower) for r in recs), dtype=bool, count=len(recs))
+            r2l = np.fromiter((bool(r.drivable_upper) for r in recs), dtype=bool, count=len(recs))
             klass = np.fromiter((r.klass for r in recs), dtype=np.int64, count=len(recs))
             cached = self._si_arrays = (recs, rank, divided, paved, l2r, r2l, klass)
         return cached[1:4]
@@ -8799,22 +8800,22 @@ class App:
 
         # "Turn restrictions": one dot per junction with a non-U-turn ban,
         # ordered with the segment whose end is that junction. A simple ban
-        # into a one-way street against its direction only repeats the
-        # one-way rule, so it is not marked.
+        # out of a one-way street at the end it cannot reach only repeats
+        # the one-way rule, so it is not marked.
         if show_turn_bans and not tile.unresolved and len(tile.ban_from):
             real = tile.ban_from != tile.ban_to
             drv = data.si_drivable_arrays() if data is not None else None
             if drv is not None and len(drv[0]):
                 l2r_all, r2l_all = drv
-                sidx = tile.seginfo[tile.ban_to]
+                sidx = tile.seginfo[tile.ban_from]
                 ok = (sidx >= 0) & (sidx < len(l2r_all))
                 safe = np.where(ok, sidx, 0)
-                # entering 'to' at its left end = travelling left -> right
-                can_enter = np.where(tile.ban_side == 0, l2r_all[safe], r2l_all[safe])
-                real &= (tile.ban_multi == 1) | ~ok | can_enter
+                # reaching 'from' at its left end = travelling right -> left
+                can_reach = np.where(tile.ban_side == 0, r2l_all[safe], l2r_all[safe])
+                real &= (tile.ban_multi == 1) | ~ok | can_reach
             if real.any():
                 pts = tile.ban_points()[real]
-                owner = np.where(tile.ban_multi == 1, tile.ban_from, tile.ban_to)[real]
+                owner = tile.ban_from[real]
                 pts, first_k = np.unique(pts, return_index=True)
                 gid = kid((_RK_DOTS, 2, _rgb_key(TURN_BAN_COLOR, TURN_BAN_DOT_SIZE)))
                 e_order.append(owner[first_k] * S + 6)
